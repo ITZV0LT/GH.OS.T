@@ -1,0 +1,179 @@
+//! Image Viewer: PNG/BMP/QOI/PPM, fit or actual size, browse the folder, set as wallpaper.
+
+use super::{Action, App, AppId, Mouse, Sys};
+use crate::formats::image::{self, Image};
+use crate::fs;
+use crate::gfx::font::{self, Style};
+use crate::gfx::{Canvas, Rect};
+use crate::input::{Key, KeyEvent};
+use crate::ui::theme::Theme;
+use crate::ui::widgets::{self, Hits};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+const T_PREV: u32 = 1;
+const T_NEXT: u32 = 2;
+const T_FIT: u32 = 3;
+const T_WALL: u32 = 4;
+
+pub fn supported(data: &[u8]) -> bool {
+    image::can_decode(data)
+}
+
+pub struct ImageViewer {
+    path: Option<String>,
+    img: Option<Image>,
+    error: Option<String>,
+    fit: bool,
+    cache: Option<(i32, i32, bool, Vec<u32>)>,
+    hits: Hits,
+    hover: Option<u32>,
+}
+
+impl ImageViewer {
+    pub fn new(path: Option<String>, sys: &mut Sys) -> Self {
+        let mut v = ImageViewer { path: None, img: None, error: None, fit: true, cache: None, hits: Hits::default(), hover: None };
+        if let Some(p) = path {
+            v.load(&p, sys);
+        }
+        v
+    }
+
+    fn load(&mut self, p: &str, sys: &mut Sys) {
+        self.cache = None;
+        self.path = Some(p.into());
+        match sys.vfs.read(p).map_err(|e| e.msg()).and_then(|d| image::decode(&d)) {
+            Ok(img) => {
+                self.img = Some(img);
+                self.error = None;
+            }
+            Err(e) => {
+                self.img = None;
+                self.error = Some(e);
+            }
+        }
+    }
+
+    fn step(&mut self, dir: i32, sys: &mut Sys) {
+        let Some(p) = self.path.clone() else { return };
+        let folder = fs::parent(&p);
+        let imgs: Vec<String> = sys
+            .vfs
+            .list(&folder)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| fs::join(&folder, &e.name))
+            .filter(|f| sys.vfs.read(f).map(|d| image::can_decode(&d)).unwrap_or(false))
+            .collect();
+        if let Some(i) = imgs.iter().position(|f| *f == p) {
+            let n = imgs.len() as i32;
+            let next = imgs[((i as i32 + dir).rem_euclid(n)) as usize].clone();
+            self.load(&next, sys);
+        }
+    }
+}
+
+impl App for ImageViewer {
+    fn id(&self) -> AppId {
+        AppId::ImageViewer
+    }
+    fn title(&self) -> String {
+        match &self.path {
+            Some(p) => format!("{} - Image Viewer", fs::file_name(p)),
+            None => "Image Viewer".into(),
+        }
+    }
+    fn default_size(&self) -> (i32, i32) {
+        (960, 680)
+    }
+
+    fn draw(&mut self, cv: &mut Canvas, r: Rect, th: &Theme, _sys: &mut Sys) {
+        self.hits.clear();
+        cv.fill(r, 0x05070A);
+        let bar = Rect::new(r.x, r.bottom() - 48, r.w, 48);
+        let area = Rect::new(r.x, r.y, r.w, r.h - 48);
+        if let Some(img) = &self.img {
+            let (w, h) = if self.fit { (area.w, area.h) } else { (img.w as i32, img.h as i32) };
+            let key = (w, h, self.fit);
+            if self.cache.as_ref().map(|c| (c.0, c.1, c.2)) != Some(key) {
+                let px = if self.fit { image::scale(img, w, h, false, 0x05070A) } else { image::scale(img, w, h, true, 0x05070A) };
+                self.cache = Some((w, h, self.fit, px));
+            }
+            let (cw, ch, _, px) = self.cache.as_ref().unwrap();
+            let ox = area.x + (area.w - cw) / 2;
+            let oy = area.y + (area.h - ch) / 2;
+            let clip = area.intersect(&cv.clip());
+            for y in 0..*ch {
+                let sy = oy + y;
+                if sy < clip.y || sy >= clip.bottom() {
+                    continue;
+                }
+                for x in 0..*cw {
+                    let sx = ox + x;
+                    if sx >= clip.x && sx < clip.right() {
+                        cv.buf[(sy * cv.w + sx) as usize] = px[(y * cw + x) as usize];
+                    }
+                }
+            }
+        } else {
+            let msg = self.error.clone().unwrap_or_else(|| "Open an image from File Explorer.".into());
+            font::draw_center(cv, area.x, area.w, area.y + area.h / 2 - 20, &msg, th.dim, Style::Bold);
+            let sup: Vec<&str> = image::DECODERS.iter().map(|d| d.1).collect();
+            font::draw_center(cv, area.x, area.w, area.y + area.h / 2 + 10, &format!("Supported: {}", sup.join(", ")), th.faint, Style::Body);
+            font::draw_center(cv, area.x, area.w, area.y + area.h / 2 + 32, &format!("Planned: {}", image::PLANNED_IMAGES.join(", ")), th.faint, Style::Body);
+        }
+        cv.fill(bar, th.surface);
+        cv.hline(bar.x, bar.y, bar.w, th.border);
+        let mut x = bar.x + 10;
+        for (tag, label) in [(T_PREV, "<  Prev"), (T_NEXT, "Next  >"), (T_FIT, if self.fit { "Actual size" } else { "Fit to window" }), (T_WALL, "Set as wallpaper")] {
+            let w = font::width(label, Style::Body) + 24;
+            let b = Rect::new(x, bar.y + 8, w, 32);
+            self.hits.add(b, tag);
+            widgets::button(cv, th, b, label, tag == T_WALL, self.hover == Some(tag));
+            x += w + 6;
+        }
+        if let Some(img) = &self.img {
+            let info = format!("{} x {}", img.w, img.h);
+            let iw = font::width(&info, Style::Body);
+            font::draw(cv, bar.right() - iw - 16, widgets::text_y(bar, Style::Body), &info, th.dim, Style::Body);
+        }
+    }
+
+    fn mouse(&mut self, ev: Mouse, _r: Rect, sys: &mut Sys) -> bool {
+        match ev {
+            Mouse::Move { x, y, .. } => {
+                let h = self.hits.at(x, y).map(|(t, _)| t);
+                let c = h != self.hover;
+                self.hover = h;
+                c
+            }
+            Mouse::Down { x, y, .. } => {
+                match self.hits.at(x, y).map(|(t, _)| t) {
+                    Some(T_PREV) => self.step(-1, sys),
+                    Some(T_NEXT) => self.step(1, sys),
+                    Some(T_FIT) => self.fit = !self.fit,
+                    Some(T_WALL) => {
+                        if let Some(p) = &self.path {
+                            sys.actions.push(Action::SetWallpaper(p.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn key(&mut self, k: KeyEvent, sys: &mut Sys) -> bool {
+        match k.key {
+            Key::Left => self.step(-1, sys),
+            Key::Right | Key::Char(' ') => self.step(1, sys),
+            Key::Char('f') => self.fit = !self.fit,
+            _ => return false,
+        }
+        true
+    }
+}

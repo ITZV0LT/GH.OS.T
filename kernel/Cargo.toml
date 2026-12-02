@@ -1,0 +1,29 @@
+[package]
+name = "ghost"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+description = "GH.OS.T - a lightweight, storage-focused operating system"
+
+[dependencies]
+ed25519-compact = { version = "2.6.1", default-features = false }
+embedded-io = "0.7.1"
+embedded-tls = { version = "0.19.0", default-features = false, features = ["alloc"] }
+libm = "0.2.16"
+linked_list_allocator = "0.10.6"
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+rand_core = { version = "0.6.4", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dns", "socket-tcp", "socket-udp", "socket-dhcpv4", "socket-dns"] }
+spin = "0.12.3"
+uefi = { version = "0.41.0", default-features = false, features = ["alloc"] }
+
+[profile.dev]
+opt-level = 2
+panic = "abort"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = true
+codegen-units = 1

@@ -1,0 +1,10 @@
+[package]
+name = "ghostsign"
+version = "0.1.0"
+edition = "2024"
+description = "Signs GH.OS.T update releases (Ed25519). The private key never leaves your PC."
+
+[dependencies]
+ed25519-compact = "2.6.1"
+sha2 = "0.10"
+getrandom = "0.3"

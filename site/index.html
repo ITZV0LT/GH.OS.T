@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GH.OS.T</title>
+<meta name="description" content="GH.OS.T is a lightweight, storage-focused operating system written from scratch in Rust. Boots on any UEFI PC from a USB stick.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #05080c;
+    --surface: #0b1118;
+    --surface2: #101924;
+    --border: #1a2733;
+    --text: #e6f6ff;
+    --dim: #8aa4b4;
+    --faint: #557081;
+    --accent: #3ee6ff;
+    --accent-soft: rgba(62, 230, 255, .12);
+    --ok: #3dffb0;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 16px/1.6 Inter, system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre { font-family: "JetBrains Mono", ui-monospace, monospace; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 16px; }
+
+  /* backdrop: perspective grid + glow, like the default wallpaper */
+  .sky {
+    position: fixed; inset: 0; z-index: -1; pointer-events: none;
+    background:
+      radial-gradient(60% 45% at 50% 62%, rgba(62,230,255,.10), transparent 70%),
+      radial-gradient(1px 1px at 20% 30%, #9fdcff55 50%, transparent 51%),
+      radial-gradient(1px 1px at 70% 20%, #9fdcff44 50%, transparent 51%),
+      radial-gradient(1px 1px at 85% 45%, #9fdcff33 50%, transparent 51%),
+      radial-gradient(1px 1px at 35% 12%, #9fdcff44 50%, transparent 51%),
+      var(--bg);
+  }
+  .sky::after {
+    content: ""; position: absolute; left: -50%; right: -50%; bottom: 0; height: 48vh;
+    background:
+      repeating-linear-gradient(90deg, rgba(62,230,255,.16) 0 1px, transparent 1px 80px),
+      repeating-linear-gradient(0deg, rgba(62,230,255,.14) 0 1px, transparent 1px 40px);
+    transform: perspective(420px) rotateX(62deg);
+    transform-origin: bottom;
+    mask-image: linear-gradient(to top, #000 10%, transparent 90%);
+    -webkit-mask-image: linear-gradient(to top, #000 10%, transparent 90%);
+  }
+
+  nav { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: .04em; color: var(--text); }
+  .brand svg { width: 28px; height: 28px; }
+  nav .links { display: flex; gap: 22px; font-size: 15px; }
+  nav .links a { color: var(--dim); }
+  nav .links a:hover { color: var(--text); text-decoration: none; }
+
+  .hero { text-align: center; padding: 72px 0 40px; }
+  .pill {
+    display: inline-flex; gap: 8px; align-items: center;
+    border: 1px solid var(--border); background: var(--surface);
+    border-radius: 999px; padding: 6px 14px; font-size: 13px; color: var(--dim);
+  }
+  .pill b { color: var(--accent); font-weight: 600; }
+  h1 { font-size: clamp(44px, 9vw, 92px); line-height: 1; margin: 26px 0 18px; letter-spacing: -.02em; font-weight: 700; }
+  h1 span { color: var(--accent); text-shadow: 0 0 32px rgba(62,230,255,.45); }
+  .lead { font-size: clamp(17px, 2.4vw, 20px); color: var(--dim); max-width: 680px; margin: 0 auto; }
+  .cta { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-top: 34px; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 10px;
+    border-radius: 10px; padding: 13px 22px; font-weight: 600; font-size: 15px;
+    border: 1px solid var(--border); background: var(--surface2); color: var(--text);
+    transition: transform .15s ease, border-color .15s ease, background .15s ease;
+  }
+  .btn:hover { text-decoration: none; transform: translateY(-1px); border-color: #2a3c4b; }
+  .btn.primary { background: var(--accent); color: #031016; border-color: var(--accent); box-shadow: 0 0 28px rgba(62,230,255,.35); }
+  .btn.primary:hover { background: #6cefff; }
+  .meta { margin-top: 14px; font-size: 13px; color: var(--faint); }
+
+  .shot {
+    margin: 56px auto 0; max-width: 1040px; border-radius: 14px; overflow: hidden;
+    border: 1px solid var(--border); background: var(--surface);
+    box-shadow: 0 30px 80px rgba(0,0,0,.6), 0 0 0 1px rgba(62,230,255,.06), 0 0 60px rgba(62,230,255,.08);
+  }
+  .shot img { display: block; width: 100%; height: auto; }
+
+  section { padding: 84px 0 0; }
+  h2 { font-size: clamp(28px, 4vw, 38px); margin: 0 0 10px; letter-spacing: -.01em; }
+  .sub { color: var(--dim); margin: 0 0 34px; max-width: 640px; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; }
+  .card {
+    background: linear-gradient(180deg, var(--surface2), var(--surface));
+    border: 1px solid var(--border); border-radius: 14px; padding: 22px;
+  }
+  .card h3 { margin: 12px 0 6px; font-size: 17px; }
+  .card p { margin: 0; color: var(--dim); font-size: 15px; }
+  .ico { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); }
+  .ico svg { width: 20px; height: 20px; }
+
+  .steps { counter-reset: s; display: grid; gap: 12px; }
+  .step { display: grid; grid-template-columns: 44px 1fr; gap: 14px; align-items: start; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+  .step::before { counter-increment: s; content: counter(s); width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .step h3 { margin: 4px 0 4px; font-size: 16px; }
+  .step p { margin: 0; color: var(--dim); font-size: 15px; }
+  pre { background: #03070b; border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; overflow-x: auto; font-size: 13.5px; color: #bfe9f7; margin: 10px 0 0; }
+
+  .update { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 760px) { .update { grid-template-columns: 1fr; } nav .links a.hide-sm { display: none; } }
+  .kv { display: grid; grid-template-columns: 120px 1fr; gap: 6px 12px; font-size: 14px; }
+  .kv dt { color: var(--faint); }
+  .kv dd { margin: 0; color: var(--text); word-break: break-all; }
+  .kv code { font-size: 12.5px; color: var(--dim); }
+  .ok { color: var(--ok); }
+
+  footer { margin-top: 96px; padding: 30px 0 46px; border-top: 1px solid var(--border); color: var(--faint); font-size: 14px; display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; }
+</style>
+</head>
+<body>
+<div class="sky"></div>
+<div class="wrap">
+  <nav>
+    <a class="brand" href="#">
+      <svg viewBox="0 0 32 32" fill="none" stroke="#3ee6ff" stroke-width="2.2" stroke-linejoin="round"><path d="M6 28V14a10 10 0 0 1 20 0v14l-3.4-2.6L19.3 28 16 25.4 12.7 28l-3.3-2.6z"/><circle cx="12.5" cy="14.5" r="1.6" fill="#3ee6ff" stroke="none"/><circle cx="19.5" cy="14.5" r="1.6" fill="#3ee6ff" stroke="none"/></svg>
+      GH.OS.T
+    </a>
+    <div class="links">
+      <a href="#features">Features</a>
+      <a href="#install" class="hide-sm">Install</a>
+      <a href="#updates" class="hide-sm">Updates</a>
+      <a href="https://github.com/ITZV0LT/GH.OS.T">GitHub</a>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <span class="pill">Version <b id="ver">0.2.0</b> · now with networking and signed updates</span>
+    <h1>The OS that <span>haunts</span> your USB stick.</h1>
+    <p class="lead">GH.OS.T is a lightweight, storage-focused operating system written from scratch in Rust. It boots on any UEFI PC, reads nearly every drive you plug in, and never phones home.</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/ITZV0LT/GH.OS.T/releases/latest">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 19h16"/></svg>
+        Download ISO
+      </a>
+      <a class="btn" href="https://github.com/ITZV0LT/GH.OS.T">View source</a>
+    </div>
+    <div class="meta">x86-64 · UEFI · Secure Boot off · MIT license</div>
+    <div class="shot"><img src="screenshot.png" alt="The GH.OS.T desktop with a terminal and notifications" width="1920" height="1080"></div>
+  </header>
+
+  <section id="features">
+    <h2>Small, fast, and on your side</h2>
+    <p class="sub">Everything you need to work with files and drives, in a desktop that feels familiar from the first click.</p>
+    <div class="grid">
+      <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18"/></svg></div><h3>Familiar desktop</h3><p>Taskbar, Home menu, snapping windows, right-click menus, a notification center with a calendar, and smooth, quick animations.</p></div>
+      <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/></svg></div><h3>Reads your drives</h3><p>FAT, exFAT and ext4 on SATA, NVMe and USB. Drives are found automatically and you choose: open, read-only, or ignore.</p></div>
+      <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg></div><h3>Watchdog</h3><p>Built-in malware scanning when files open: signatures, heuristics, disguised and double-extension files, and quarantine.</p></div>
+      <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor"/></svg></div><h3>Networking</h3><p>Ethernet with DHCP, DNS, TCP and TLS 1.3. Intel PRO/1000 and Realtek / Killer adapters; Wi-Fi cards are detected, with drivers to come.</p></div>
+      <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16v16H4z"/><path d="M9 9h6v6H9z"/></svg></div><h3>Modular drivers</h3><p>Each driver is a self-contained module you can start, stop or disable from Settings, Task Manager, or the terminal.</p></div>
+      <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 3h10l4 4v14H3V3h4"/><path d="M7 3v6h8V3"/></svg></div><h3>Persistent USB</h3><p>Run it from a stick and your files and settings come with you, or install it to a disk alongside your other systems.</p></div>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Install</h2>
+    <p class="sub">Works completely offline once you have the image. Turn Secure Boot off in your firmware settings first.</p>
+    <div class="steps">
+      <div class="step"><div><h3>Download the image</h3><p>Get <code>ghost.iso</code> (DVD or USB, hybrid) or <code>ghost-usb.img</code> from the <a href="https://github.com/ITZV0LT/GH.OS.T/releases/latest">latest release</a>.</p></div></div>
+      <div class="step"><div><h3>Write it to a USB stick</h3><p>Use Rufus (DD mode), balenaEtcher, or on Linux/macOS:</p><pre>sudo dd if=ghost.iso of=/dev/sdX bs=4M status=progress &amp;&amp; sync</pre></div></div>
+      <div class="step"><div><h3>Boot it</h3><p>Pick the stick from your PC's boot menu (often F12, F11 or Esc). Choose <b>Live</b> to try it, or <b>Install GH.OS.T</b> to put it on a disk: the whole disk or just its free space.</p></div></div>
+      <div class="step"><div><h3>Try it in a VM</h3><p>Any UEFI virtual machine works. With QEMU:</p><pre>qemu-system-x86_64 -machine q35 -m 1G -bios OVMF.fd -cdrom ghost.iso -nic user,model=e1000</pre></div></div>
+    </div>
+  </section>
+
+  <section id="updates">
+    <h2>Signed updates</h2>
+    <p class="sub">GH.OS.T checks this site when it starts (you can turn that off in Settings &gt; Update) and asks before installing anything. Every update is signed with an Ed25519 key that never leaves the developer's PC, and GH.OS.T refuses anything unsigned or older than what you have.</p>
+    <div class="update">
+      <div class="card">
+        <h3 style="margin-top:0">Latest release</h3>
+        <dl class="kv" id="manifest">
+          <dt>Version</dt><dd>loading…</dd>
+        </dl>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0">How it's verified</h3>
+        <p>The kernel downloads <a href="update/manifest.json">update/manifest.json</a> and the new image, checks its size and SHA-256, then verifies the signature over <code>version + size + hash</code> against the public key compiled into the kernel. Only then is the boot file replaced; the previous version is kept as a backup.</p>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>GH.OS.T · MIT license · written in Rust</span>
+    <span><a href="https://github.com/ITZV0LT/GH.OS.T">github.com/ITZV0LT/GH.OS.T</a></span>
+  </footer>
+</div>
+<script>
+  fetch("update/manifest.json", { cache: "no-store" })
+    .then(r => r.json())
+    .then(m => {
+      document.getElementById("ver").textContent = m.version;
+      const kb = (m.size / 1024).toFixed(0) + " KiB";
+      const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+      document.getElementById("manifest").innerHTML =
+        `<dt>Version</dt><dd>${esc(m.version)}</dd>` +
+        `<dt>File</dt><dd><a href="update/${esc(m.file)}">${esc(m.file)}</a> (${kb})</dd>` +
+        `<dt>SHA-256</dt><dd><code>${esc(m.sha256)}</code></dd>` +
+        `<dt>Signature</dt><dd><span class="ok">Ed25519</span> <code>${esc(m.signature.slice(0, 32))}…</code></dd>` +
+        (m.notes ? `<dt>Notes</dt><dd>${esc(m.notes)}</dd>` : "");
+    })
+    .catch(() => { document.getElementById("manifest").innerHTML = "<dt>Version</dt><dd>unavailable</dd>"; });
+</script>
+</body>
+</html>

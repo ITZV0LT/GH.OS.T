@@ -1,0 +1,161 @@
+//! Immediate-mode widgets. Drawing records hit regions; event handlers look them up.
+
+use super::theme::Theme;
+use crate::gfx::font::{self, Style};
+use crate::gfx::icons::{self, Icon};
+use crate::gfx::{Canvas, Rect, blend};
+use alloc::vec::Vec;
+
+/// Clickable regions recorded during draw. Tags are app-defined.
+#[derive(Default)]
+pub struct Hits {
+    items: Vec<(Rect, u32)>,
+}
+
+impl Hits {
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+    pub fn add(&mut self, r: Rect, tag: u32) {
+        self.items.push((r, tag));
+    }
+    pub fn rect_of(&self, tag: u32) -> Option<Rect> {
+        self.items.iter().rev().find(|(_, t)| *t == tag).map(|(r, _)| *r)
+    }
+
+    /// Topmost (last added) region containing the point.
+    pub fn at(&self, x: i32, y: i32) -> Option<(u32, Rect)> {
+        self.items.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(r, t)| (*t, *r))
+    }
+}
+
+pub fn text_y(r: Rect, style: Style) -> i32 {
+    r.y + (r.h - style.height()) / 2
+}
+
+pub fn button(cv: &mut Canvas, th: &Theme, r: Rect, label: &str, primary: bool, hover: bool) {
+    let (bg, fg) = if primary {
+        (if hover { blend(th.accent, 0xFFFFFF, 40) } else { th.accent }, th.on_accent)
+    } else {
+        (if hover { th.hover } else { th.surface2 }, th.text)
+    };
+    cv.round_rect(r, th.radius.min(6), bg, 255);
+    if !primary {
+        cv.round_stroke(r, th.radius.min(6), th.border, 255);
+    }
+    font::draw_center(cv, r.x, r.w, text_y(r, Style::Bold), label, fg, Style::Bold);
+}
+
+pub fn icon_button(cv: &mut Canvas, th: &Theme, r: Rect, icon: Icon, hover: bool, active: bool) {
+    if hover || active {
+        cv.round_rect(r, th.radius.min(6), if active { th.accent_soft() } else { th.hover }, 255);
+    }
+    let pad = r.h / 4;
+    icons::draw(cv, icon, r.inset(pad), if active { th.accent } else { th.text });
+}
+
+pub fn toggle(cv: &mut Canvas, th: &Theme, r: Rect, on: bool, enabled: bool) {
+    let track = Rect::new(r.x, r.y + (r.h - 22) / 2, 44, 22);
+    let a = if enabled { 255 } else { 110 };
+    if on {
+        cv.round_rect(track, 11, th.accent, a);
+        cv.circle((track.x + 33) as f32, (track.y + 11) as f32, 7.0, th.on_accent, a);
+    } else {
+        cv.round_stroke(track, 11, th.dim, a);
+        cv.circle((track.x + 11) as f32, (track.y + 11) as f32, 6.0, th.dim, a);
+    }
+}
+
+/// "‹ value >" choice picker. Returns (prev_rect, next_rect).
+pub fn choice(cv: &mut Canvas, th: &Theme, r: Rect, value: &str, enabled: bool) -> (Rect, Rect) {
+    let c = if enabled { th.text } else { th.faint };
+    cv.round_rect(r, th.radius.min(6), th.surface2, 255);
+    cv.round_stroke(r, th.radius.min(6), th.border, 255);
+    let prev = Rect::new(r.x, r.y, 28, r.h);
+    let next = Rect::new(r.right() - 28, r.y, 28, r.h);
+    let cy = (r.y + r.h / 2) as f32;
+    cv.line((prev.x + 16) as f32, cy - 5.0, (prev.x + 11) as f32, cy, 1.6, th.dim);
+    cv.line((prev.x + 11) as f32, cy, (prev.x + 16) as f32, cy + 5.0, 1.6, th.dim);
+    cv.line((next.x + 12) as f32, cy - 5.0, (next.x + 17) as f32, cy, 1.6, th.dim);
+    cv.line((next.x + 17) as f32, cy, (next.x + 12) as f32, cy + 5.0, 1.6, th.dim);
+    font::draw_fit(cv, r.x + 32, text_y(r, Style::Body), value, c, Style::Body, r.w - 64);
+    (prev, next)
+}
+
+/// Horizontal slider; returns the track rect for hit-testing.
+pub fn slider(cv: &mut Canvas, th: &Theme, r: Rect, frac: f32, enabled: bool) -> Rect {
+    let track = Rect::new(r.x + 8, r.y + r.h / 2 - 2, r.w - 16, 4);
+    cv.round_rect(track, 2, th.faint, 255);
+    let fx = track.x + (track.w as f32 * frac.clamp(0.0, 1.0)) as i32;
+    cv.round_rect(Rect::new(track.x, track.y, fx - track.x, 4), 2, if enabled { th.accent } else { th.dim }, 255);
+    cv.circle(fx as f32, (track.y + 2) as f32, 8.0, if enabled { th.accent } else { th.dim }, 255);
+    cv.circle(fx as f32, (track.y + 2) as f32, 4.0, th.surface, 255);
+    track
+}
+
+pub fn pill(cv: &mut Canvas, x: i32, y: i32, label: &str, fg: u32, bg: u32) -> i32 {
+    let w = font::width(label, Style::Body) + 14;
+    cv.round_rect(Rect::new(x, y, w, 20), 10, bg, 255);
+    font::draw(cv, x + 7, y + 2, label, fg, Style::Body);
+    w
+}
+
+pub fn scrollbar(cv: &mut Canvas, th: &Theme, r: Rect, scroll: i32, content: i32) {
+    if content <= r.h {
+        return;
+    }
+    let h = (r.h as i64 * r.h as i64 / content as i64).max(24) as i32;
+    let y = r.y + ((r.h - h) as i64 * scroll as i64 / (content - r.h).max(1) as i64) as i32;
+    cv.round_rect(Rect::new(r.right() - 6, y, 4, h), 2, th.faint, 200);
+}
+
+/// Single-line text field. `focused` draws a caret at the end.
+pub fn text_field(cv: &mut Canvas, th: &Theme, r: Rect, text: &str, placeholder: &str, focused: bool, blink: bool) {
+    cv.round_rect(r, th.radius.min(6), th.bg, 230);
+    cv.round_stroke(r, th.radius.min(6), if focused { th.accent } else { th.border }, 255);
+    let ty = text_y(r, Style::Body);
+    let max_w = r.w - 20;
+    if text.is_empty() && !focused {
+        font::draw_fit(cv, r.x + 10, ty, placeholder, th.faint, Style::Body, max_w);
+        return;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = 0;
+    while start < chars.len() && font::width(&chars[start..].iter().collect::<alloc::string::String>(), Style::Body) > max_w - 4 {
+        start += 1;
+    }
+    let shown: alloc::string::String = chars[start..].iter().collect();
+    let w = font::draw(cv, r.x + 10, ty, &shown, th.text, Style::Body);
+    if focused && blink {
+        cv.fill(Rect::new(r.x + 10 + w + 1, ty, 2, Style::Body.height()), th.accent);
+    }
+    if text.is_empty() && focused {
+        font::draw_fit(cv, r.x + 14, ty, placeholder, th.faint, Style::Body, max_w);
+    }
+}
+
+/// Apply a typed key to a single-line text buffer. Returns true if it changed.
+pub fn edit_line(buf: &mut alloc::string::String, key: crate::input::Key) -> bool {
+    use crate::input::Key;
+    match key {
+        Key::Char(c) if !c.is_control() => {
+            buf.push(c);
+            true
+        }
+        Key::Backspace => buf.pop().is_some(),
+        _ => false,
+    }
+}
+
+/// Word wrap to a pixel width in the body font.
+pub fn wrap(text: &str, max_w: i32) -> Vec<alloc::string::String> {
+    font::wrap(text, max_w, Style::Body)
+}
+
+pub fn panel(cv: &mut Canvas, th: &Theme, r: Rect) {
+    if th.shadows {
+        cv.shadow(r, th.radius, 160);
+    }
+    cv.round_rect(r, th.radius, th.surface, th.alpha);
+    cv.round_stroke(r, th.radius, th.border, 255);
+}

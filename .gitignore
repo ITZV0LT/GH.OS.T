@@ -1,0 +1,8 @@
+target/
+build/
+*.ppm
+/ghost.iso
+
+# signing keys never belong in the repo
+*.key
+.vercel

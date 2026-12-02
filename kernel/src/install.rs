@@ -1,0 +1,536 @@
+//! Offline installer engine: partitioning (fresh GPT or free space next to other systems),
+//! formatting, copying GH.OS.T, writing your settings/account, and the firmware boot entry.
+//!
+//! Layout of an installed disk:
+//!   ESP  "GHOST-EFI"  512 MiB FAT32   \EFI\GHOST\ghost.efi, \EFI\BOOT\BOOTX64.EFI*, \GHOST\boot.id, \GHOST\install.cfg
+//!   DATA "GHOSTDATA"  rest   FAT32   \GHOST\home (your files), \GHOST\config (settings, account, drivers)
+//! (* only on whole-disk installs, so another system's ESP is never touched.)
+
+use crate::fs::fat::{self, FatFs};
+use crate::storage::{self, Disk, PartIo};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+pub const ESP_TYPE: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+pub const DATA_TYPE: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
+const ESP_MIB: u64 = 512;
+pub const MIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+// ------------------------------------------------------------------ helpers
+
+fn rng() -> u64 {
+    static STATE: spin::Mutex<u64> = spin::Mutex::new(0);
+    let mut s = STATE.lock();
+    if *s == 0 {
+        *s = crate::arch::rdtsc() | 1;
+    }
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    *s ^ crate::arch::rdtsc().rotate_left(17)
+}
+
+fn random_guid() -> [u8; 16] {
+    let mut g = [0u8; 16];
+    g[..8].copy_from_slice(&rng().to_le_bytes());
+    g[8..].copy_from_slice(&rng().to_le_bytes());
+    g[7] = (g[7] & 0x0F) | 0x40;
+    g[8] = (g[8] & 0x3F) | 0x80;
+    g
+}
+
+pub fn guid_bytes(s: &str) -> [u8; 16] {
+    let hex: Vec<u8> = s.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
+    let v = |c: u8| if c.is_ascii_digit() { c - b'0' } else { (c | 0x20) - b'a' + 10 };
+    let mut g = [0u8; 16];
+    for i in 0..16 {
+        g[i] = v(hex[i * 2]) << 4 | v(hex[i * 2 + 1]);
+    }
+    g[0..4].reverse();
+    g[4..6].reverse();
+    g[6..8].reverse();
+    g
+}
+
+pub fn guid_string(d: &[u8]) -> String {
+    format!(
+        "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        u32::from_le_bytes([d[0], d[1], d[2], d[3]]),
+        u16::from_le_bytes([d[4], d[5]]),
+        u16::from_le_bytes([d[6], d[7]]),
+        d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]
+    )
+}
+
+fn le32(d: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
+}
+fn le64(d: &[u8], o: usize) -> u64 {
+    le32(d, o) as u64 | (le32(d, o + 4) as u64) << 32
+}
+
+fn read(disk: &Disk, off: u64, len: usize) -> Result<Vec<u8>, String> {
+    let mut v = vec![0u8; len];
+    disk.lock().read_at(off, &mut v)?;
+    Ok(v)
+}
+
+fn write(disk: &Disk, off: u64, data: &[u8]) -> Result<(), String> {
+    disk.lock().write_at(off, data)
+}
+
+// ------------------------------------------------------------------ GPT
+
+struct Geometry {
+    ss: u64,
+    sectors: u64,
+    align: u64,
+}
+
+fn geometry(disk: &Disk) -> Geometry {
+    let info = disk.lock().info.clone();
+    let ss = info.sector_size as u64;
+    Geometry { ss, sectors: info.sectors, align: (1024 * 1024 / ss).max(1) }
+}
+
+fn entries_sectors(ss: u64) -> u64 {
+    (128 * 128) / ss
+}
+
+fn header(g: &Geometry, my: u64, alt: u64, entries_lba: u64, first: u64, last: u64, disk_guid: &[u8; 16], ecrc: u32) -> Vec<u8> {
+    let mut h = vec![0u8; g.ss as usize];
+    h[0..8].copy_from_slice(b"EFI PART");
+    h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    h[12..16].copy_from_slice(&92u32.to_le_bytes());
+    h[24..32].copy_from_slice(&my.to_le_bytes());
+    h[32..40].copy_from_slice(&alt.to_le_bytes());
+    h[40..48].copy_from_slice(&first.to_le_bytes());
+    h[48..56].copy_from_slice(&last.to_le_bytes());
+    h[56..72].copy_from_slice(disk_guid);
+    h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+    h[80..84].copy_from_slice(&128u32.to_le_bytes());
+    h[84..88].copy_from_slice(&128u32.to_le_bytes());
+    h[88..92].copy_from_slice(&ecrc.to_le_bytes());
+    let c = crate::formats::crc32(&h[..92]);
+    h[16..20].copy_from_slice(&c.to_le_bytes());
+    h
+}
+
+fn write_tables(disk: &Disk, g: &Geometry, entries: &[u8], disk_guid: &[u8; 16]) -> Result<(), String> {
+    let es = entries_sectors(g.ss);
+    let first = 2 + es;
+    let last = g.sectors - 2 - es;
+    let ecrc = crate::formats::crc32(entries);
+    let last_lba = g.sectors - 1;
+    // protective MBR
+    let mut mbr = vec![0u8; g.ss as usize];
+    mbr[446 + 1..446 + 4].copy_from_slice(&[0, 2, 0]);
+    mbr[446 + 4] = 0xEE;
+    mbr[446 + 5..446 + 8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
+    mbr[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&(last_lba.min(0xFFFF_FFFF) as u32).to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    write(disk, 0, &mbr)?;
+    write(disk, g.ss, &header(g, 1, last_lba, 2, first, last, disk_guid, ecrc))?;
+    write(disk, 2 * g.ss, entries)?;
+    write(disk, (last_lba - es) * g.ss, entries)?;
+    write(disk, last_lba * g.ss, &header(g, last_lba, 1, last_lba - es, first, last, disk_guid, ecrc))?;
+    disk.lock().flush()
+}
+
+fn set_entry(entries: &mut [u8], slot: usize, type_guid: &str, uuid: &[u8; 16], first: u64, last: u64, name: &str) {
+    let e = &mut entries[slot * 128..slot * 128 + 128];
+    e.fill(0);
+    e[0..16].copy_from_slice(&guid_bytes(type_guid));
+    e[16..32].copy_from_slice(uuid);
+    e[32..40].copy_from_slice(&first.to_le_bytes());
+    e[40..48].copy_from_slice(&last.to_le_bytes());
+    for (k, u) in name.encode_utf16().take(36).enumerate() {
+        e[56 + k * 2..58 + k * 2].copy_from_slice(&u.to_le_bytes());
+    }
+}
+
+/// The existing GPT (entries + usable range), if the disk has one.
+fn read_gpt(disk: &Disk, g: &Geometry) -> Option<(Vec<u8>, u64, u64, [u8; 16])> {
+    let h = read(disk, g.ss, g.ss as usize).ok()?;
+    if &h[..8] != b"EFI PART" || le32(&h, 80) != 128 || le32(&h, 84) != 128 {
+        return None;
+    }
+    let entries = read(disk, le64(&h, 72) * g.ss, 128 * 128).ok()?;
+    let mut guid = [0u8; 16];
+    guid.copy_from_slice(&h[56..72]);
+    Some((entries, le64(&h, 40), le64(&h, 48), guid))
+}
+
+/// Largest aligned unallocated region in the GPT, as (first, last) LBA and size in bytes.
+pub fn free_space(disk_id: u32) -> Option<(u64, u64, u64)> {
+    let disk = storage::disk(disk_id)?;
+    let g = geometry(&disk);
+    let (entries, first_usable, last_usable, _) = read_gpt(&disk, &g)?;
+    let mut used: Vec<(u64, u64)> = (0..128)
+        .map(|i| &entries[i * 128..i * 128 + 128])
+        .filter(|e| e[..16].iter().any(|&b| b != 0))
+        .map(|e| (le64(e, 32), le64(e, 40)))
+        .collect();
+    used.sort();
+    let mut best: Option<(u64, u64)> = None;
+    let mut cursor = first_usable;
+    for (a, b) in used.iter().copied().chain(core::iter::once((last_usable + 1, last_usable + 1))) {
+        let start = cursor.next_multiple_of(g.align);
+        if a > start {
+            let end = a - 1;
+            if best.is_none_or(|(s, e)| end - start > e - s) {
+                best = Some((start, end));
+            }
+        }
+        cursor = cursor.max(b + 1);
+    }
+    let (s, e) = best?;
+    // Round the end down to alignment too.
+    let e = ((e + 1) / g.align * g.align).saturating_sub(1);
+    (e > s).then(|| (s, e, (e - s + 1) * g.ss))
+}
+
+
+// ------------------------------------------------------------------ boot entry
+
+/// Add (or replace) the "GH.OS.T" entry in the firmware boot menu.
+fn add_boot_entry(slot: u32, start: u64, size: u64, part_guid: &[u8; 16], make_default: bool) -> Result<(), String> {
+    use uefi::runtime::{self, VariableAttributes, VariableVendor};
+    let mut dp = Vec::new();
+    // HD(slot, GPT, guid, start, size)
+    dp.extend_from_slice(&[0x04, 0x01, 42, 0]);
+    dp.extend_from_slice(&slot.to_le_bytes());
+    dp.extend_from_slice(&start.to_le_bytes());
+    dp.extend_from_slice(&size.to_le_bytes());
+    dp.extend_from_slice(part_guid);
+    dp.extend_from_slice(&[2, 2]);
+    // File(\EFI\GHOST\ghost.efi)
+    let path: Vec<u16> = "\\EFI\\GHOST\\ghost.efi".encode_utf16().chain(core::iter::once(0)).collect();
+    let len = 4 + path.len() * 2;
+    dp.extend_from_slice(&[0x04, 0x04]);
+    dp.extend_from_slice(&(len as u16).to_le_bytes());
+    for u in &path {
+        dp.extend_from_slice(&u.to_le_bytes());
+    }
+    dp.extend_from_slice(&[0x7F, 0xFF, 4, 0]);
+    let mut opt = Vec::new();
+    opt.extend_from_slice(&1u32.to_le_bytes()); // LOAD_OPTION_ACTIVE
+    opt.extend_from_slice(&(dp.len() as u16).to_le_bytes());
+    for u in "GH.OS.T".encode_utf16().chain(core::iter::once(0)) {
+        opt.extend_from_slice(&u.to_le_bytes());
+    }
+    opt.extend_from_slice(&dp);
+    let attrs = VariableAttributes::NON_VOLATILE | VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
+    let num: u16 = 0x6057;
+    let name = uefi::CString16::try_from(format!("Boot{num:04X}").as_str()).map_err(|_| "bad variable name")?;
+    runtime::set_variable(&name, &VariableVendor::GLOBAL_VARIABLE, attrs, &opt).map_err(|e| format!("firmware refused the boot entry ({:?})", e.status()))?;
+    let mut order: Vec<u16> = runtime::get_variable_boxed(uefi::cstr16!("BootOrder"), &VariableVendor::GLOBAL_VARIABLE)
+        .map(|(d, _)| d.chunks(2).filter(|c| c.len() == 2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+        .unwrap_or_default();
+    order.retain(|&n| n != num);
+    if make_default {
+        order.insert(0, num);
+    } else {
+        order.push(num);
+    }
+    let bytes: Vec<u8> = order.iter().flat_map(|n| n.to_le_bytes()).collect();
+    runtime::set_variable(uefi::cstr16!("BootOrder"), &VariableVendor::GLOBAL_VARIABLE, attrs, &bytes).map_err(|e| format!("firmware refused the boot order ({:?})", e.status()))?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ password hashing
+
+/// SHA-256 (FIPS 180-4).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+        }
+        for i in 0..8 {
+            h[i] = h[i].wrapping_add(v[i]);
+        }
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+fn hex(d: &[u8]) -> String {
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Iterated, salted SHA-256 (slow on purpose).
+pub fn hash_password(salt: &str, password: &str) -> String {
+    let mut h = sha256(format!("{salt}:{password}").as_bytes());
+    for _ in 0..20_000 {
+        let mut buf = Vec::with_capacity(32 + salt.len() + password.len());
+        buf.extend_from_slice(&h);
+        buf.extend_from_slice(salt.as_bytes());
+        buf.extend_from_slice(password.as_bytes());
+        h = sha256(&buf);
+    }
+    hex(&h)
+}
+
+pub fn account_conf(name: &str, password: &str) -> String {
+    if password.is_empty() {
+        return format!("name={name}\n");
+    }
+    let salt = format!("{:016x}", rng());
+    format!("name={name}\nsalt={salt}\nhash={}\n", hash_password(&salt, password))
+}
+
+/// Check a password against /system/config/account.conf contents.
+pub fn verify(conf: &str, password: &str) -> bool {
+    let get = |k: &str| conf.lines().find_map(|l| l.strip_prefix(&format!("{k}=")).map(|v| v.trim().to_string()));
+    match (get("salt"), get("hash")) {
+        (Some(s), Some(h)) => hash_password(&s, password) == h,
+        _ => true,
+    }
+}
+
+// ------------------------------------------------------------------ the installation itself
+
+#[derive(Clone)]
+pub enum Target {
+    WholeDisk,
+    FreeSpace,
+}
+
+#[derive(Clone)]
+pub struct Plan {
+    pub disk_id: u32,
+    pub target: Target,
+    pub make_default: bool,
+    pub user: String,
+    pub password: String,
+    pub settings_conf: String,
+    pub drivers_conf: String,
+}
+
+pub struct Job {
+    plan: Plan,
+    step: usize,
+    esp: Option<(u64, u64, [u8; 16], u32)>,
+    data: Option<(u64, u64, [u8; 16])>,
+    pub log: Vec<String>,
+}
+
+pub const STEPS: &[&str] = &[
+    "Preparing the disk",
+    "Creating partitions",
+    "Formatting the system partition",
+    "Formatting the data partition",
+    "Copying GH.OS.T",
+    "Writing your settings and account",
+    "Adding GH.OS.T to the boot menu",
+    "Finishing",
+];
+
+fn clock() -> (u32, u32, u32, u32, u32, u32) {
+    let t = crate::drivers::rtc::now(0);
+    (t.year as u32, t.month, t.day, t.hour, t.minute, t.second)
+}
+
+fn part_io(disk: &Disk, g: &Geometry, first: u64, last: u64) -> PartIo {
+    PartIo { disk: disk.clone(), start: first * g.ss, len: (last - first + 1) * g.ss }
+}
+
+fn mkdirs(fs: &mut FatFs<PartIo>, path: &str) -> Result<(), String> {
+    let mut cur = String::new();
+    for p in path.split('/').filter(|s| !s.is_empty()) {
+        cur.push('/');
+        cur.push_str(p);
+        if fs.stat(&cur).is_err() {
+            fs.mkdir(&cur)?;
+        }
+    }
+    Ok(())
+}
+
+impl Job {
+    pub fn new(plan: Plan) -> Self {
+        Job { plan, step: 0, esp: None, data: None, log: Vec::new() }
+    }
+
+    pub fn step(&self) -> usize {
+        self.step
+    }
+
+    pub fn done(&self) -> bool {
+        self.step >= STEPS.len()
+    }
+
+    /// Run the next step. Errors abort the installation.
+    pub fn run_step(&mut self) -> Result<(), String> {
+        let disk = storage::disk(self.plan.disk_id).ok_or("the target disk disappeared")?;
+        let g = geometry(&disk);
+        let r = match self.step {
+            0 => {
+                if g.sectors * g.ss < MIN_BYTES {
+                    return Err("the disk is too small (at least 2 GiB is needed)".into());
+                }
+                if crate::bootmedia::payload().is_none() {
+                    return Err("the GH.OS.T system image is not available in memory".into());
+                }
+                if let Target::WholeDisk = self.plan.target {
+                    // Remove old partition tables (both ends of the disk).
+                    let z = vec![0u8; 1024 * 1024];
+                    write(&disk, 0, &z)?;
+                    let tail = (g.sectors * g.ss).saturating_sub(z.len() as u64);
+                    write(&disk, tail, &z)?;
+                    disk.lock().flush()?;
+                }
+                Ok(())
+            }
+            1 => self.partition(&disk, &g),
+            2 => {
+                let (first, last, _, _) = self.esp.ok_or("no system partition")?;
+                fat::format_fat32(&mut part_io(&disk, &g, first, last), "GHOST-EFI", rng() as u32)
+            }
+            3 => {
+                let (first, last, _) = self.data.ok_or("no data partition")?;
+                fat::format_fat32(&mut part_io(&disk, &g, first, last), "GHOSTDATA", rng() as u32)
+            }
+            4 => {
+                let (first, last, _, _) = self.esp.ok_or("no system partition")?;
+                let (_, _, data_uuid) = self.data.ok_or("no data partition")?;
+                let mut fs = FatFs::open(part_io(&disk, &g, first, last), false, clock)?;
+                let bin = crate::bootmedia::payload().ok_or("system image missing")?;
+                mkdirs(&mut fs, "/EFI/GHOST")?;
+                fs.write("/EFI/GHOST/ghost.efi", bin)?;
+                if let Target::WholeDisk = self.plan.target {
+                    mkdirs(&mut fs, "/EFI/BOOT")?;
+                    fs.write("/EFI/BOOT/BOOTX64.EFI", bin)?;
+                }
+                mkdirs(&mut fs, "/GHOST")?;
+                fs.write("/GHOST/boot.id", format!("{:016x}", rng()).as_bytes())?;
+                let cfg = format!(
+                    "# GH.OS.T installation\nversion={}\ndata={}\nuser={}\n",
+                    env!("CARGO_PKG_VERSION"),
+                    guid_string(&data_uuid),
+                    self.plan.user
+                );
+                fs.write("/GHOST/install.cfg", cfg.as_bytes())?;
+                Ok(())
+            }
+            5 => {
+                let (first, last, _) = self.data.ok_or("no data partition")?;
+                let mut fs = FatFs::open(part_io(&disk, &g, first, last), false, clock)?;
+                for d in ["/GHOST/config", "/GHOST/home/Desktop", "/GHOST/home/Documents", "/GHOST/home/Downloads", "/GHOST/home/Pictures", "/GHOST/home/Music"] {
+                    mkdirs(&mut fs, d)?;
+                }
+                fs.write("/GHOST/config/settings.conf", self.plan.settings_conf.as_bytes())?;
+                fs.write("/GHOST/config/drivers.conf", self.plan.drivers_conf.as_bytes())?;
+                fs.write("/GHOST/config/account.conf", account_conf(&self.plan.user, &self.plan.password).as_bytes())?;
+                for (path, data) in crate::setup::installed_home() {
+                    fs.write(&format!("/GHOST/home/{path}"), &data)?;
+                }
+                fs.write("/GHOST/home/.ghost-seeded", b"installed\n")?;
+                Ok(())
+            }
+            6 => {
+                let (first, last, uuid, slot) = self.esp.ok_or("no system partition")?;
+                match add_boot_entry(slot, first, last - first + 1, &uuid, self.plan.make_default) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        // Not fatal: whole-disk installs also boot via the fallback path.
+                        self.log.push(format!("Boot menu entry not created: {e}"));
+                        Ok(())
+                    }
+                }
+            }
+            _ => disk.lock().flush(),
+        };
+        crate::klog!("install: step {} ({}) -> {}", self.step, STEPS[self.step.min(STEPS.len() - 1)], if r.is_ok() { "ok" } else { "FAILED" });
+        r?;
+        self.step += 1;
+        Ok(())
+    }
+
+    fn partition(&mut self, disk: &Disk, g: &Geometry) -> Result<(), String> {
+        let esp_sectors = ESP_MIB * 1024 * 1024 / g.ss;
+        let esp_uuid = random_guid();
+        let data_uuid = random_guid();
+        match self.plan.target {
+            Target::WholeDisk => {
+                let es = entries_sectors(g.ss);
+                let first = (2 + es).next_multiple_of(g.align);
+                let last_usable = g.sectors - 2 - es;
+                let esp = (first, first + esp_sectors - 1);
+                let data_first = (esp.1 + 1).next_multiple_of(g.align);
+                let data_last = ((last_usable + 1) / g.align * g.align) - 1;
+                let mut entries = vec![0u8; 128 * 128];
+                set_entry(&mut entries, 0, ESP_TYPE, &esp_uuid, esp.0, esp.1, "GH.OS.T system");
+                set_entry(&mut entries, 1, DATA_TYPE, &data_uuid, data_first, data_last, "GH.OS.T data");
+                write_tables(disk, g, &entries, &random_guid())?;
+                self.esp = Some((esp.0, esp.1, esp_uuid, 1));
+                self.data = Some((data_first, data_last, data_uuid));
+            }
+            Target::FreeSpace => {
+                let (first, last, bytes) = free_space(self.plan.disk_id).ok_or("no free space on this disk")?;
+                if bytes < MIN_BYTES {
+                    return Err("not enough free space (at least 2 GiB is needed)".into());
+                }
+                let (mut entries, _, _, disk_guid) = read_gpt(disk, g).ok_or("the disk has no GPT partition table")?;
+                let free_slots: Vec<usize> = (0..128).filter(|&i| entries[i * 128..i * 128 + 16].iter().all(|&b| b == 0)).take(2).collect();
+                if free_slots.len() < 2 {
+                    return Err("the partition table is full".into());
+                }
+                let esp = (first, first + esp_sectors - 1);
+                let data_first = (esp.1 + 1).next_multiple_of(g.align);
+                set_entry(&mut entries, free_slots[0], ESP_TYPE, &esp_uuid, esp.0, esp.1, "GH.OS.T system");
+                set_entry(&mut entries, free_slots[1], DATA_TYPE, &data_uuid, data_first, last, "GH.OS.T data");
+                write_tables(disk, g, &entries, &disk_guid)?;
+                self.esp = Some((esp.0, esp.1, esp_uuid, free_slots[0] as u32 + 1));
+                self.data = Some((data_first, last, data_uuid));
+            }
+        }
+        // Make sure stale filesystem signatures inside the new partitions don't confuse anything.
+        let z = vec![0u8; 64 * 1024];
+        for (a, _) in [(self.esp.unwrap().0, 0), (self.data.unwrap().0, 0)] {
+            write(disk, a * g.ss, &z)?;
+        }
+        storage::volumes::mark_dirty();
+        Ok(())
+    }
+}
+

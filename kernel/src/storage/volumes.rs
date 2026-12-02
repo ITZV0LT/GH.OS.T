@@ -1,0 +1,325 @@
+//! Volume manager: finds partitions on every disk, identifies filesystems, mounts and
+//! unmounts them, remembers per-drive choices, and locates the boot volume for persistence.
+
+use super::{Bus, PartIo};
+use crate::fs::diskfs::{DiskMount, Driver, Shared};
+use crate::fs::{Mount, Vfs};
+use crate::partition::{self, Partition};
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+use spin::Mutex;
+
+#[derive(Clone)]
+pub struct Volume {
+    /// Stable id: disk serial/model + partition GUID or offset.
+    pub id: String,
+    pub disk_id: u32,
+    pub disk_model: String,
+    #[allow(dead_code)]
+    pub bus: Bus,
+    pub removable: bool,
+    #[allow(dead_code)]
+    pub scheme: &'static str,
+    pub part: Partition,
+    /// Filesystem we can mount ("FAT32", "exFAT", "ext4"...), if any.
+    pub fs_type: Option<&'static str>,
+    pub can_write: bool,
+    pub label: String,
+    pub mount: Option<String>,
+    pub read_only: bool,
+    pub is_boot: bool,
+}
+
+impl Volume {
+    pub fn display_name(&self) -> String {
+        if !self.label.is_empty() {
+            self.label.clone()
+        } else if !self.part.name.is_empty() && !self.part.name.starts_with("type 0x") {
+            self.part.name.clone()
+        } else {
+            format!("{} partition {}", self.disk_model, self.part.index)
+        }
+    }
+}
+
+pub struct DiskView {
+    pub id: u32,
+    pub model: String,
+    pub bus: Bus,
+    pub bytes: u64,
+    pub sector_size: u32,
+    pub scheme: &'static str,
+}
+
+struct State {
+    volumes: Vec<Volume>,
+    disks: Vec<DiskView>,
+    open: Vec<(String, Shared)>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State { volumes: Vec::new(), disks: Vec::new(), open: Vec::new() });
+static DIRTY: AtomicBool = AtomicBool::new(true);
+static BOOT_ID: Mutex<Option<String>> = Mutex::new(None);
+static INSTALL_CFG: Mutex<Option<String>> = Mutex::new(None);
+
+/// \GHOST\install.cfg from the boot volume (installed systems only).
+pub fn set_install_cfg(cfg: Option<String>) {
+    *INSTALL_CFG.lock() = cfg;
+}
+
+pub fn install_value(key: &str) -> Option<String> {
+    let cfg = INSTALL_CFG.lock();
+    cfg.as_ref()?.lines().find_map(|l| l.strip_prefix(&format!("{key}=")).map(|v| v.trim().to_string()))
+}
+
+pub fn mark_dirty() {
+    DIRTY.store(true, Ordering::Relaxed);
+}
+
+pub fn is_dirty() -> bool {
+    DIRTY.load(Ordering::Relaxed)
+}
+
+pub fn set_boot_id(id: Option<String>) {
+    *BOOT_ID.lock() = id;
+}
+
+pub fn volumes() -> Vec<Volume> {
+    STATE.lock().volumes.clone()
+}
+
+pub fn disks() -> Vec<(DiskView, Vec<Volume>)> {
+    let st = STATE.lock();
+    st.disks
+        .iter()
+        .map(|d| (DiskView { id: d.id, model: d.model.clone(), bus: d.bus, bytes: d.bytes, sector_size: d.sector_size, scheme: d.scheme }, st.volumes.iter().filter(|v| v.disk_id == d.id).cloned().collect()))
+        .collect()
+}
+
+pub fn find(id: &str) -> Option<Volume> {
+    STATE.lock().volumes.iter().find(|v| v.id == id).cloned()
+}
+
+fn part_io(disk_id: u32, p: &Partition) -> Option<PartIo> {
+    Some(PartIo { disk: super::disk(disk_id)?, start: p.byte_start(), len: p.byte_len() })
+}
+
+/// Re-read every disk. Returns (new volume ids, removed volume ids with their mount points).
+pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
+    DIRTY.store(false, Ordering::Relaxed);
+    let boot_id = BOOT_ID.lock().clone();
+    let mut found = Vec::new();
+    let mut disk_views = Vec::new();
+    for (disk_id, disk) in super::disks() {
+        let info = disk.lock().info.clone();
+        let mut read = |off: u64, len: usize| {
+            let mut v = alloc::vec![0u8; len];
+            let _ = disk.lock().read_at(off, &mut v);
+            v
+        };
+        let (scheme, parts) = partition::parse_src(&mut partition::Src { read: &mut read, size: info.bytes(), ss: info.sector_size as u64 });
+        disk_views.push(DiskView { id: disk_id, model: info.model.clone(), bus: info.bus, bytes: info.bytes(), sector_size: info.sector_size, scheme });
+        let disk_key = if info.serial.is_empty() { format!("{}-{}", info.model, info.sectors) } else { info.serial.clone() };
+        for p in parts {
+            let mut v = Volume {
+                id: format!("{}:{}", disk_key.replace(' ', "_"), p.uuid),
+                disk_id,
+                disk_model: info.model.clone(),
+                bus: info.bus,
+                removable: info.removable,
+                scheme,
+                part: p,
+                fs_type: None,
+                can_write: false,
+                label: String::new(),
+                mount: None,
+                read_only: true,
+                is_boot: false,
+            };
+            if let Some(io) = part_io(disk_id, &v.part) {
+                let disk_id2 = disk_id;
+                let part2 = v.part.clone();
+                let mk = move || part_io(disk_id2, &part2).unwrap_or(PartIo { disk: io.disk.clone(), start: 0, len: 0 });
+                if let Ok(mut drv) = Driver::open(mk, true) {
+                    v.fs_type = Some(drv.type_name());
+                    v.can_write = drv.can_write();
+                    v.label = drv.label();
+                    if let (Some(bid), Driver::Fat(f)) = (&boot_id, &mut drv) {
+                        if let Ok(d) = f.read("/GHOST/boot.id") {
+                            v.is_boot = String::from_utf8_lossy(&d).trim() == bid;
+                        }
+                    }
+                }
+            }
+            found.push(v);
+        }
+    }
+    let mut st = STATE.lock();
+    let added: Vec<String> = found.iter().filter(|v| !st.volumes.iter().any(|o| o.id == v.id)).map(|v| v.id.clone()).collect();
+    let removed: Vec<(String, Option<String>)> =
+        st.volumes.iter().filter(|o| !found.iter().any(|v| v.id == o.id)).map(|o| (o.id.clone(), o.mount.clone())).collect();
+    // Keep mount state of volumes that are still present.
+    for v in &mut found {
+        if let Some(old) = st.volumes.iter().find(|o| o.id == v.id) {
+            v.mount = old.mount.clone();
+            v.read_only = old.read_only;
+        }
+    }
+    for (id, _) in &removed {
+        st.open.retain(|(i, _)| i != id);
+    }
+    st.volumes = found;
+    st.disks = disk_views;
+    (added, removed)
+}
+
+fn mount_name(vfs: &Vfs, v: &Volume) -> String {
+    let base: String = v
+        .display_name()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .to_string();
+    let base = if base.is_empty() { format!("disk{}p{}", v.disk_id, v.part.index) } else { base };
+    let mut name = format!("/mnt/{base}");
+    let mut n = 2;
+    while vfs.mounts.iter().any(|m| m.point == name) {
+        name = format!("/mnt/{base}-{n}");
+        n += 1;
+    }
+    name
+}
+
+fn open_shared(v: &Volume, read_only: bool) -> Result<Shared, String> {
+    let mut st = STATE.lock();
+    if let Some((_, s)) = st.open.iter().find(|(i, _)| *i == v.id) {
+        if let Driver::Fat(f) = &mut *s.lock() {
+            f.read_only = read_only;
+        }
+        return Ok(s.clone());
+    }
+    let (disk_id, part) = (v.disk_id, v.part.clone());
+    part_io(disk_id, &part).ok_or("disk is gone")?;
+    let drv = Driver::open(move || part_io(disk_id, &part).unwrap(), read_only)?;
+    let shared = Arc::new(Mutex::new(drv));
+    st.open.push((v.id.clone(), shared.clone()));
+    Ok(shared)
+}
+
+/// Mount a volume at /mnt/<name>. Write access only if requested *and* the driver supports it.
+pub fn mount(vfs: &mut Vfs, id: &str, want_write: bool) -> Result<String, String> {
+    let v = find(id).ok_or("volume not found")?;
+    if let Some(m) = &v.mount {
+        return Ok(m.clone());
+    }
+    let fs_type = v.fs_type.ok_or_else(|| format!("{} isn't supported yet", v.part.fs.unwrap_or("This filesystem")))?;
+    let read_only = !(want_write && v.can_write);
+    let shared = open_shared(&v, read_only)?;
+    let point = mount_name(vfs, &v);
+    vfs.mkdir_all("/mnt");
+    vfs.mounts.push(Mount { point: point.clone(), label: v.display_name(), fs: Box::new(DiskMount { fs: shared, prefix: String::new(), type_name: fs_type }) });
+    vfs.version += 1;
+    let mut st = STATE.lock();
+    if let Some(x) = st.volumes.iter_mut().find(|x| x.id == id) {
+        x.mount = Some(point.clone());
+        x.read_only = read_only;
+    }
+    crate::klog!("mount: {} ({fs_type}) at {point} {}", v.display_name(), if read_only { "read-only" } else { "read-write" });
+    Ok(point)
+}
+
+/// Mount a sub-directory of an already-opened volume somewhere else (used for persistence).
+pub fn mount_subdir(vfs: &mut Vfs, id: &str, prefix: &str, point: &str) -> Result<(), String> {
+    let v = find(id).ok_or("volume not found")?;
+    let shared = open_shared(&v, false)?;
+    {
+        let mut d = shared.lock();
+        if let Driver::Fat(f) = &mut *d {
+            let mut cur = String::new();
+            for part in prefix.split('/').filter(|s| !s.is_empty()) {
+                cur.push('/');
+                cur.push_str(part);
+                if f.stat(&cur).is_err() {
+                    f.mkdir(&cur)?;
+                }
+            }
+        }
+    }
+    vfs.mounts.push(Mount { point: point.into(), label: format!("{} {}", v.display_name(), prefix), fs: Box::new(DiskMount { fs: shared, prefix: prefix.into(), type_name: v.fs_type.unwrap_or("FAT") }) });
+    vfs.version += 1;
+    Ok(())
+}
+
+/// Unmount everything backed by a volume and flush its disk.
+pub fn unmount(vfs: &mut Vfs, id: &str) -> Result<(), String> {
+    let v = find(id).ok_or("volume not found")?;
+    let shared = STATE.lock().open.iter().find(|(i, _)| *i == id).map(|(_, s)| s.clone());
+    if let Some(s) = &shared {
+        vfs.mounts.retain(|m| !m.fs_ptr_eq(s));
+    } else if let Some(m) = &v.mount {
+        vfs.mounts.retain(|x| x.point != *m);
+    }
+    vfs.version += 1;
+    if let Some(d) = super::disk(v.disk_id) {
+        let _ = d.lock().flush();
+    }
+    let mut st = STATE.lock();
+    st.open.retain(|(i, _)| i != id);
+    if let Some(x) = st.volumes.iter_mut().find(|x| x.id == id) {
+        x.mount = None;
+    }
+    crate::klog!("unmount: {}", v.display_name());
+    Ok(())
+}
+
+/// Flush every disk (before shutdown/restart).
+pub fn flush_all() {
+    for (_, d) in super::disks() {
+        let _ = d.lock().flush();
+    }
+}
+
+// ---------------------------------------------------------------- remembered choices
+
+pub const DRIVES_CONF: &str = "/system/config/drives.conf";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Choice {
+    Open,
+    ReadOnly,
+    Ignore,
+}
+
+pub fn remembered(vfs: &Vfs, id: &str) -> Option<Choice> {
+    let text = vfs.read_string(DRIVES_CONF).ok()?;
+    for line in text.lines() {
+        if let Some((k, v)) = line.rsplit_once('=') {
+            if k.trim() == id {
+                return match v.trim() {
+                    "open" => Some(Choice::Open),
+                    "ro" => Some(Choice::ReadOnly),
+                    "ignore" => Some(Choice::Ignore),
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
+pub fn remember(vfs: &mut Vfs, id: &str, c: Choice) {
+    let text = vfs.read_string(DRIVES_CONF).unwrap_or_default();
+    let mut lines: Vec<String> = text.lines().filter(|l| l.rsplit_once('=').map(|(k, _)| k.trim() != id).unwrap_or(true)).map(|l| l.to_string()).collect();
+    let v = match c {
+        Choice::Open => "open",
+        Choice::ReadOnly => "ro",
+        Choice::Ignore => "ignore",
+    };
+    lines.push(format!("{id}={v}"));
+    let _ = vfs.write(DRIVES_CONF, lines.join("\n").as_bytes());
+}
