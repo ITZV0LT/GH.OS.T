@@ -1,8 +1,8 @@
 {
   "version": "0.2.0",
   "file": "ghost-0.2.0.efi",
-  "size": 2463232,
-  "sha256": "2d2660d3395ff850290b04688a24af34c32e7efda32b73d8ff9ba85e08e6fdd7",
-  "signature": "dca8c350db7fefb47c53c1e2aa325a6249940c53283657cb66fb38faa578aeac98f601600f0a2b653cbefc1de556ddb546c9d34f65e3bad141d5fed18b06e604",
+  "size": 2464768,
+  "sha256": "e53835f3c3fb149fc4f93e5e6b87f600bea7b6de3a29a2c716a7ea47250a021f",
+  "signature": "8827f7ce79dcb82e7ec3d3591f084b12b4087fec5dff18ebdc7666308b64e70d3806556027fa167dc45721df2bc30100c3429ab6e483bc7153e4d0b50225910e",
   "notes": "Networking (Ethernet: Intel PRO/1000, Realtek/Killer), automatic signed updates, the Inter font, a notification center with calendar, and smoother animations."
 }
