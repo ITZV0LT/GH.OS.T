@@ -25,6 +25,7 @@ pub struct Bands {
 }
 
 /// A key handed to hardware that encrypts in firmware.
+#[allow(dead_code)] // read by chip drivers that offload encryption
 pub struct HwKey<'a> {
     pub pairwise: bool,
     pub index: u8,
@@ -43,6 +44,15 @@ pub trait WifiHw: Send {
     fn tx(&mut self, frame: &[u8]) -> bool;
     /// Hand the next received frame to `f(frame, signal dBm, freq MHz)`. False if none waiting.
     fn rx(&mut self, f: &mut dyn FnMut(&[u8], i8, u16)) -> bool;
+    /// Start a firmware-run scan of all channels (results arrive as beacons / probe responses
+    /// through `rx`). Return false to have the Wi-Fi layer scan channel by channel instead.
+    fn hw_scan(&mut self, _ssid: &str) -> bool {
+        false
+    }
+    /// True while a firmware scan started by `hw_scan` is running.
+    fn scanning(&self) -> bool {
+        false
+    }
     /// Called before authenticating with an AP (firmware: add MAC/station context, stay on channel).
     fn prepare(&mut self, _bss: &Bss) {}
     /// Association finished (firmware: mark the station associated, set AID).
@@ -108,6 +118,8 @@ struct Manager {
     scan_next: u64,
     last_scan: u64,
     scan_ssid: String,
+    /// The card's firmware is doing the scan.
+    hw_scanning: bool,
     target: Option<Profile>,
     link: Option<Link>,
     rx_queue: VecDeque<Vec<u8>>,
@@ -192,11 +204,24 @@ impl Manager {
         self.scan_next = 0;
         self.scan_ssid = ssid.into();
         self.phase = Phase::Scanning;
+        self.hw_scanning = self.hw.hw_scan(ssid);
+        self.scan_next = now() + 15_000; // firmware scans: give up after 15 s
+        if !self.hw_scanning {
+            self.scan_next = 0;
+        }
         self.changed();
     }
 
     fn scan_step(&mut self) {
         let t = now();
+        if self.hw_scanning {
+            if self.hw.scanning() && t < self.scan_next {
+                return;
+            }
+            self.hw_scanning = false;
+            self.scan_index = self.scan_channels.len();
+            self.scan_next = 0;
+        }
         if t < self.scan_next {
             return;
         }
@@ -728,6 +753,7 @@ pub fn attach(driver: &'static str, name: String, hw: Box<dyn WifiHw>) {
         scan_next: 0,
         last_scan: 0,
         scan_ssid: String::new(),
+        hw_scanning: false,
         target: None,
         link: None,
         rx_queue: VecDeque::new(),
@@ -776,6 +802,7 @@ pub fn poll() {
 pub struct Network {
     pub ssid: String,
     pub signal: i8,
+    #[allow(dead_code)]
     pub bars: u8,
     pub security: Security,
     pub freq: u16,
@@ -789,6 +816,7 @@ pub struct Status {
     pub phase: Option<Phase>,
     pub ssid: Option<String>,
     pub signal: i8,
+    #[allow(dead_code)]
     pub bars: u8,
     pub error: Option<String>,
     pub generation: u64,

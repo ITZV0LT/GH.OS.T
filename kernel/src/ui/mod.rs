@@ -183,6 +183,8 @@ pub struct Desktop {
     update_found: Option<crate::update::Release>,
     update_boot_done: bool,
     wifi_gen: u64,
+    log_saved_ms: u64,
+    log_saved_total: u64,
     hits: Hits,
     hover: Option<u32>,
     desk_sel: Option<usize>,
@@ -267,6 +269,8 @@ impl Desktop {
             update_found: None,
             update_boot_done: false,
             wifi_gen: 0,
+            log_saved_ms: 0,
+            log_saved_total: 0,
             hits: Hits::default(),
             hover: None,
             desk_sel: None,
@@ -1919,6 +1923,13 @@ impl Desktop {
             self.sys.notify(&t, &b, l);
         }
         self.update_tick();
+        // Keep a copy of the system log on the boot drive (\GHOST\configoot-log.txt) so
+        // problems on real hardware can be read afterwards from another computer.
+        if now - self.log_saved_ms > 3000 && crate::syslog::total() != self.log_saved_total {
+            self.log_saved_ms = now;
+            self.log_saved_total = crate::syslog::total();
+            let _ = self.sys.vfs.write("/system/config/boot-log.txt", crate::syslog::text().as_bytes());
+        }
         if let Some(text) = crate::wifi::take_known_text() {
             let _ = self.sys.vfs.write("/system/config/wifi.conf", text.as_bytes());
         }

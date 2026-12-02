@@ -31,7 +31,12 @@ pub enum Outcome {
     /// Reply with this EAPOL frame and keep waiting.
     Reply(Vec<u8>),
     /// Reply, then install these keys (end of the 4-way handshake).
-    Installed { reply: Vec<u8>, gtk: Option<(u8, Vec<u8>)>, igtk: Option<(u16, Vec<u8>)> },
+    Installed {
+        reply: Vec<u8>,
+        gtk: Option<(u8, Vec<u8>)>,
+        #[allow(dead_code)] // for verifying protected broadcast management frames (BIP)
+        igtk: Option<(u16, Vec<u8>)>,
+    },
     /// Group key rekey.
     Group { reply: Vec<u8>, gtk: (u8, Vec<u8>) },
     Ignore,

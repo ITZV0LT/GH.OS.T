@@ -7,6 +7,9 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $buildProfile = if ($Debug) { 'debug' } else { 'release' }
 
+# Device firmware that ships inside the drivers (downloaded once, hash-checked).
+& (Join-Path $PSScriptRoot 'firmware\fetch.ps1')
+
 Push-Location (Join-Path $root 'kernel')
 try {
     if ($Debug) { cargo build } else { cargo build --release }

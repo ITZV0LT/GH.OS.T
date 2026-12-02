@@ -185,6 +185,10 @@ fn main() -> Status {
             let _ = vfs.write("/system/config/settings.conf", settings::serialize().as_bytes());
         }
     }
+    // keep the previous boot's log next to the new one
+    if let Ok(old) = vfs.read("/system/config/boot-log.txt") {
+        let _ = vfs.write("/system/config/boot-log-previous.txt", &old);
+    }
     if let Ok(text) = vfs.read_string("/system/config/wifi.conf") {
         wifi::load_known(&text);
     }

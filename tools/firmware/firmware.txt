@@ -1,0 +1,8 @@
+# Device firmware built into GH.OS.T's drivers.
+# Fetched from linux-firmware by tools/firmware/fetch.ps1 (run automatically by tools/build.ps1),
+# checked against these SHA-256 hashes, and stored in kernel/firmware/ (not committed).
+# Each file's licence travels with it in kernel/firmware/ and in the release notes.
+#
+# file                              sha256                                                            source path in linux-firmware
+iwlwifi-cc-a0-77.ucode              19db22bb74427b2be3490ea3dcd19f1a4f1821233c9bfdec822be5a10cf8d335  intel/iwlwifi/iwlwifi-cc-a0-77.ucode
+LICENCE.iwlwifi_firmware            -                                                                 LICENSES/LICENCE.iwlwifi_firmware

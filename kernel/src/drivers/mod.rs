@@ -10,6 +10,7 @@
 pub mod ahci;
 pub mod display;
 pub mod e1000;
+pub mod iwlwifi;
 pub mod nvme;
 pub mod pci;
 pub mod ps2;
@@ -127,6 +128,7 @@ fn builtin_drivers() -> Vec<Box<dyn Driver>> {
         Box::new(nvme::Nvme::default()),
         Box::new(e1000::E1000::default()),
         Box::new(wifisim::WifiSim::default()),
+        Box::new(iwlwifi::IwlWifi::default()),
         Box::new(rtl8168::Rtl8168::default()),
         Box::new(wifi::Wifi::default()),
     ]

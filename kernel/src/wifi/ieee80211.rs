@@ -1,4 +1,5 @@
 //! IEEE 802.11 frames: parsing what access points send and building what a station sends.
+#![allow(dead_code)] // the full set of suites/elements, for drivers and later features
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -188,6 +189,8 @@ pub struct Bss {
     pub freq: u16,
     pub signal: i8,
     pub capability: u16,
+    /// Beacon interval in time units (1.024 ms).
+    pub beacon_int: u16,
     pub rates: Vec<u8>,
     pub rsn: Option<Rsn>,
     /// The raw RSN element (must match what the AP repeats in EAPOL message 3).
@@ -250,7 +253,8 @@ pub fn parse_bss(frame: &[u8], freq: u16, signal: i8, now: u64) -> Option<Bss> {
     }
     let bssid = mac_at(frame, 16);
     let capability = rd16(frame, 34);
-    let mut b = Bss { bssid, ssid: String::new(), freq, signal, capability, rates: Vec::new(), rsn: None, rsn_ie: Vec::new(), wpa1: false, seen_ms: now };
+    let beacon_int = rd16(frame, 32);
+    let mut b = Bss { bssid, ssid: String::new(), freq, signal, capability, beacon_int, rates: Vec::new(), rsn: None, rsn_ie: Vec::new(), wpa1: false, seen_ms: now };
     for (id, data) in ies(&frame[36..]) {
         match id {
             IE_SSID => b.ssid = String::from_utf8_lossy(data).into_owned(),

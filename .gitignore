@@ -6,3 +6,6 @@ build/
 # signing keys never belong in the repo
 *.key
 .vercel
+
+# device firmware is fetched at build time (tools/firmware)
+kernel/firmware/
