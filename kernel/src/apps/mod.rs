@@ -158,6 +158,10 @@ pub enum Action {
     Prompt { title: String, body: String, buttons: Vec<(String, Action)> },
     Shutdown,
     Reboot,
+    /// Join a Wi-Fi network (empty password = use the saved one / open network).
+    WifiConnect { ssid: String, password: String },
+    WifiDisconnect,
+    WifiForget(String),
     /// Look for a GH.OS.T update (true = asked by the user, so report "up to date" too).
     CheckUpdates(bool),
     /// Download, verify and install the update found by the last check.
@@ -195,6 +199,8 @@ pub enum Action {
 }
 
 pub enum AskThen {
+    /// Password for this Wi-Fi network.
+    WifiPassword(String),
     Rename(String),
     NewFolder(String),
     NewFile(String),

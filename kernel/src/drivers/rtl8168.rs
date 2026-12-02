@@ -227,13 +227,10 @@ impl Driver for Rtl8168 {
         !self.devices.is_empty()
     }
     fn start(&mut self) -> Result<(), String> {
-        if crate::net::status().adapter.is_some() {
-            return Err("another adapter is already in use".into());
-        }
         let d = self.devices[0].clone();
         let card = Card::init(&d)?;
         let name = if d.device == 0x2600 || d.device == 0x3000 || d.device == 0x2502 { "Killer Ethernet" } else { "Realtek Ethernet" };
-        crate::net::attach(MANIFEST.id, format!("{name} ({:04X}:{:04X})", d.vendor, d.device), Box::new(card));
+        crate::net::attach(MANIFEST.id, format!("{name} ({:04X}:{:04X})", d.vendor, d.device), false, Box::new(card));
         self.started = Some(d);
         Ok(())
     }

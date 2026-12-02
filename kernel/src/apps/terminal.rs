@@ -56,6 +56,7 @@ const HELP: &[(&str, &str)] = &[
     ("lspci", "list PCI devices"),
     ("mounts", "list mounted filesystems"),
     ("net / ip", "network status"),
+    ("wifi [scan|connect|disconnect|forget]", "Wi-Fi networks"),
     ("fetch <url> [file]", "download over HTTP/HTTPS"),
     ("update", "check for GH.OS.T updates"),
     ("mem", "memory usage"),
@@ -425,6 +426,53 @@ impl Terminal {
                 }
             }
             "update" => sys.actions.push(Action::CheckUpdates(true)),
+            "wifi" => match arg0 {
+                "" | "list" | "status" => {
+                    let st = crate::wifi::status();
+                    match &st.adapter {
+                        None => self.out("No Wi-Fi adapter with a working driver.", Tone::Dim),
+                        Some(a) => {
+                            let state = match (&st.phase, &st.ssid) {
+                                (Some(crate::wifi::Phase::Connected), Some(s)) => format!("connected to {s} ({} dBm)", st.signal),
+                                (Some(p), Some(s)) if *p != crate::wifi::Phase::Idle => format!("{p:?} {s}"),
+                                (Some(p), _) => format!("{p:?}"),
+                                _ => "-".into(),
+                            };
+                            self.out(&format!("{a}: {state}"), Tone::Normal);
+                            if let Some(e) = &st.error {
+                                self.out(&format!("  last error: {e}"), Tone::Warn);
+                            }
+                        }
+                    }
+                    for n in crate::wifi::networks() {
+                        let bars = ["    ", "#   ", "##  ", "### ", "####"][n.bars as usize];
+                        let mark = if n.connected { "*" } else if n.known { "+" } else { " " };
+                        self.out(&format!(" {mark} {bars} {:>4} dBm  ch {:<3} {:<18} {}", n.signal, crate::wifi::ieee80211::channel_of(n.freq), n.security.label(), n.ssid), Tone::Normal);
+                    }
+                }
+                "scan" => {
+                    crate::wifi::scan();
+                    self.out("Scanning... run `wifi` in a moment to see the list.", Tone::Dim);
+                }
+                "connect" => match args.get(1) {
+                    Some(ssid) => {
+                        let pw = args.get(2).cloned().unwrap_or_default();
+                        crate::wifi::connect(ssid, &pw, "");
+                        self.out(&format!("Connecting to {ssid}..."), Tone::Dim);
+                    }
+                    None => self.out("usage: wifi connect <name> [password]", Tone::Bad),
+                },
+                "disconnect" => crate::wifi::disconnect(),
+                "forget" => match args.get(1) {
+                    Some(ssid) => crate::wifi::forget(ssid),
+                    None => self.out("usage: wifi forget <name>", Tone::Bad),
+                },
+                "selftest" => match crate::wifi::crypto::selftest() {
+                    Ok(()) => self.out("Wi-Fi crypto self-test passed (PBKDF2, PRF, CCMP, AES key wrap).", Tone::Ok),
+                    Err(e) => self.out(&format!("Wi-Fi crypto self-test FAILED: {e}"), Tone::Bad),
+                },
+                _ => self.out("usage: wifi [scan | connect <name> [password] | disconnect | forget <name> | selftest]", Tone::Bad),
+            },
             "mem" | "free" => {
                 let (u, t) = crate::heap::stats();
                 self.out(&format!("heap: {} used / {} ({}%)", fs::human_size(u as u64), fs::human_size(t as u64), u * 100 / t.max(1)), Tone::Normal);

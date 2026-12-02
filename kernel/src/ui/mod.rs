@@ -36,6 +36,9 @@ const DESKTOP_CONF: &str = "/system/config/desktop.conf";
 const T_HOME: u32 = 1;
 const T_TRAY_NET: u32 = 10;
 const T_NET_SETTINGS: u32 = 51;
+const T_WIFI_SCAN: u32 = 52;
+/// Wi-Fi network rows in the network flyout.
+const T_WIFI_ROW: u32 = 3000;
 const T_TRAY_WD: u32 = 11;
 const T_TRAY_CLOCK: u32 = 12;
 const T_TRAY_MEM: u32 = 13;
@@ -179,6 +182,7 @@ pub struct Desktop {
     progress: Option<(usize, Option<usize>)>,
     update_found: Option<crate::update::Release>,
     update_boot_done: bool,
+    wifi_gen: u64,
     hits: Hits,
     hover: Option<u32>,
     desk_sel: Option<usize>,
@@ -262,6 +266,7 @@ impl Desktop {
             progress: None,
             update_found: None,
             update_boot_done: false,
+            wifi_gen: 0,
             hits: Hits::default(),
             hover: None,
             desk_sel: None,
@@ -567,6 +572,9 @@ impl Desktop {
             Action::Shutdown => self.power(true),
             Action::Reboot => self.power(false),
             Action::CheckUpdates(manual) => self.check_updates(manual),
+            Action::WifiConnect { ssid, password } => crate::wifi::connect(&ssid, &password, ""),
+            Action::WifiDisconnect => crate::wifi::disconnect(),
+            Action::WifiForget(ssid) => crate::wifi::forget(&ssid),
             Action::InstallUpdate => self.install_update(),
             Action::StopDriver(i, disable) => {
                 self.sys.drivers.stop(i, disable);
@@ -755,6 +763,10 @@ impl Desktop {
             AskThen::Rename(p) => fileops::rename(&mut self.sys, &p, text),
             AskThen::NewFolder(d) => fileops::new_folder(&mut self.sys, &d, text),
             AskThen::NewFile(d) => fileops::new_file(&mut self.sys, &d, text),
+            AskThen::WifiPassword(ssid) => {
+                crate::wifi::connect(&ssid, text, "");
+                self.flyout = Flyout::Network;
+            }
         }
         self.desk_cache = None;
     }
@@ -1350,6 +1362,14 @@ impl Desktop {
                     self.open(AppId::Settings, Some("cat:Network & Internet".into()));
                     return;
                 }
+                Some((T_WIFI_SCAN, _)) => {
+                    crate::wifi::scan();
+                    return;
+                }
+                Some((t, _)) if self.flyout == Flyout::Network && (T_WIFI_ROW..T_WIFI_ROW + 100).contains(&t) => {
+                    self.wifi_row_click((t - T_WIFI_ROW) as usize);
+                    return;
+                }
                 Some((T_FLYOUT, _)) => return,
                 // Clicking the button that opened a flyout closes it again.
                 Some((T_TRAY_CLOCK, _)) if self.flyout == Flyout::Calendar => {
@@ -1402,6 +1422,9 @@ impl Desktop {
                 }
                 T_TRAY_NET => {
                     self.flyout = if self.flyout == Flyout::Network { Flyout::None } else { Flyout::Network };
+                    if self.flyout == Flyout::Network {
+                        crate::wifi::scan();
+                    }
                     return;
                 }
                 T_TRAY_CLOCK => {
@@ -1896,6 +1919,16 @@ impl Desktop {
             self.sys.notify(&t, &b, l);
         }
         self.update_tick();
+        if let Some(text) = crate::wifi::take_known_text() {
+            let _ = self.sys.vfs.write("/system/config/wifi.conf", text.as_bytes());
+        }
+        let wg = crate::wifi::status().generation;
+        if wg != self.wifi_gen {
+            self.wifi_gen = wg;
+            if self.flyout == Flyout::Network {
+                self.dirty = true;
+            }
+        }
         if crate::storage::volumes::is_dirty() {
             self.storage_changed(false);
         }
@@ -2147,8 +2180,8 @@ impl Desktop {
             Flyout::Calendar => self.fade_layer(fr, ft, 14, |me| me.draw_center(&th)),
             Flyout::None => {}
         }
-        // Banners live inside the notification center while it's open.
-        if self.flyout != Flyout::Calendar {
+        // Banners wait while a flyout (notification center, network) is open.
+        if self.flyout == Flyout::None {
             self.draw_toasts(&th);
         }
         self.draw_tooltip(&th);
@@ -2398,8 +2431,10 @@ impl Desktop {
             tray_icon(self, &mut rx, T_TRAY_WD, Icon::Shield, c);
         }
         if settings::on("tray_network") {
-            let net_color = if crate::net::online() { th.text } else { th.faint };
-            tray_icon(self, &mut rx, T_TRAY_NET, Icon::Network, net_color);
+            let ns = crate::net::status();
+            let net_color = if ns.online() { th.text } else { th.faint };
+            let net_icon = if ns.wireless || (!ns.online() && crate::wifi::status().adapter.is_some()) { Icon::Wifi } else { Icon::Network };
+            tray_icon(self, &mut rx, T_TRAY_NET, net_icon, net_color);
         }
         if settings::on("tray_memory") {
             let (used, total) = crate::heap::stats();
@@ -2522,49 +2557,133 @@ impl Desktop {
         Rect::new(self.w - w - 10, self.h - self.taskbar_h() - h - 10, w, h)
     }
 
+    /// Click on a Wi-Fi network in the flyout: join it (asking for a password if needed), or
+    /// offer Disconnect / Forget for the current or a saved one.
+    fn wifi_row_click(&mut self, i: usize) {
+        let nets = crate::wifi::networks();
+        let Some(n) = nets.get(i).cloned() else { return };
+        if n.connected || n.known {
+            let mut items = alloc::vec![MenuItem::header(&n.ssid)];
+            if n.connected {
+                items.push(MenuItem::new("Disconnect", Action::WifiDisconnect).icon(Icon::Wifi));
+            } else {
+                items.push(MenuItem::new("Connect", Action::WifiConnect { ssid: n.ssid.clone(), password: String::new() }).icon(Icon::Wifi));
+            }
+            items.push(MenuItem::new("Forget this network", Action::WifiForget(n.ssid.clone())));
+            self.open_menu(items);
+            return;
+        }
+        match n.security {
+            crate::wifi::ieee80211::Security::Open => crate::wifi::connect(&n.ssid, "", ""),
+            crate::wifi::ieee80211::Security::Legacy => self.sys.notify("Can't join this network", &format!("\"{}\" uses outdated security (WEP or TKIP) that GH.OS.T doesn't support.", n.ssid), Level::Warning),
+            sec => {
+                self.flyout = Flyout::None;
+                self.run_action(Action::Ask {
+                    title: format!("Connect to {}", n.ssid),
+                    body: format!("Enter the network password ({}).", sec.label()),
+                    initial: String::new(),
+                    ok: "Connect".into(),
+                    then: AskThen::WifiPassword(n.ssid.clone()),
+                });
+            }
+        }
+    }
+
+    fn signal_bars(&mut self, x: i32, y: i32, bars: u8, on: u32, off: u32) {
+        for k in 0..4 {
+            let h = 5 + k * 4;
+            let r = Rect::new(x + k * 6, y + 18 - h, 4, h);
+            self.back.round_rect(r, 1, if (k as u8) < bars { on } else { off }, 255);
+        }
+    }
+
     fn draw_network_flyout(&mut self, th: &Theme) {
-        let st = crate::net::status();
-        let wifi = crate::drivers::wifi::adapters();
-        let rows = st.adapter.is_some() as i32 + wifi.len() as i32;
-        let h = 176 + rows.max(1) * 64;
-        let r = self.flyout_rect(380, h);
+        use crate::wifi::Phase;
+        let adapters = crate::net::adapters();
+        let wired: Vec<crate::net::Status> = adapters.iter().filter(|a| !a.wireless).cloned().collect();
+        let ws = crate::wifi::status();
+        let nets: Vec<crate::wifi::Network> = crate::wifi::networks().into_iter().take(8).collect();
+        let unsupported: Vec<String> = if ws.adapter.is_none() { crate::drivers::wifi::adapters().into_iter().map(|a| a.name).collect() } else { Vec::new() };
+        let wifi_rows = if ws.adapter.is_some() { nets.len().max(1) as i32 } else { 0 };
+        let h = 138 + wired.len() as i32 * 64 + if ws.adapter.is_some() { 44 + wifi_rows * 48 } else { 0 } + unsupported.len() as i32 * 64 + if wired.is_empty() && ws.adapter.is_none() && unsupported.is_empty() { 30 } else { 0 };
+        let r = self.flyout_rect(400, h);
         widgets::panel(&mut self.back, th, r);
         self.hits.add(r, T_FLYOUT);
         font::draw(&mut self.back, r.x + 20, r.y + 18, "Network", th.text, Style::Title);
-        let (summary, color) = match &st.adapter {
-            None => ("No network adapter", th.warn),
-            Some(_) if !st.link => ("Cable unplugged", th.warn),
-            Some(_) if st.ip.is_none() => ("Connecting...", th.dim),
-            Some(_) => ("Connected to the internet", th.ok),
+        let online = crate::net::status();
+        let (summary, color) = if online.online() {
+            (format!("Connected via {}", if online.wireless { ws.ssid.clone().unwrap_or_else(|| "Wi-Fi".into()) } else { "Ethernet".into() }), th.ok)
+        } else if matches!(ws.phase, Some(Phase::Authenticating | Phase::Associating | Phase::Handshake)) || (ws.phase == Some(Phase::Connected)) {
+            (format!("Connecting to {}...", ws.ssid.clone().unwrap_or_default()), th.dim)
+        } else if let Some(e) = &ws.error {
+            (e.clone(), th.warn)
+        } else {
+            ("Not connected".to_string(), th.warn)
         };
-        font::draw(&mut self.back, r.x + 20, r.y + 50, summary, color, Style::Body);
-        let mut y = r.y + 88;
-        if let Some(a) = &st.adapter {
+        font::draw_fit(&mut self.back, r.x + 20, r.y + 50, &summary, color, Style::Body, r.w - 40);
+        let mut y = r.y + 84;
+        for a in &wired {
             let card = Rect::new(r.x + 12, y, r.w - 24, 56);
-            self.back.round_rect(card, 8, if st.online() { th.accent_soft() } else { th.surface2 }, 255);
-            icons::draw(&mut self.back, Icon::Network, Rect::new(card.x + 14, card.y + 14, 28, 28), if st.online() { th.accent } else { th.dim });
-            font::draw_fit(&mut self.back, card.x + 54, card.y + 9, &format!("Ethernet - {a}"), th.text, Style::Body, card.w - 66);
-            let detail = match &st.ip {
-                Some(ip) => format!("{ip}  -  via {}", st.gateway.as_deref().unwrap_or("-")),
-                None => st.mac.clone(),
+            let on = a.online();
+            self.back.round_rect(card, 8, if on { th.accent_soft() } else { th.surface2 }, 255);
+            icons::draw(&mut self.back, Icon::Network, Rect::new(card.x + 14, card.y + 14, 28, 28), if on { th.accent } else { th.dim });
+            font::draw_fit(&mut self.back, card.x + 54, card.y + 9, &format!("Ethernet - {}", a.adapter.clone().unwrap_or_default()), th.text, Style::Body, card.w - 66);
+            let detail = match (&a.ip, a.link) {
+                (Some(ip), _) => format!("{ip}  -  via {}", a.gateway.as_deref().unwrap_or("-")),
+                (None, true) => "Getting an address...".into(),
+                (None, false) => "Cable unplugged".into(),
             };
             font::draw_fit(&mut self.back, card.x + 54, card.y + 30, &detail, th.faint, Style::Small, card.w - 66);
             y += 64;
         }
-        for w in &wifi {
+        if ws.adapter.is_some() {
+            font::draw(&mut self.back, r.x + 20, y + 8, "Wi-Fi", th.text, Style::Bold);
+            let sb = Rect::new(r.right() - 102, y + 2, 90, 30);
+            self.hits.add(sb, T_WIFI_SCAN);
+            let scanning = ws.phase == Some(Phase::Scanning);
+            widgets::button(&mut self.back, th, sb, if scanning { "Scanning" } else { "Refresh" }, false, self.hover == Some(T_WIFI_SCAN));
+            y += 44;
+            if nets.is_empty() {
+                font::draw(&mut self.back, r.x + 20, y + 12, if scanning { "Looking for networks..." } else { "No networks found." }, th.dim, Style::Body);
+            }
+            for (i, n) in nets.iter().enumerate() {
+                let row = Rect::new(r.x + 12, y, r.w - 24, 44);
+                let tag = T_WIFI_ROW + i as u32;
+                self.hits.add(row, tag);
+                let connecting = !n.connected && ws.ssid.as_deref() == Some(n.ssid.as_str()) && matches!(ws.phase, Some(Phase::Authenticating | Phase::Associating | Phase::Handshake));
+                if n.connected {
+                    self.back.round_rect(row, 8, th.accent_soft(), 255);
+                } else if self.hover == Some(tag) {
+                    self.back.round_rect(row, 8, th.hover, 255);
+                }
+                let on = if n.connected { th.accent } else { th.text };
+                self.signal_bars(row.x + 12, row.y + 12, n.bars, on, th.border);
+                font::draw_fit(&mut self.back, row.x + 48, row.y + 5, &n.ssid, th.text, if n.connected { Style::Bold } else { Style::Body }, row.w - 60);
+                let band = if n.freq > 5000 { "5 GHz" } else { "2.4 GHz" };
+                let state = if n.connected {
+                    "Connected"
+                } else if connecting {
+                    "Connecting..."
+                } else if n.known {
+                    "Saved"
+                } else {
+                    ""
+                };
+                let sub = if state.is_empty() { format!("{}  -  {band}", n.security.label()) } else { format!("{state}  -  {}  -  {band}", n.security.label()) };
+                font::draw_fit(&mut self.back, row.x + 48, row.y + 25, &sub, if n.connected { th.accent } else { th.faint }, Style::Small, row.w - 60);
+                y += 48;
+            }
+        }
+        for name in &unsupported {
             let card = Rect::new(r.x + 12, y, r.w - 24, 56);
             self.back.round_rect(card, 8, th.surface2, 255);
             icons::draw(&mut self.back, Icon::Wifi, Rect::new(card.x + 14, card.y + 14, 28, 28), th.dim);
-            font::draw_fit(&mut self.back, card.x + 54, card.y + 9, &w.name, th.text, Style::Body, card.w - 66);
-            font::draw(&mut self.back, card.x + 54, card.y + 30, "Wi-Fi support is coming in an update", th.faint, Style::Small);
+            font::draw_fit(&mut self.back, card.x + 54, card.y + 9, name, th.text, Style::Body, card.w - 66);
+            font::draw(&mut self.back, card.x + 54, card.y + 30, "No driver for this Wi-Fi card yet", th.faint, Style::Small);
             y += 64;
         }
-        if st.adapter.is_none() && wifi.is_empty() {
-            font::draw(&mut self.back, r.x + 20, y, "No supported Ethernet or Wi-Fi adapter was found.", th.dim, Style::Body);
-        }
-        let c = &st.counters;
-        if st.adapter.is_some() {
-            font::draw(&mut self.back, r.x + 20, r.bottom() - 74, &format!("{} received  -  {} sent", crate::fs::human_size(c.rx_bytes), crate::fs::human_size(c.tx_bytes)), th.faint, Style::Small);
+        if wired.is_empty() && ws.adapter.is_none() && unsupported.is_empty() {
+            font::draw(&mut self.back, r.x + 20, y, "No network adapters were found.", th.dim, Style::Body);
         }
         let b = Rect::new(r.x + 12, r.bottom() - 48, r.w - 24, 36);
         self.hits.add(b, T_NET_SETTINGS);
@@ -2652,7 +2771,8 @@ impl Desktop {
         }
         if let Some(text) = &m.input {
             let f = Rect::new(r.x + 28, r.y + 74 + lines.len() as i32 * 20, r.w - 56, 38);
-            let text = text.clone();
+            // passwords are shown as dots
+            let text = if matches!(m.then, Some(AskThen::WifiPassword(_))) { "\u{2022}".repeat(text.chars().count()) } else { text.clone() };
             widgets::text_field(&mut self.back, th, f, &text, "", true, self.sys.blink);
         }
         if let Some((got, total)) = self.progress {

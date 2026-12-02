@@ -8,6 +8,8 @@
 #   -TargetBus nvme|sata bus for the target disk (default nvme)
 #   -Display gtk|sdl     window backend (sdl renders through the GPU and may feel smoother)
 #   -Net e1000|none      network card (default e1000 on QEMU's NAT, which gives DHCP and DNS)
+#   -WifiSim             add the simulated Wi-Fi card (start the access point first, in WSL:
+#                        sudo sh tools/wifisim/sim.sh start wpa2   -- see tools/wifisim)
 #   -NoBuild -Headless -NoAccel -Memory 2G
 #
 # The mouse works without clicking in: GH.OS.T uses QEMU's absolute pointer (no capture needed).
@@ -19,7 +21,7 @@ param(
     [ValidateSet('disk', 'iso', 'usb', 'none')][string]$Media = 'disk',
     [string]$Target = '', [ValidateSet('nvme', 'sata')][string]$TargetBus = 'nvme',
     [ValidateSet('gtk', 'sdl')][string]$Display = 'gtk',
-    [ValidateSet('e1000', 'none')][string]$Net = 'e1000',
+    [ValidateSet('e1000', 'none')][string]$Net = 'e1000', [switch]$WifiSim,
     [string]$Memory = '1G', [int]$MonitorPort = 4444
 )
 $ErrorActionPreference = 'Stop'
@@ -52,6 +54,8 @@ $qargs = @(
 )
 # Networking: QEMU's user-mode NAT (DHCP + DNS built in) behind an emulated Intel e1000.
 if ($Net -eq 'none') { $qargs += @('-net', 'none') } else { $qargs += @('-nic', "user,model=$Net") }
+# Simulated Wi-Fi: a second card whose MAC (02:57:49:..) marks it as the pipe to tools/wifisim/bridge.py.
+if ($WifiSim) { $qargs += @('-netdev', 'stream,id=wsim,server=off,addr.type=inet,addr.host=127.0.0.1,addr.port=5555,reconnect-ms=1000', '-device', 'e1000,netdev=wsim,mac=02:57:49:46:49:01') }
 switch ($Media) {
     'disk' { $qargs += @('-drive', "id=boot,format=raw,file=$img,if=none", '-device', 'ide-hd,drive=boot,bootindex=0') }
     'iso' { $qargs += @('-drive', "id=cd,format=raw,file=$iso,if=none,media=cdrom,readonly=on", '-device', 'ide-cd,drive=cd,bootindex=0') }

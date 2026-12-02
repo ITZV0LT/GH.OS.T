@@ -1,6 +1,7 @@
-//! Networking: a network-card abstraction ([`Nic`]) that Ethernet drivers register with, and the
-//! smoltcp TCP/IP stack on top of it (DHCP, DNS, TCP). Everything is polled from the main loop;
-//! blocking helpers ([`resolve`], [`tcp::TcpStream`]) poll the stack themselves while they wait.
+//! Networking: a network-card abstraction ([`Nic`]) that Ethernet and Wi-Fi drivers register
+//! with, and the smoltcp TCP/IP stack on top of it (DHCP, DNS, TCP). Every adapter gets its own
+//! stack; connections go through the primary one (the first that's online). Everything is polled
+//! from the main loop; blocking helpers ([`resolve`], [`tcp::TcpStream`]) poll while they wait.
 
 pub mod http;
 pub mod rng;
@@ -16,7 +17,8 @@ use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 use spin::Mutex;
 
-/// A network card, implemented by Ethernet drivers (e1000, rtl8168, ...).
+/// A network card as seen by the IP stack: Ethernet frames in and out. Wi-Fi adapters translate
+/// to and from 802.11 and report link-up only while associated.
 pub trait Nic: Send {
     fn mac(&self) -> [u8; 6];
     fn link_up(&self) -> bool;
@@ -35,7 +37,9 @@ pub struct Counters {
 }
 
 pub(crate) struct Net {
-    driver: &'static str,
+    pub(crate) driver: &'static str,
+    wireless: bool,
+    link: bool,
     adapter: String,
     nic: Box<dyn Nic>,
     pub(crate) iface: Interface,
@@ -48,7 +52,8 @@ pub(crate) struct Net {
     counters: Counters,
 }
 
-pub(crate) static NET: Mutex<Option<Net>> = Mutex::new(None);
+/// Every attached adapter, in attach order (Ethernet drivers start before Wi-Fi).
+pub(crate) static NETS: Mutex<Vec<Net>> = Mutex::new(Vec::new());
 
 pub fn now() -> Instant {
     Instant::from_millis(crate::time::uptime_ms() as i64)
@@ -114,6 +119,16 @@ impl Device for Dev<'_> {
 impl Net {
     /// Run the stack once. Returns true if anything happened.
     pub(crate) fn poll(&mut self) -> bool {
+        // Link came up (cable plugged in / Wi-Fi associated): ask for an address right away.
+        let link = self.nic.link_up();
+        if link != self.link {
+            self.link = link;
+            crate::klog!("net: {} link {}", self.adapter, if link { "up" } else { "down" });
+            self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).reset();
+            if !link {
+                self.deconfigure();
+            }
+        }
         let mut dev = Dev { nic: &mut *self.nic, c: &mut self.counters };
         let changed = self.iface.poll(now(), &mut dev, &mut self.sockets) != smoltcp::iface::PollResult::None;
         let event = self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll().map(|e| match e {
@@ -123,7 +138,7 @@ impl Net {
         let had_event = event.is_some();
         match event {
             Some(Some((addr, router, servers))) => {
-                crate::klog!("net: DHCP address {addr}, gateway {router:?}, dns {servers:?}");
+                crate::klog!("net: {} DHCP address {addr}, gateway {router:?}, dns {servers:?}", self.adapter);
                 self.iface.update_ip_addrs(|a| {
                     a.clear();
                     let _ = a.push(IpCidr::Ipv4(addr));
@@ -144,18 +159,22 @@ impl Net {
             }
             Some(None) => {
                 if self.ip.is_some() {
-                    crate::klog!("net: DHCP lease lost");
+                    crate::klog!("net: {} DHCP lease lost", self.adapter);
                 }
-                self.iface.update_ip_addrs(|a| a.clear());
-                self.iface.routes_mut().remove_default_ipv4_route();
-                self.ip = None;
-                self.gateway = None;
-                self.dns_servers.clear();
-                self.reset_dns();
+                self.deconfigure();
             }
             None => {}
         }
         changed || had_event
+    }
+
+    fn deconfigure(&mut self) {
+        self.iface.update_ip_addrs(|a| a.clear());
+        self.iface.routes_mut().remove_default_ipv4_route();
+        self.ip = None;
+        self.gateway = None;
+        self.dns_servers.clear();
+        self.reset_dns();
     }
 
     fn reset_dns(&mut self) {
@@ -167,12 +186,29 @@ impl Net {
             self.dns = Some(self.sockets.add(dns::Socket::new(&servers, (0..2).map(|_| None).collect::<Vec<_>>())));
         }
     }
+
+    fn online(&self) -> bool {
+        self.link && self.ip.is_some()
+    }
+
+    fn status(&self) -> Status {
+        Status {
+            adapter: Some(self.adapter.clone()),
+            wireless: self.wireless,
+            mac: fmt_mac(self.nic.mac()),
+            link: self.link,
+            ip: self.ip.map(|a| alloc::format!("{a}")),
+            gateway: self.gateway.map(|a| alloc::format!("{a}")),
+            dns: self.dns_servers.iter().map(|a| alloc::format!("{a}")).collect(),
+            counters: self.counters.clone(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- public API
 
-/// Called by an Ethernet driver once its card is running.
-pub fn attach(driver: &'static str, adapter: String, mut nic: Box<dyn Nic>) {
+/// Called by a network driver once its card is running.
+pub fn attach(driver: &'static str, adapter: String, wireless: bool, mut nic: Box<dyn Nic>) {
     let mac = nic.mac();
     let mut counters = Counters::default();
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
@@ -184,34 +220,25 @@ pub fn attach(driver: &'static str, adapter: String, mut nic: Box<dyn Nic>) {
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp = sockets.add(dhcpv4::Socket::new());
     crate::klog!("net: {adapter} attached ({})", fmt_mac(mac));
-    *NET.lock() = Some(Net {
-        driver,
-        adapter,
-        nic,
-        iface,
-        sockets,
-        dhcp,
-        dns: None,
-        ip: None,
-        gateway: None,
-        dns_servers: Vec::new(),
-        counters,
-    });
+    let mut nets = NETS.lock();
+    nets.retain(|n| n.driver != driver);
+    nets.push(Net { driver, wireless, link: false, adapter, nic, iface, sockets, dhcp, dns: None, ip: None, gateway: None, dns_servers: Vec::new(), counters });
 }
 
 /// Called by a driver when it stops.
 pub fn detach(driver: &str) {
-    let mut n = NET.lock();
-    if n.as_ref().is_some_and(|n| n.driver == driver) {
-        *n = None;
+    let mut nets = NETS.lock();
+    let before = nets.len();
+    nets.retain(|n| n.driver != driver);
+    if nets.len() != before {
         crate::klog!("net: {driver} detached");
     }
 }
 
-/// Run the stack (main loop). Returns true if packets moved.
+/// Run every adapter's stack (main loop). Returns true if packets moved.
 pub fn poll() -> bool {
-    match NET.try_lock() {
-        Some(mut g) => g.as_mut().map(|n| n.poll()).unwrap_or(false),
+    match NETS.try_lock() {
+        Some(mut g) => g.iter_mut().fold(false, |acc, n| n.poll() | acc),
         None => false,
     }
 }
@@ -223,6 +250,7 @@ pub fn fmt_mac(m: [u8; 6]) -> String {
 #[derive(Clone, Default)]
 pub struct Status {
     pub adapter: Option<String>,
+    pub wireless: bool,
     pub mac: String,
     pub link: bool,
     pub ip: Option<String>,
@@ -237,33 +265,43 @@ impl Status {
     }
 }
 
+/// The adapter connections go through: the first online one, else the first with a link,
+/// else the first.
+pub(crate) fn primary(nets: &[Net]) -> Option<usize> {
+    nets.iter().position(|n| n.online()).or_else(|| nets.iter().position(|n| n.link)).or(if nets.is_empty() { None } else { Some(0) })
+}
+
+/// Status of the primary adapter.
 pub fn status() -> Status {
-    let g = NET.lock();
-    let Some(n) = g.as_ref() else { return Status::default() };
-    Status {
-        adapter: Some(n.adapter.clone()),
-        mac: fmt_mac(n.nic.mac()),
-        link: n.nic.link_up(),
-        ip: n.ip.map(|a| alloc::format!("{a}")),
-        gateway: n.gateway.map(|a| alloc::format!("{a}")),
-        dns: n.dns_servers.iter().map(|a| alloc::format!("{a}")).collect(),
-        counters: n.counters.clone(),
-    }
+    let nets = NETS.lock();
+    primary(&nets).map(|i| nets[i].status()).unwrap_or_default()
+}
+
+/// Status of every adapter.
+pub fn adapters() -> Vec<Status> {
+    NETS.lock().iter().map(|n| n.status()).collect()
 }
 
 pub fn online() -> bool {
-    status().online()
+    NETS.lock().iter().any(|n| n.online())
 }
 
-/// Wait (polling the stack) until `f` returns Some or `timeout_ms` passes.
-pub(crate) fn wait<T>(timeout_ms: u64, mut f: impl FnMut(&mut Net) -> Option<T>) -> Option<T> {
+/// Wait (polling every adapter) until `f`, run on adapter `which` (None = primary), returns Some,
+/// or `timeout_ms` passes.
+pub(crate) fn wait_on<T>(which: Option<&str>, timeout_ms: u64, mut f: impl FnMut(&mut Net) -> Option<T>) -> Option<T> {
     let end = crate::time::uptime_ms() + timeout_ms;
     loop {
+        crate::wifi::poll();
         {
-            let mut g = NET.lock();
-            let n = g.as_mut()?;
-            n.poll();
-            if let Some(v) = f(n) {
+            let mut nets = NETS.lock();
+            for n in nets.iter_mut() {
+                n.poll();
+            }
+            let i = match which {
+                Some(id) => nets.iter().position(|n| n.driver == id)?,
+                None => primary(&nets)?,
+            };
+            if let Some(v) = f(&mut nets[i]) {
                 return Some(v);
             }
         }
@@ -274,9 +312,9 @@ pub(crate) fn wait<T>(timeout_ms: u64, mut f: impl FnMut(&mut Net) -> Option<T>)
     }
 }
 
-/// Wait for DHCP to finish (up to `timeout_ms`).
+/// Wait until some adapter is online (up to `timeout_ms`).
 pub fn wait_online(timeout_ms: u64) -> bool {
-    wait(timeout_ms, |n| (n.ip.is_some() && n.nic.link_up()).then_some(())).is_some()
+    wait_on(None, timeout_ms, |n| n.online().then_some(())).is_some()
 }
 
 /// Resolve a host name (or dotted IPv4 literal) to an IPv4 address.
@@ -287,24 +325,32 @@ pub fn resolve(host: &str, timeout_ms: u64) -> Result<Ipv4Address, String> {
     if !wait_online(timeout_ms) {
         return Err("no network connection".into());
     }
-    let q = {
-        let mut g = NET.lock();
-        let n = g.as_mut().ok_or("no network adapter")?;
+    let (q, id) = {
+        let mut nets = NETS.lock();
+        let i = primary(&nets).ok_or("no network adapter")?;
+        let n = &mut nets[i];
         let h = n.dns.ok_or("no DNS server")?;
         let cx = n.iface.context();
-        n.sockets
+        let q = n
+            .sockets
             .get_mut::<dns::Socket>(h)
             .start_query(cx, host, smoltcp::wire::DnsQueryType::A)
-            .map_err(|e| alloc::format!("DNS: {e:?}"))?
+            .map_err(|e| alloc::format!("DNS: {e:?}"))?;
+        (q, n.driver)
     };
-    let r = wait(timeout_ms, |n| {
+    let r = wait_on(Some(id), timeout_ms, |n| {
         let h = n.dns?;
         match n.sockets.get_mut::<dns::Socket>(h).get_query_result(q) {
-            Ok(addrs) => Some(addrs.iter().find_map(|a| match a {
-                IpAddress::Ipv4(v) => Some(*v),
-                #[allow(unreachable_patterns)]
-                _ => None,
-            }).ok_or_else(|| String::from("no IPv4 address"))),
+            Ok(addrs) => Some(
+                addrs
+                    .iter()
+                    .find_map(|a| match a {
+                        IpAddress::Ipv4(v) => Some(*v),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    })
+                    .ok_or_else(|| String::from("no IPv4 address")),
+            ),
             Err(dns::GetQueryResultError::Pending) => None,
             Err(e) => Some(Err(alloc::format!("DNS lookup failed: {e:?}"))),
         }

@@ -36,6 +36,7 @@ mod tz;
 mod update;
 mod ui;
 mod watchdog;
+mod wifi;
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
@@ -184,6 +185,9 @@ fn main() -> Status {
             let _ = vfs.write("/system/config/settings.conf", settings::serialize().as_bytes());
         }
     }
+    if let Ok(text) = vfs.read_string("/system/config/wifi.conf") {
+        wifi::load_known(&text);
+    }
     // Drivers the user disabled stay disabled.
     let disabled: Vec<String> = vfs
         .read_string("/system/config/drivers.conf")
@@ -258,6 +262,7 @@ fn main() -> Status {
         tr[1] = tr[1].max(t0 - last);
         events.clear();
         desktop.sys.drivers.poll(&mut events);
+        wifi::poll();
         net::poll();
         input::coalesce(&mut events);
         let busy = !events.is_empty();

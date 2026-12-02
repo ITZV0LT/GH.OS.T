@@ -142,8 +142,9 @@ impl Card {
         c.wr(RDLEN, (RX_N * 16) as u32);
         c.wr(RDH, 0);
         c.wr(RDT, (RX_N - 1) as u32);
-        // enable, broadcast accept, strip CRC, 2 KiB buffers
-        c.wr(RCTL, (1 << 1) | (1 << 15) | (1 << 26));
+        // enable, long packets (up to the 2 KiB buffer; the Wi-Fi simulator pipe needs them),
+        // broadcast accept, strip CRC, 2 KiB buffers
+        c.wr(RCTL, (1 << 1) | (1 << 5) | (1 << 15) | (1 << 26));
         c.wr(TDBAL, tx as u64 as u32);
         c.wr(TDBAH, (tx as u64 >> 32) as u32);
         c.wr(TDLEN, (TX_N * 16) as u32);
@@ -218,6 +219,20 @@ pub struct E1000 {
     started: Option<Device>,
 }
 
+/// MAC prefix of the extra card the Wi-Fi simulator talks through (tools/wifisim); that card is
+/// handed to the `wifisim` driver instead of becoming an Ethernet adapter.
+pub const SIM_PIPE_PREFIX: [u8; 3] = [0x02, 0x57, 0x49];
+static SIM_PIPE: spin::Mutex<Option<Box<dyn Nic>>> = spin::Mutex::new(None);
+
+/// Take the simulator pipe card, if one was found.
+pub fn take_sim_pipe() -> Option<Box<dyn Nic>> {
+    SIM_PIPE.lock().take()
+}
+
+pub fn has_sim_pipe() -> bool {
+    SIM_PIPE.lock().is_some()
+}
+
 impl Driver for E1000 {
     fn manifest(&self) -> &'static Manifest {
         &MANIFEST
@@ -227,11 +242,25 @@ impl Driver for E1000 {
         !self.devices.is_empty()
     }
     fn start(&mut self) -> Result<(), String> {
-        let d = self.devices[0].clone();
-        let card = Card::init(&d)?;
-        crate::net::attach(MANIFEST.id, format!("Intel PRO/1000 ({:04X})", d.device), Box::new(card));
-        self.started = Some(d);
-        Ok(())
+        let mut last_err = None;
+        for d in self.devices.clone() {
+            match Card::init(&d) {
+                Ok(card) if card.mac[..3] == SIM_PIPE_PREFIX => {
+                    crate::klog!("e1000: {} is the Wi-Fi simulator pipe", d.location());
+                    *SIM_PIPE.lock() = Some(Box::new(card));
+                }
+                Ok(card) if self.started.is_none() => {
+                    crate::net::attach(MANIFEST.id, format!("Intel PRO/1000 ({:04X})", d.device), false, Box::new(card));
+                    self.started = Some(d);
+                }
+                Ok(_) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        match (self.started.is_some() || has_sim_pipe(), last_err) {
+            (false, Some(e)) => Err(e),
+            _ => Ok(()),
+        }
     }
     fn stop(&mut self) {
         crate::net::detach(MANIFEST.id);

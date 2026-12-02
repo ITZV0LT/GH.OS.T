@@ -6,6 +6,14 @@ license = "MIT"
 description = "GH.OS.T - a lightweight, storage-focused operating system"
 
 [dependencies]
+aes = "0.8"
+aes-kw = { version = "0.2", default-features = false }
+ccm = { version = "0.5", default-features = false }
+cmac = "0.7"
+hmac = "0.12"
+p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = { version = "0.10", default-features = false }
 ed25519-compact = { version = "2.6.1", default-features = false }
 embedded-io = "0.7.1"
 embedded-tls = { version = "0.19.0", default-features = false, features = ["alloc"] }
