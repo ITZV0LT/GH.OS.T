@@ -7,10 +7,9 @@
 
 use super::tcp::TcpStream;
 use alloc::string::{String, ToString};
-use alloc::vec;
 use alloc::vec::Vec;
-use embedded_io::{Read, Write};
-use embedded_tls::blocking::{Aes128GcmSha256, TlsConfig, TlsConnection, TlsContext, UnsecureProvider};
+use embedded_io::Write;
+use super::tls::{TlsStream, Verify};
 
 pub struct Response {
     pub status: u16,
@@ -86,14 +85,8 @@ fn get_once(url: &str, max: usize, progress: Progress) -> Result<Response, Strin
         crate::VERSION
     );
     if u.tls {
-        let mut rbuf = vec![0u8; 16640];
-        let mut wbuf = vec![0u8; 8192];
-        let config = TlsConfig::new().with_server_name(u.host);
-        let mut tls: TlsConnection<'_, TcpStream, Aes128GcmSha256> = TlsConnection::new(tcp, &mut rbuf, &mut wbuf);
-        tls.open(TlsContext::new(&config, UnsecureProvider::new::<Aes128GcmSha256>(super::rng::Rng)))
-            .map_err(|e| alloc::format!("TLS handshake failed: {e:?}"))?;
-        tls.write_all(req.as_bytes()).map_err(|e| alloc::format!("TLS write: {e:?}"))?;
-        tls.flush().map_err(|e| alloc::format!("TLS flush: {e:?}"))?;
+        let mut tls = TlsStream::connect(tcp, u.host, Verify::WebPki)?;
+        tls.write_all(req.as_bytes())?;
         read_response(&mut tls, max, progress)
     } else {
         let mut tcp = tcp;
@@ -103,15 +96,36 @@ fn get_once(url: &str, max: usize, progress: Progress) -> Result<Response, Strin
     }
 }
 
-/// Buffered reader over any embedded-io stream.
-struct Reader<'a, S: Read> {
+/// Something bytes can be read from (plain TCP or TLS). `Ok(0)` = end of stream.
+pub trait Source {
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String>;
+}
+
+impl Source for TcpStream {
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        match embedded_io::Read::read(self, buf) {
+            Ok(n) => Ok(n),
+            Err(super::tcp::NetError::Closed) => Ok(0),
+            Err(e) => Err(alloc::format!("{e}")),
+        }
+    }
+}
+
+impl Source for TlsStream {
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        self.read(buf)
+    }
+}
+
+/// Buffered reader over a byte source.
+struct Reader<'a, S: Source> {
     s: &'a mut S,
     buf: Vec<u8>,
     pos: usize,
     eof: bool,
 }
 
-impl<S: Read> Reader<'_, S> {
+impl<S: Source> Reader<'_, S> {
     fn fill(&mut self) -> Result<bool, String> {
         if self.eof {
             return Ok(false);
@@ -121,26 +135,13 @@ impl<S: Read> Reader<'_, S> {
             self.pos = 0;
         }
         let mut tmp = [0u8; 4096];
-        match self.s.read(&mut tmp) {
-            Ok(0) => {
-                self.eof = true;
-                Ok(false)
-            }
-            Ok(n) => {
-                self.buf.extend_from_slice(&tmp[..n]);
-                Ok(true)
-            }
-            // A TLS close_notify or reset after the body is complete reads as an error here.
-            Err(e) => {
-                self.eof = true;
-                let kind = embedded_io::Error::kind(&e);
-                if matches!(kind, embedded_io::ErrorKind::ConnectionReset) {
-                    Ok(false)
-                } else {
-                    Err(alloc::format!("read failed: {e:?}"))
-                }
-            }
+        let n = self.s.read_some(&mut tmp)?;
+        if n == 0 {
+            self.eof = true;
+            return Ok(false);
         }
+        self.buf.extend_from_slice(&tmp[..n]);
+        Ok(true)
     }
 
     fn line(&mut self) -> Result<String, String> {
@@ -171,7 +172,7 @@ impl<S: Read> Reader<'_, S> {
     }
 }
 
-fn read_response<S: Read>(s: &mut S, max: usize, progress: Progress) -> Result<Response, String> {
+fn read_response<S: Source>(s: &mut S, max: usize, progress: Progress) -> Result<Response, String> {
     let mut r = Reader { s, buf: Vec::new(), pos: 0, eof: false };
     let status_line = r.line()?;
     let status: u16 = status_line.split(' ').nth(1).and_then(|c| c.parse().ok()).ok_or("bad HTTP response")?;

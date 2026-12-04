@@ -79,24 +79,3 @@ pub fn u64() -> u64 {
     fill(&mut b);
     u64::from_le_bytes(b)
 }
-
-/// A `rand_core` 0.6 RNG for embedded-tls.
-pub struct Rng;
-
-impl rand_core::RngCore for Rng {
-    fn next_u32(&mut self) -> u32 {
-        u64() as u32
-    }
-    fn next_u64(&mut self) -> u64 {
-        u64()
-    }
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        fill(dest)
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        fill(dest);
-        Ok(())
-    }
-}
-
-impl rand_core::CryptoRng for Rng {}

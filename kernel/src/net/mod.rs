@@ -6,6 +6,7 @@
 pub mod http;
 pub mod rng;
 pub mod tcp;
+pub mod tls;
 
 use alloc::boxed::Box;
 use alloc::string::String;
