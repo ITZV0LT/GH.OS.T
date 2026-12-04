@@ -1,6 +1,7 @@
 //! Built-in applications and the interface they implement.
 
 pub mod archive;
+pub mod browser;
 pub mod diskmgr;
 pub mod editor;
 pub mod explorer;
@@ -25,6 +26,7 @@ use alloc::vec::Vec;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AppId {
+    Browser,
     Explorer,
     Settings,
     TaskManager,
@@ -38,6 +40,7 @@ pub enum AppId {
 }
 
 pub const ALL_APPS: &[AppId] = &[
+    AppId::Browser,
     AppId::Explorer,
     AppId::Settings,
     AppId::Terminal,
@@ -62,6 +65,7 @@ impl AppId {
             AppId::ArchiveManager => "archives",
             AppId::Terminal => "terminal",
             AppId::Editor => "editor",
+            AppId::Browser => "browser",
             AppId::ImageViewer => "images",
             AppId::Installer => "installer",
         }
@@ -79,6 +83,7 @@ impl AppId {
             AppId::ArchiveManager => "Archive Manager",
             AppId::Terminal => "Terminal",
             AppId::Editor => "Text Editor",
+            AppId::Browser => "Browser",
             AppId::ImageViewer => "Image Viewer",
             AppId::Installer => "Install GH.OS.T",
         }
@@ -93,6 +98,7 @@ impl AppId {
             AppId::ArchiveManager => Icon::Archive,
             AppId::Terminal => Icon::Terminal,
             AppId::Editor => Icon::Text,
+            AppId::Browser => Icon::Globe,
             AppId::ImageViewer => Icon::Image,
             AppId::Installer => Icon::Disk,
         }
@@ -107,6 +113,7 @@ impl AppId {
             AppId::ArchiveManager => "zip tar gzip extract compress 7z rar",
             AppId::Terminal => "shell command console cli",
             AppId::Editor => "notepad text write code",
+            AppId::Browser => "web internet browser tor search www http",
             AppId::ImageViewer => "photos pictures images",
             AppId::Installer => "install setup installer disk",
         }
@@ -129,6 +136,7 @@ pub fn create(id: AppId, arg: Option<String>, sys: &mut Sys) -> Box<dyn App> {
             Box::new(t)
         }
         AppId::Editor => Box::new(editor::Editor::new(arg, sys)),
+        AppId::Browser => Box::new(browser::Browser::new(arg)),
         AppId::ImageViewer => Box::new(imageview::ImageViewer::new(arg, sys)),
         AppId::Installer => Box::new(installer::Installer::new(sys)),
     }

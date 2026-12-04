@@ -37,6 +37,8 @@ pub enum Icon {
     Accessibility,
     Taskbar,
     Battery,
+    Globe,
+    Onion,
 }
 
 /// Cached alpha masks: (icon, size) -> size*size coverage.
@@ -189,6 +191,25 @@ fn render(cv: &mut Canvas, icon: Icon, r: Rect, c: Color) {
                 let _ = i;
             }
             cv.circle(cx, cy, s * 0.07, c, 255);
+        }
+        Icon::Globe => {
+            let (cx, cy) = p(0.5, 0.5);
+            cv.ring(cx, cy, s * 0.4, lw, c);
+            // meridian (an ellipse made of two arcs) and latitude lines
+            arc(cv, cx + s * 0.28, cy, s * 0.42, 2.4, 3.88, lw, c);
+            arc(cv, cx - s * 0.28, cy, s * 0.42, -0.74, 0.74, lw, c);
+            ln(cv, p(0.5, 0.1), p(0.5, 0.9));
+            ln(cv, p(0.1, 0.5), p(0.9, 0.5));
+            ln(cv, p(0.2, 0.3), p(0.8, 0.3));
+            ln(cv, p(0.2, 0.7), p(0.8, 0.7));
+        }
+        Icon::Onion => {
+            let (cx, cy) = p(0.5, 0.58);
+            cv.ring(cx, cy, s * 0.34, lw, c);
+            cv.ring(cx, cy, s * 0.22, lw, c);
+            cv.ring(cx, cy, s * 0.1, lw, c);
+            ln(cv, p(0.5, 0.24), p(0.5, 0.1));
+            ln(cv, p(0.5, 0.18), p(0.62, 0.08));
         }
         Icon::Power => {
             let (cx, cy) = p(0.5, 0.54);

@@ -10,7 +10,6 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use embedded_io::{Read, Write};
 use rustls::client::UnbufferedClientConnection;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -101,9 +100,30 @@ pub fn describe(e: &rustls::Error) -> String {
     }
 }
 
+/// A byte stream TLS can run over (a TCP connection or a Tor stream).
+pub trait Transport {
+    /// Read some bytes; 0 = end of stream.
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String>;
+    fn write_all(&mut self, data: &[u8]) -> Result<(), String>;
+}
+
+impl Transport for TcpStream {
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        match embedded_io::Read::read(self, buf) {
+            Ok(n) => Ok(n),
+            Err(super::tcp::NetError::Closed) => Ok(0),
+            Err(e) => Err(alloc::format!("{e}")),
+        }
+    }
+    fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+        embedded_io::Write::write_all(self, data).map_err(|e| alloc::format!("{e}"))?;
+        embedded_io::Write::flush(self).map_err(|e| alloc::format!("{e}"))
+    }
+}
+
 /// A TLS client stream. Reads return 0 at the end of the stream.
 pub struct TlsStream {
-    tcp: TcpStream,
+    tcp: alloc::boxed::Box<dyn Transport>,
     conn: UnbufferedClientConnection,
     inbuf: Vec<u8>,
     inlen: usize,
@@ -118,6 +138,12 @@ pub struct TlsStream {
 impl TlsStream {
     /// Handshake with `server_name` over an established TCP connection.
     pub fn connect(tcp: TcpStream, server_name: &str, verify: Verify) -> Result<TlsStream, String> {
+        Self::connect_over(tcp, server_name, verify)
+    }
+
+    /// Handshake over any transport (e.g. a Tor stream).
+    pub fn connect_over<T: Transport + 'static>(io: T, server_name: &str, verify: Verify) -> Result<TlsStream, String> {
+        let tcp: alloc::boxed::Box<dyn Transport> = alloc::boxed::Box::new(io);
         let name = ServerName::try_from(server_name.to_string()).map_err(|_| String::from("invalid server name"))?;
         let conn = UnbufferedClientConnection::new(config(verify)?, name).map_err(|e| describe(&e))?;
         let mut s = TlsStream { tcp, conn, inbuf: vec![0; 18 * 1024], inlen: 0, outbuf: vec![0; 18 * 1024], plain: Vec::new(), plain_pos: 0, eof: false, peer_certs: Vec::new() };
@@ -132,14 +158,14 @@ impl TlsStream {
         if self.inlen == self.inbuf.len() {
             self.inbuf.resize(self.inbuf.len() * 2, 0);
         }
-        let n = self.tcp.read(&mut self.inbuf[self.inlen..]).map_err(|e| alloc::format!("{e}"))?;
+        let n = self.tcp.read_some(&mut self.inbuf[self.inlen..])?;
         self.inlen += n;
         Ok(n > 0)
     }
 
     fn send_out(&mut self, n: usize) -> Result<(), String> {
-        self.tcp.write_all(&self.outbuf[..n]).map_err(|e| alloc::format!("{e}"))?;
-        self.tcp.flush().map_err(|e| alloc::format!("{e}"))
+        let out = self.outbuf[..n].to_vec();
+        self.tcp.write_all(&out)
     }
 
     /// Drive the state machine. With `data`, encrypt and send it once possible (returns after

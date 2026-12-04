@@ -14,21 +14,24 @@ pub struct Image {
 
 pub const DECODERS: &[(&str, &str)] = &[
     ("png", "PNG (all color types, non-interlaced)"),
+    ("jpg", "JPEG (baseline and progressive)"),
     ("bmp", "BMP (8/24/32-bit)"),
     ("qoi", "QOI"),
     ("ppm", "PPM / PGM (binary)"),
 ];
-pub const PLANNED_IMAGES: &[&str] = &["JPEG", "GIF", "WebP", "TIFF", "ICO"];
+pub const PLANNED_IMAGES: &[&str] = &["GIF", "WebP", "TIFF", "ICO"];
 
 const MAX_PIXELS: u64 = 40_000_000;
 
 pub fn can_decode(d: &[u8]) -> bool {
-    d.starts_with(b"\x89PNG") || d.starts_with(b"BM") || d.starts_with(b"qoif") || d.starts_with(b"P6") || d.starts_with(b"P5")
+    d.starts_with(b"\x89PNG") || d.starts_with(&[0xFF, 0xD8, 0xFF]) || d.starts_with(b"BM") || d.starts_with(b"qoif") || d.starts_with(b"P6") || d.starts_with(b"P5")
 }
 
 pub fn decode(d: &[u8]) -> Result<Image, String> {
     if d.starts_with(b"\x89PNG\r\n\x1a\n") {
         png(d)
+    } else if d.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        jpeg(d)
     } else if d.starts_with(b"BM") {
         bmp(d)
     } else if d.starts_with(b"qoif") {
@@ -192,6 +195,25 @@ pub fn encode_png(img: &Image) -> Vec<u8> {
 }
 
 // ------------------------------------------------------------------- BMP
+
+fn jpeg(d: &[u8]) -> Result<Image, String> {
+    use zune_core::colorspace::ColorSpace;
+    use zune_core::options::DecoderOptions;
+    let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB).set_max_width(12_000).set_max_height(12_000);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(d, opts);
+    dec.decode_headers().map_err(|e| alloc::format!("JPEG: {e:?}"))?;
+    let info = dec.info().ok_or("JPEG: missing header")?;
+    let (w, h) = (info.width as u32, info.height as u32);
+    if w as u64 * h as u64 > MAX_PIXELS {
+        return Err("image is too large".into());
+    }
+    let rgb = dec.decode().map_err(|e| alloc::format!("JPEG: {e:?}"))?;
+    if rgb.len() < (w * h * 3) as usize {
+        return Err("JPEG: truncated".into());
+    }
+    let px = rgb.chunks_exact(3).take((w * h) as usize).map(|c| 0xFF00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect();
+    Ok(Image { w, h, px })
+}
 
 fn bmp(d: &[u8]) -> Result<Image, String> {
     let off = le32(d, 10) as usize;

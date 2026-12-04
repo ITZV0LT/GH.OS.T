@@ -36,6 +36,8 @@ mod tz;
 mod update;
 mod ui;
 mod watchdog;
+mod web;
+mod tor;
 mod wifi;
 
 use alloc::collections::VecDeque;

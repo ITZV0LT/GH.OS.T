@@ -1,15 +1,13 @@
-//! Minimal HTTP/1.1 client: GET over plain TCP or TLS 1.3, following redirects, handling
-//! Content-Length, chunked and read-to-close bodies.
-//!
-//! TLS certificates are NOT checked (there's no certificate store yet). Anything security
-//! relevant fetched with this (system updates) must be verified separately - updates carry an
-//! Ed25519 signature checked against a key built into the kernel.
+//! Minimal HTTP/1.1 client over plain TCP or TLS (certificates checked, see `net::tls`):
+//! GET/POST with custom headers, Content-Length, chunked and read-to-close bodies.
+//! [`get`] follows redirects; [`request`] does a single exchange (the browser handles
+//! redirects itself so it can keep cookies). Connections go direct or through Tor.
 
 use super::tcp::TcpStream;
+use super::tls::{TlsStream, Verify};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use embedded_io::Write;
-use super::tls::{TlsStream, Verify};
 
 pub struct Response {
     pub status: u16,
@@ -18,20 +16,22 @@ pub struct Response {
 }
 
 impl Response {
-    #[allow(dead_code)]
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
+    pub fn headers_all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
 }
 
-struct Url<'a> {
-    tls: bool,
-    host: &'a str,
-    port: u16,
-    path: &'a str,
+pub struct Url<'a> {
+    pub tls: bool,
+    pub host: &'a str,
+    pub port: u16,
+    pub path: &'a str,
 }
 
-fn parse_url(url: &str) -> Result<Url<'_>, String> {
+pub fn parse_url(url: &str) -> Result<Url<'_>, String> {
     let (tls, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -39,25 +39,47 @@ fn parse_url(url: &str) -> Result<Url<'_>, String> {
     } else {
         return Err("unsupported URL".into());
     };
-    let (hostport, path) = match rest.find('/') {
+    let (hostport, path) = match rest.find(['/', '?', '#']) {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
+    let path = if path.starts_with('/') { path } else { "/" };
+    let hostport = hostport.rsplit_once('@').map(|(_, h)| h).unwrap_or(hostport);
     let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse().map_err(|_| String::from("bad port"))?),
-        None => (hostport, if tls { 443 } else { 80 }),
+        Some((h, p)) if !h.contains(']') || h.ends_with(']') => (h, p.parse().map_err(|_| String::from("bad port"))?),
+        _ => (hostport, if tls { 443 } else { 80 }),
     };
+    if host.is_empty() {
+        return Err("the address has no host name".into());
+    }
     Ok(Url { tls, host, port, path })
+}
+
+/// How to reach the server.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Route {
+    Direct,
+    Tor,
 }
 
 /// Progress callback: (bytes received, total if known).
 pub type Progress<'a> = &'a mut dyn FnMut(usize, Option<usize>);
 
+pub struct Request<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    /// Extra headers (Host, Connection and Content-Length are added automatically).
+    pub headers: Vec<(String, String)>,
+    pub body: Option<&'a [u8]>,
+    pub route: Route,
+    pub max: usize,
+}
+
 /// GET `url`, following up to 5 redirects. Bodies larger than `max` bytes are refused.
 pub fn get(url: &str, max: usize, progress: Progress) -> Result<Response, String> {
     let mut url = String::from(url);
     for _ in 0..6 {
-        let r = get_once(&url, max, progress)?;
+        let r = request(&Request { method: "GET", url: &url, headers: Vec::new(), body: None, route: Route::Direct, max }, progress)?;
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
             let loc = r.header("location").ok_or("redirect without location")?;
             url = if loc.starts_with("http") {
@@ -73,24 +95,70 @@ pub fn get(url: &str, max: usize, progress: Progress) -> Result<Response, String
     Err("too many redirects".into())
 }
 
-fn get_once(url: &str, max: usize, progress: Progress) -> Result<Response, String> {
-    let u = parse_url(url)?;
-    let ip = super::resolve(u.host, 8000)?;
-    crate::klog!("http: GET {url} ({ip})");
-    let tcp = TcpStream::connect(ip, u.port, 10_000).map_err(|e| alloc::format!("{e}"))?;
-    let req = alloc::format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: GH.OS.T/{}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-        u.path,
-        u.host,
-        crate::VERSION
-    );
-    if u.tls {
-        let mut tls = TlsStream::connect(tcp, u.host, Verify::WebPki)?;
-        tls.write_all(req.as_bytes())?;
+/// One HTTP exchange.
+pub fn request(req: &Request, progress: Progress) -> Result<Response, String> {
+    let u = parse_url(req.url)?;
+    // spaces, quotes and non-ASCII bytes must be percent-encoded on the request line
+    let mut path = String::with_capacity(u.path.len());
+    for b in u.path.split('#').next().unwrap_or("/").bytes() {
+        if b <= b' ' || b >= 0x7F || b"\"<>`{}|\\^".contains(&b) {
+            path.push_str(&alloc::format!("%{b:02X}"));
+        } else {
+            path.push(b as char);
+        }
+    }
+    let mut head = alloc::format!("{} {} HTTP/1.1\r\nHost: {}\r\n", req.method, path, u.host);
+    let has = |n: &str| req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+    if !has("user-agent") {
+        head.push_str(&alloc::format!("User-Agent: GH.OS.T/{}\r\n", crate::VERSION));
+    }
+    if !has("accept") {
+        head.push_str("Accept: */*\r\n");
+    }
+    if !has("accept-encoding") {
+        head.push_str("Accept-Encoding: identity\r\n");
+    }
+    for (k, v) in &req.headers {
+        head.push_str(&alloc::format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = req.body {
+        head.push_str(&alloc::format!("Content-Length: {}\r\n", b.len()));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let mut wire = head.into_bytes();
+    if let Some(b) = req.body {
+        wire.extend_from_slice(b);
+    }
+    crate::klog!("http: {} {}{}", req.method, req.url, if req.route == Route::Tor { " (via Tor)" } else { "" });
+    match req.route {
+        Route::Direct => {
+            let ip = super::resolve(u.host, 8000)?;
+            let tcp = TcpStream::connect(ip, u.port, 10_000).map_err(|e| alloc::format!("{e}"))?;
+            exchange_tcp(tcp, u.tls, u.host, &wire, req.max, progress)
+        }
+        Route::Tor => {
+            let stream = crate::tor::connect(u.host, u.port)?;
+            if u.tls {
+                let mut tls = TlsStream::connect_over(stream, u.host, Verify::WebPki)?;
+                tls.write_all(&wire)?;
+                read_response(&mut tls, req.max, progress)
+            } else {
+                let mut s = stream;
+                super::tls::Transport::write_all(&mut s, &wire)?;
+                read_response(&mut s, req.max, progress)
+            }
+        }
+    }
+}
+
+fn exchange_tcp(tcp: TcpStream, tls: bool, host: &str, wire: &[u8], max: usize, progress: Progress) -> Result<Response, String> {
+    if tls {
+        let mut tls = TlsStream::connect(tcp, host, Verify::WebPki)?;
+        tls.write_all(wire)?;
         read_response(&mut tls, max, progress)
     } else {
         let mut tcp = tcp;
-        tcp.write_all(req.as_bytes()).map_err(|e| alloc::format!("{e}"))?;
+        tcp.write_all(wire).map_err(|e| alloc::format!("{e}"))?;
         tcp.flush().map_err(|e| alloc::format!("{e}"))?;
         read_response(&mut tcp, max, progress)
     }
@@ -101,19 +169,18 @@ pub trait Source {
     fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String>;
 }
 
-impl Source for TcpStream {
+impl<T: super::tls::Transport> Source for T {
     fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String> {
-        match embedded_io::Read::read(self, buf) {
-            Ok(n) => Ok(n),
-            Err(super::tcp::NetError::Closed) => Ok(0),
-            Err(e) => Err(alloc::format!("{e}")),
-        }
+        super::tls::Transport::read_some(self, buf)
     }
 }
 
-impl Source for TlsStream {
+impl super::tls::Transport for TlsStream {
     fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String> {
         self.read(buf)
+    }
+    fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+        TlsStream::write_all(self, data)
     }
 }
 
