@@ -882,6 +882,9 @@ fn apply(st: &mut Style, parent: &Style, k: &str, v: &str, vw: i32) {
         "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
             if let Some(l) = parse_len(lv, f, vw) {
                 st.margin[side(k)] = l;
+                if matches!(l, Len::Px(p) if p <= -900) {
+                    st.tricked = true; // pushed off-screen
+                }
             }
         }
         "padding" => {
@@ -962,15 +965,10 @@ fn apply(st: &mut Style, parent: &Style, k: &str, v: &str, vw: i32) {
                 st.tricked = true;
             }
         }
-        "left" | "top" | "right" | "text-indent" | "margin-left" if lv.starts_with('-') => {
+        "left" | "top" | "right" | "text-indent" if lv.starts_with('-') => {
             if let Some(Len::Px(p)) = parse_len(lv, f, vw) {
                 if p <= -900 {
                     st.tricked = true;
-                }
-            }
-            if k == "margin-left" {
-                if let Some(l) = parse_len(lv, f, vw) {
-                    st.margin[3] = l;
                 }
             }
         }

@@ -191,6 +191,7 @@ fn main() -> Status {
     if let Ok(old) = vfs.read("/system/config/boot-log.txt") {
         let _ = vfs.write("/system/config/boot-log-previous.txt", &old);
     }
+    tor::load_state(&vfs);
     if let Ok(text) = vfs.read_string("/system/config/wifi.conf") {
         wifi::load_known(&text);
     }

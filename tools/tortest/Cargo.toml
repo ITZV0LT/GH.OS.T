@@ -1,0 +1,13 @@
+[package]
+name = "tortest"
+version = "0.1.0"
+edition = "2024"
+description = "Host-side test of ghost-tor against the live Tor network."
+
+[dependencies]
+ghost-tor = { path = "../../libs/ghost-tor" }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.1.0-pre.0"
+sha2 = "0.10"
+getrandom = "0.3"
+webpki-roots = "1"

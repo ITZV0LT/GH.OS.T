@@ -71,6 +71,8 @@ fn config(verify: Verify) -> Result<Arc<ClientConfig>, String> {
             Verify::InProtocol => b.dangerous().with_custom_certificate_verifier(Arc::new(AnyCert(provider()))).with_no_client_auth(),
         };
         cfg.alpn_protocols = Vec::new();
+        // relays aren't addressed by name: send no server name (as Tor clients do)
+        cfg.enable_sni = v == Verify::WebPki;
         Arc::new(cfg)
     };
     if verify == Verify::WebPki && rustls::time_provider::TimeProvider::current_time(&Clock).is_none() {

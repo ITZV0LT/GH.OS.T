@@ -1930,6 +1930,7 @@ impl Desktop {
             self.log_saved_total = crate::syslog::total();
             let _ = self.sys.vfs.write("/system/config/boot-log.txt", crate::syslog::text().as_bytes());
         }
+        crate::tor::save_state(&mut self.sys.vfs);
         if let Some(text) = crate::wifi::take_known_text() {
             let _ = self.sys.vfs.write("/system/config/wifi.conf", text.as_bytes());
         }

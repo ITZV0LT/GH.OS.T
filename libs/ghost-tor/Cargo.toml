@@ -1,0 +1,18 @@
+[package]
+name = "ghost-tor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A compact Tor client core (directory, circuits, streams) for GH.OS.T. no_std + alloc."
+
+[dependencies]
+aes = "0.8"
+ctr = "0.9"
+sha1 = { version = "0.10", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+hmac = "0.12"
+hkdf = "0.12"
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
+ed25519-compact = { version = "2.6.1", default-features = false }
+rsa = { version = "0.9", default-features = false }
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }

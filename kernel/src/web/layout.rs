@@ -607,7 +607,7 @@ impl Ctx<'_> {
         let mut cy = y;
         let mut line: Vec<(i32, Piece)> = Vec::new(); // (x offset, piece)
         let mut lx = 0;
-        let mut finish_line = |me: &mut Self, line: &mut Vec<(i32, Piece)>, lx: &mut i32, cy: &mut i32, force_h: bool| {
+        let finish_line = |me: &mut Self, line: &mut Vec<(i32, Piece)>, lx: &mut i32, cy: &mut i32, force_h: bool| {
             if line.is_empty() {
                 if force_h {
                     *cy += line_h(&pst);

@@ -1,0 +1,314 @@
+//! ghost-tor: a compact Tor client core for GH.OS.T (no_std + alloc).
+//!
+//! It fetches and verifies the directory consensus (signed by a majority of the built-in
+//! directory authorities), keeps a persistent entry guard, builds 3-hop circuits with the ntor
+//! handshake (checking each relay's Ed25519 identity), and carries TCP streams through them.
+//! The embedder supplies networking, time, randomness and storage through [`Net`].
+
+#![no_std]
+extern crate alloc;
+
+pub mod circuit;
+pub mod dir;
+mod util;
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use circuit::{Circuit, HopTarget};
+use dir::{AUTHORITIES, AuthCert, Consensus, Microdesc, Relay};
+
+/// A TLS connection to a relay (any certificate accepted; Tor authenticates the relay itself).
+pub trait Link {
+    fn send(&mut self, data: &[u8]) -> Result<(), String>;
+    /// Read some bytes; 0 = closed.
+    fn recv(&mut self, buf: &mut [u8]) -> Result<usize, String>;
+    /// SHA-256 of the relay's TLS certificate (DER).
+    fn peer_cert_sha256(&self) -> Option<[u8; 32]>;
+}
+
+/// What the embedding system provides.
+pub trait Net {
+    /// Plain HTTP GET to a directory authority; returns the body.
+    fn http_get(&mut self, ip: [u8; 4], port: u16, path: &str) -> Result<Vec<u8>, String>;
+    fn connect(&mut self, ip: [u8; 4], port: u16) -> Result<Box<dyn Link>, String>;
+    /// Unix time in seconds (0 if unknown).
+    fn now(&self) -> u64;
+    fn random(&mut self, buf: &mut [u8]);
+    fn log(&mut self, msg: &str);
+    fn load(&mut self, name: &str) -> Option<Vec<u8>>;
+    fn save(&mut self, name: &str, data: &[u8]);
+}
+
+pub struct Client {
+    consensus: Option<Consensus>,
+    certs: Vec<AuthCert>,
+    guard: Option<[u8; 20]>,
+    circuit: Option<Circuit>,
+    circuit_born: u64,
+    circuit_exit_ports: Vec<u16>,
+    pub exit_name: String,
+}
+
+fn weighted<'a>(net: &mut dyn Net, cands: &[&'a Relay]) -> Option<&'a Relay> {
+    let total: u64 = cands.iter().map(|r| r.bandwidth.max(1) as u64).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut b = [0u8; 8];
+    net.random(&mut b);
+    let mut pick = u64::from_le_bytes(b) % total;
+    for r in cands {
+        let w = r.bandwidth.max(1) as u64;
+        if pick < w {
+            return Some(r);
+        }
+        pick -= w;
+    }
+    cands.last().copied()
+}
+
+fn same_family(a: &Relay, b: &Relay) -> bool {
+    a.rsa_id == b.rsa_id || a.ip[0] == b.ip[0] && a.ip[1] == b.ip[1]
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Client::new()
+    }
+}
+
+impl Client {
+    pub fn new() -> Client {
+        Client { consensus: None, certs: Vec::new(), guard: None, circuit: None, circuit_born: 0, circuit_exit_ports: Vec::new(), exit_name: String::new() }
+    }
+
+    pub fn relay_count(&self) -> usize {
+        self.consensus.as_ref().map(|c| c.relays.len()).unwrap_or(0)
+    }
+
+    fn authorities(net: &mut dyn Net) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..AUTHORITIES.len()).collect();
+        let mut r = [0u8; 16];
+        net.random(&mut r);
+        for i in (1..order.len()).rev() {
+            order.swap(i, r[i] as usize % (i + 1));
+        }
+        order
+    }
+
+    /// Make sure we have a fresh, verified consensus.
+    pub fn bootstrap(&mut self, net: &mut dyn Net) -> Result<(), String> {
+        let now = net.now();
+        if let Some(c) = &self.consensus {
+            if now == 0 || now < c.fresh_until + 3 * 3600 {
+                return Ok(());
+            }
+        }
+        // authority certificates (cached; they last months)
+        if self.certs.is_empty() {
+            if let Some(d) = net.load("tor-certs") {
+                self.certs = dir::parse_certs(&String::from_utf8_lossy(&d), now);
+            }
+        }
+        let order = Self::authorities(net);
+        if self.certs.len() < dir::MIN_SIGNATURES {
+            for &a in &order {
+                let (name, _, ip, port) = AUTHORITIES[a];
+                net.log(&alloc::format!("tor: fetching authority certificates from {name}"));
+                if let Ok(body) = net.http_get(ip, port, "/tor/keys/all") {
+                    let text = String::from_utf8_lossy(&body);
+                    let certs = dir::parse_certs(&text, now);
+                    if certs.len() >= dir::MIN_SIGNATURES {
+                        net.save("tor-certs", &body);
+                        self.certs = certs;
+                        break;
+                    }
+                }
+            }
+        }
+        if self.certs.len() < dir::MIN_SIGNATURES {
+            return Err("couldn't get the Tor directory authorities' certificates".into());
+        }
+        // cached consensus?
+        if let Some(d) = net.load("tor-consensus") {
+            if let Ok(c) = Consensus::parse_and_verify(&String::from_utf8_lossy(&d), &self.certs, now) {
+                if now == 0 || now < c.fresh_until + 3 * 3600 {
+                    net.log(&alloc::format!("tor: using cached consensus ({} relays)", c.relays.len()));
+                    self.consensus = Some(c);
+                    return Ok(());
+                }
+            }
+        }
+        let mut last = String::from("no directory authority answered");
+        for &a in &order {
+            let (name, _, ip, port) = AUTHORITIES[a];
+            net.log(&alloc::format!("tor: downloading the consensus from {name}"));
+            let body = match net.http_get(ip, port, "/tor/status-vote/current/consensus-microdesc.z") {
+                Ok(b) => b,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            let text = miniz_oxide::inflate::decompress_to_vec_zlib(&body).unwrap_or(body);
+            match Consensus::parse_and_verify(&String::from_utf8_lossy(&text), &self.certs, now) {
+                Ok(c) => {
+                    net.log(&alloc::format!("tor: consensus verified ({} authority signatures, {} relays)", c.signatures, c.relays.len()));
+                    net.save("tor-consensus", &text);
+                    self.consensus = Some(c);
+                    return Ok(());
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn microdescs(&self, net: &mut dyn Net, relays: &[&Relay]) -> Vec<Microdesc> {
+        let path = alloc::format!("/tor/micro/d/{}", relays.iter().map(|r| util::b64_nopad(&r.md_digest)).collect::<Vec<_>>().join("-"));
+        for &a in Self::authorities(net).iter().take(4) {
+            let (_, _, ip, port) = AUTHORITIES[a];
+            if let Ok(body) = net.http_get(ip, port, &path) {
+                let mds = dir::parse_microdescs(&String::from_utf8_lossy(&body));
+                // only accept descriptors whose digest the signed consensus lists
+                let ok: Vec<Microdesc> = mds.into_iter().filter(|m| relays.iter().any(|r| r.md_digest == m.digest)).collect();
+                if !ok.is_empty() {
+                    return ok;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn target(r: &Relay, md: &Microdesc) -> HopTarget {
+        HopTarget { rsa_id: r.rsa_id, ed_id: md.ed_id, ntor_key: md.ntor_key, ip: r.ip, port: r.or_port }
+    }
+
+    /// Build a fresh 3-hop circuit whose exit allows `port`.
+    pub fn build_circuit(&mut self, net: &mut dyn Net, port: u16) -> Result<(), String> {
+        self.bootstrap(net)?;
+        let cons = self.consensus.as_ref().unwrap();
+        use dir::*;
+        let usable = |r: &&Relay| r.flags & (F_RUNNING | F_VALID | F_FAST) == (F_RUNNING | F_VALID | F_FAST) && r.or_port != 0;
+        // guard: persistent across restarts
+        if self.guard.is_none() {
+            if let Some(g) = net.load("tor-guard").filter(|g| g.len() == 20) {
+                let mut id = [0u8; 20];
+                id.copy_from_slice(&g);
+                self.guard = Some(id);
+            }
+        }
+        let guard = match self.guard.and_then(|id| cons.relays.iter().find(|r| r.rsa_id == id && r.flags & F_GUARD != 0 && usable(r))) {
+            Some(g) => g.clone(),
+            None => {
+                let cands: Vec<&Relay> = cons.relays.iter().filter(usable).filter(|r| r.flags & (F_GUARD | F_STABLE | F_V2DIR) == (F_GUARD | F_STABLE | F_V2DIR)).collect();
+                let g = weighted(net, &cands).ok_or("no guard relays available")?.clone();
+                net.save("tor-guard", &g.rsa_id);
+                g
+            }
+        };
+        self.guard = Some(guard.rsa_id);
+        // exit: needs an exit policy that allows the port (from its microdescriptor)
+        let exits: Vec<&Relay> = cons.relays.iter().filter(usable).filter(|r| r.flags & F_EXIT != 0 && r.flags & (F_BADEXIT | F_MIDDLEONLY) == 0 && !same_family(r, &guard)).collect();
+        let mut exit_cands = Vec::new();
+        for _ in 0..12 {
+            if let Some(e) = weighted(net, &exits) {
+                if !exit_cands.iter().any(|x: &&Relay| x.rsa_id == e.rsa_id) {
+                    exit_cands.push(e);
+                }
+            }
+        }
+        let middles: Vec<&Relay> = cons.relays.iter().filter(usable).filter(|r| !same_family(r, &guard) && r.flags & F_BADEXIT == 0).collect();
+        let middle = loop {
+            let m = weighted(net, &middles).ok_or("no middle relays")?;
+            if !exit_cands.iter().any(|e| same_family(e, m)) || middles.len() < 10 {
+                break m.clone();
+            }
+        };
+        let mut want: Vec<&Relay> = alloc::vec![&guard, &middle];
+        want.extend(exit_cands.iter().copied());
+        net.log(&alloc::format!("tor: fetching descriptors for {} relays", want.len()));
+        let mds = self.microdescs(net, &want);
+        let md_of = |r: &Relay| mds.iter().find(|m| m.digest == r.md_digest).cloned();
+        let gmd = md_of(&guard).ok_or("couldn't get the guard's descriptor")?;
+        let mmd = md_of(&middle).ok_or("couldn't get the middle relay's descriptor")?;
+        let (exit, emd) = exit_cands
+            .iter()
+            .filter(|e| !same_family(e, &middle))
+            .find_map(|e| md_of(e).filter(|m| m.allows_port(port)).map(|m| ((*e).clone(), m)))
+            .ok_or("no exit relay allows this port right now")?;
+        net.log(&alloc::format!("tor: circuit {} -> {} -> {}", guard.nick, middle.nick, exit.nick));
+        let link = net.connect(guard.ip, guard.or_port)?;
+        let now = net.now();
+        let mut rnd = |b: &mut [u8]| net.random(b);
+        let mut circ = Circuit::create(link, &Self::target(&guard, &gmd), now, &mut rnd)?;
+        circ.extend(&Self::target(&middle, &mmd), &mut rnd)?;
+        circ.extend(&Self::target(&exit, &emd), &mut rnd)?;
+        net.log("tor: circuit ready");
+        self.circuit_exit_ports = [80u16, 443].iter().copied().filter(|&p| emd.allows_port(p)).collect();
+        if !self.circuit_exit_ports.contains(&port) {
+            self.circuit_exit_ports.push(port);
+        }
+        self.exit_name = exit.nick.clone();
+        self.circuit = Some(circ);
+        self.circuit_born = now;
+        Ok(())
+    }
+
+    /// Open a stream to host:port, building (or rebuilding) a circuit as needed.
+    pub fn open(&mut self, net: &mut dyn Net, host: &str, port: u16) -> Result<u16, String> {
+        let now = net.now();
+        let stale = self.circuit.as_ref().is_none_or(|c| c.dead.is_some()) || !self.circuit_exit_ports.contains(&port) || (now > 0 && now > self.circuit_born + 600);
+        if stale {
+            self.circuit = None;
+            let mut last = String::new();
+            for _ in 0..3 {
+                match self.build_circuit(net, port) {
+                    Ok(()) => break,
+                    Err(e) => {
+                        net.log(&alloc::format!("tor: circuit failed: {e}"));
+                        last = e;
+                    }
+                }
+            }
+            if self.circuit.is_none() {
+                return Err(alloc::format!("couldn't connect to the Tor network: {last}"));
+            }
+        }
+        let circ = self.circuit.as_mut().unwrap();
+        match circ.begin(host, port) {
+            Ok(id) => Ok(id),
+            Err(e) => {
+                if circ.dead.is_some() {
+                    self.circuit = None;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    pub fn write(&mut self, stream: u16, data: &[u8]) -> Result<(), String> {
+        self.circuit.as_mut().ok_or("Tor circuit closed")?.write(stream, data)
+    }
+
+    pub fn read(&mut self, stream: u16, buf: &mut [u8]) -> Result<usize, String> {
+        let c = self.circuit.as_mut().ok_or("Tor circuit closed")?;
+        let r = c.read(stream, buf);
+        if r.is_err() && c.dead.is_some() {
+            self.circuit = None;
+        }
+        r
+    }
+
+    pub fn close(&mut self, stream: u16) {
+        if let Some(c) = self.circuit.as_mut() {
+            c.close(stream);
+        }
+    }
+
+    /// Forget the current circuit (new identity).
+    pub fn new_identity(&mut self) {
+        self.circuit = None;
+    }
+}

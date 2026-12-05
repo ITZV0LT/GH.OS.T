@@ -6,6 +6,7 @@ license = "MIT"
 description = "GH.OS.T - a lightweight, storage-focused operating system"
 
 [dependencies]
+ghost-tor = { path = "../libs/ghost-tor" }
 getrandom = "0.3"
 rustls = { version = "0.23.48", default-features = false, features = ["tls12"] }
 rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["alloc", "tls12"] }
