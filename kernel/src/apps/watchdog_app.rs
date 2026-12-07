@@ -71,13 +71,13 @@ impl App for WatchdogApp {
         let c = if on { th.ok } else { th.bad };
         cv.circle((hero.x + 80) as f32, (hero.y + 75) as f32, 52.0, c, 30);
         icons::draw(cv, Icon::Shield, Rect::new(hero.x + 44, hero.y + 39, 72, 72), c);
-        font::draw(cv, hero.x + 156, hero.y + 30, if on { "You're protected" } else { "Protection is off" }, th.text, Style::Huge);
+        font::draw_fit(cv, hero.x + 156, hero.y + 30, if on { "You're protected" } else { "Protection is off" }, th.text, Style::Huge, hero.w - 176);
         let (scanned, threats, quarantined) = {
             let s = watchdog::STATS.lock();
             (s.scanned, s.threats, s.quarantined)
         };
         let sub = format!("{scanned} files scanned  ·  {threats} threats found  ·  {quarantined} quarantined");
-        font::draw(cv, hero.x + 156, hero.y + 74, &sub, th.dim, Style::Body);
+        font::draw_fit(cv, hero.x + 156, hero.y + 74, &sub, th.dim, Style::Body, hero.w - 176);
         let mut bx = hero.x + 156;
         for (tag, label, primary) in [
             (T_QUICK, "Quick scan (home)", true),
@@ -126,7 +126,7 @@ impl App for WatchdogApp {
                     font::draw(cv, body.x, y + 22, "Scan-on-access checks every file when it is opened.", th.faint, Style::Body);
                 }
                 Some((root, n, hits)) => {
-                    font::draw(cv, body.x, y, &format!("Scanned {n} files in {root}"), th.text, Style::Bold);
+                    font::draw_fit(cv, body.x, y, &format!("Scanned {n} files in {root}"), th.text, Style::Bold, body.w);
                     y += 32;
                     if hits.is_empty() {
                         font::draw(cv, body.x, y, "No threats found.", th.ok, Style::Body);
@@ -188,7 +188,7 @@ impl App for WatchdogApp {
                     font::draw_fit(cv, body.x + 36, y + 20, b, th.dim, Style::Body, body.w - 40);
                     y += 50;
                 }
-                font::draw(cv, body.x, y + 6, "Planned: archive deep-scan, YARA-compatible rules, signed rule updates.", th.faint, Style::Body);
+                font::draw_wrapped(cv, body.x, y + 6, "Planned: archive deep-scan, YARA-compatible rules, signed rule updates.", th.faint, Style::Body, body.w);
             }
         }
         cv.set_clip(old);

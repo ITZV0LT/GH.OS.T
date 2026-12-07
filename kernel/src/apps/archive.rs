@@ -171,23 +171,22 @@ impl App for ArchiveManager {
         let Some(arc) = &self.arc else {
             let mut y = r.y + 24;
             icons::draw(cv, Icon::Archive, Rect::new(x, y, 48, 48), th.accent);
-            font::draw(cv, x + 64, y + 4, "Archive Manager", th.text, Style::Title);
-            font::draw(cv, x + 64, y + 30, "Open an archive from File Explorer to browse or extract it.", th.dim, Style::Body);
+            font::draw_fit(cv, x + 64, y + 4, "Archive Manager", th.text, Style::Title, w - 64);
+            font::draw_fit(cv, x + 64, y + 30, "Open an archive from File Explorer to browse or extract it.", th.dim, Style::Body, w - 64);
             y += 80;
             if let Some(e) = &self.error {
-                font::draw(cv, x, y, e, th.warn, Style::Bold);
-                y += 34;
+                y += font::draw_wrapped(cv, x, y, e, th.warn, Style::Bold, w) + 14;
             }
             font::draw(cv, x, y, "Installed format handlers", th.text, Style::Bold);
             y += 28;
             for h in formats::ARCHIVE_HANDLERS {
                 widgets::pill(cv, x, y, "installed", th.on_accent, th.ok);
-                font::draw(cv, x + 100, y + 2, h.name, th.text, Style::Body);
+                font::draw_fit(cv, x + 100, y + 2, h.name, th.text, Style::Body, w - 100);
                 y += 28;
             }
             for p in formats::PLANNED_ARCHIVES {
                 widgets::pill(cv, x, y, "planned", th.text, th.hover);
-                font::draw(cv, x + 100, y + 2, p, th.dim, Style::Body);
+                font::draw_fit(cv, x + 100, y + 2, p, th.dim, Style::Body, w - 100);
                 y += 28;
             }
             return;
@@ -195,9 +194,9 @@ impl App for ArchiveManager {
         // header
         let total: u64 = arc.entries().iter().map(|e| e.size).sum();
         let files = arc.entries().iter().filter(|e| !e.is_dir).count();
-        font::draw(cv, x, r.y + 16, &format!("{} archive  ·  {} files  ·  {} unpacked", arc.format(), files, fs::human_size(total)), th.text, Style::Bold);
+        font::draw_fit(cv, x, r.y + 16, &format!("{} archive  ·  {} files  ·  {} unpacked", arc.format(), files, fs::human_size(total)), th.text, Style::Bold, w);
         let ratio = if self.packed_size > 0 { total as f64 / self.packed_size as f64 } else { 0.0 };
-        font::draw(cv, x, r.y + 38, &format!("Packed {}  ·  ratio {:.1}x", fs::human_size(self.packed_size), ratio), th.dim, Style::Body);
+        font::draw_fit(cv, x, r.y + 38, &format!("Packed {}  ·  ratio {:.1}x", fs::human_size(self.packed_size), ratio), th.dim, Style::Body, w);
         let mut bx = r.right() - 20;
         for (tag, label, primary) in [(T_EXTRACT_SEL, "Extract selected", false), (T_EXTRACT_ALL, "Extract all", true)] {
             let bw = font::width(label, Style::Bold) + 30;

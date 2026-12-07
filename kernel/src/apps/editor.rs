@@ -194,10 +194,10 @@ impl App for Editor {
         } else {
             format!("Ln {}, Col {}  ·  {} lines", self.row + 1, self.col + 1, self.lines.len())
         };
-        font::draw(cv, st.x + 12, widgets::text_y(st, Style::Body), &left, th.dim, Style::Body);
         let right = format!("{}  ·  UTF-8", self.kind);
-        let rw = font::width(&right, Style::Body);
-        font::draw(cv, st.right() - rw - 12, widgets::text_y(st, Style::Body), &right, th.dim, Style::Body);
+        let rw = font::width(&right, Style::Body).min(st.w / 2);
+        font::draw_fit(cv, st.x + 12, widgets::text_y(st, Style::Body), &left, th.dim, Style::Body, st.w - rw - 48);
+        font::draw_fit(cv, st.right() - rw - 12, widgets::text_y(st, Style::Body), &right, th.dim, Style::Body, rw);
     }
 
     fn mouse(&mut self, ev: Mouse, _r: Rect, sys: &mut Sys) -> bool {

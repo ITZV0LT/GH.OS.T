@@ -93,10 +93,11 @@ impl SettingsApp {
         let r = Rect::new(x, *y, w, h);
         cv.round_rect(r, th.radius, th.surface2, 255);
         cv.round_stroke(r, th.radius, th.border, 255);
-        font::draw(cv, r.x + 20, r.y + 16, title, th.text, Style::Bold);
+        font::draw_fit(cv, r.x + 20, r.y + 16, title, th.text, Style::Bold, r.w - 40);
         for (k, (a, b)) in rows.iter().enumerate() {
             let ry = r.y + 44 + k as i32 * 24;
-            font::draw(cv, r.x + 20, ry, a, th.dim, Style::Body);
+            // the label column is 200 px; longer labels are shortened instead of overlapping
+            font::draw_fit(cv, r.x + 20, ry, a, th.dim, Style::Body, 200);
             font::draw_fit(cv, r.x + 230, ry, b, th.text, Style::Body, r.w - 250);
         }
         *y += h + 14;
@@ -128,9 +129,9 @@ impl SettingsApp {
                 cv.round_rect(r, th.radius, th.surface2, 255);
                 cv.round_stroke(r, th.radius, th.border, 255);
                 icons::draw(cv, Icon::Ghost, Rect::new(r.x + 28, r.y + 30, 88, 88), th.accent);
-                font::draw(cv, r.x + 140, r.y + 34, "GH.OS.T", th.text, Style::Huge);
-                font::draw(cv, r.x + 140, r.y + 76, &format!("Version {}", env!("CARGO_PKG_VERSION")), th.dim, Style::Body);
-                font::draw(cv, r.x + 140, r.y + 98, "Open source (MIT license) - written in Rust", th.dim, Style::Body);
+                font::draw_fit(cv, r.x + 140, r.y + 34, "GH.OS.T", th.text, Style::Huge, r.w - 160);
+                font::draw_fit(cv, r.x + 140, r.y + 76, &format!("Version {}", env!("CARGO_PKG_VERSION")), th.dim, Style::Body, r.w - 160);
+                font::draw_fit(cv, r.x + 140, r.y + 98, "Open source (MIT license) - written in Rust", th.dim, Style::Body, r.w - 160);
                 *y += 164;
                 let rows = alloc::vec![
                     ("Firmware".into(), info.firmware.clone()),
@@ -195,14 +196,12 @@ impl SettingsApp {
                     None => ("Updates".to_string(), "Not checked since GH.OS.T started".to_string()),
                 };
                 font::draw_fit(cv, r.x + 96, r.y + 26, &headline, th.text, Style::Title, r.w - 330);
-                font::draw(cv, r.x + 96, r.y + 58, &format!("Installed version {}  -  {}", crate::VERSION, sub), th.dim, Style::Body);
+                font::draw_fit(cv, r.x + 96, r.y + 58, &format!("Installed version {}  -  {}", crate::VERSION, sub), th.dim, Style::Body, r.w - 330);
                 let b = Rect::new(r.right() - 200, r.y + 37, 176, 36);
                 self.hits.add(b, T_CHECK);
                 widgets::button(cv, th, b, "Check for updates", true, self.hover == Some(T_CHECK));
                 *y += 124;
-                font::draw(cv, x, *y, "Updates come from ghost-os-two.vercel.app and are signed; GH.OS.T refuses anything", th.faint, Style::Body);
-                font::draw(cv, x, *y + 20, "that isn't signed by the release key or isn't newer than what's installed.", th.faint, Style::Body);
-                *y += 54;
+                *y += font::draw_wrapped(cv, x, *y, "Updates come from ghost-os-two.vercel.app and are signed; GH.OS.T refuses anything that isn't signed by the release key or isn't newer than what's installed.", th.faint, Style::Body, w) + 14;
             }
             Cat::Storage => {
                 let devs = crate::drivers::pci::DEVICES.lock().clone();
@@ -233,18 +232,16 @@ impl SettingsApp {
     }
 
     fn draw_drivers(&mut self, cv: &mut Canvas, th: &Theme, x: i32, y: &mut i32, w: i32, sys: &mut Sys) {
-        font::draw(cv, x, *y, "Each driver is an independent module. Turn one off to stop it and keep it", th.dim, Style::Body);
-        font::draw(cv, x, *y + 20, "disabled. Add drivers in kernel/src/drivers (see docs/DRIVERS.md).", th.dim, Style::Body);
-        *y += 54;
+        *y += font::draw_wrapped(cv, x, *y, "Each driver is an independent module. Turn one off to stop it and keep it disabled. Add drivers in kernel/src/drivers (see docs/DRIVERS.md).", th.dim, Style::Body, w) + 14;
         for (i, e) in sys.drivers.entries.iter().enumerate() {
             let m = e.driver.manifest();
             let r = Rect::new(x, *y, w, 92);
             cv.round_rect(r, th.radius, th.surface2, 255);
             cv.round_stroke(r, th.radius, th.border, 255);
             icons::draw(cv, Icon::Chip, Rect::new(r.x + 18, r.y + 18, 28, 28), th.accent);
-            font::draw(cv, r.x + 62, r.y + 14, m.name, th.text, Style::Bold);
+            font::draw_fit(cv, r.x + 62, r.y + 14, m.name, th.text, Style::Bold, r.w - 260);
             let meta = format!("{}  ·  v{}  ·  {}", m.id, m.version, m.kind.name());
-            font::draw(cv, r.x + 62, r.y + 36, &meta, th.faint, Style::Body);
+            font::draw_fit(cv, r.x + 62, r.y + 36, &meta, th.faint, Style::Body, r.w - 260);
             font::draw_fit(cv, r.x + 62, r.y + 58, m.description, th.dim, Style::Body, r.w - 260);
             let (fg, bg) = match &e.state {
                 State::Running => (th.on_accent, th.ok),
@@ -323,7 +320,7 @@ impl App for SettingsApp {
             }
             let isz = (row_h - 12).min(18);
             icons::draw(cv, *icon, Rect::new(row.x + 12, row.y + (row.h - isz) / 2, isz, isz), if active { th.accent } else { th.dim });
-            font::draw(cv, row.x + 42, widgets::text_y(row, Style::Body), name, th.text, Style::Body);
+            font::draw_fit(cv, row.x + 42, widgets::text_y(row, Style::Body), name, th.text, Style::Body, row.w - 50);
             y += row_h;
         }
 
@@ -368,12 +365,21 @@ impl App for SettingsApp {
             let hl = self.highlight == Some(d.key);
             cv.round_rect(card, th.radius, if hl { blend(th.surface2, th.accent, 40) } else { th.surface2 }, 255);
             cv.round_stroke(card, th.radius, if hl { th.accent } else { th.border }, 255);
-            let lw = font::draw(cv, card.x + 20, card.y + if d.desc.is_empty() { 17 } else { 13 }, d.label, th.text, Style::Body);
+            // the control on the right decides how much room the label and description get
+            let ctrl_w = match d.kind {
+                Kind::Toggle if d.key == "auto_update" => 280,
+                Kind::Toggle => 130,
+                Kind::Choice(_) => 310,
+                Kind::Slider { .. } => 320,
+            };
+            let pill_w = if d.live { 0 } else { font::width("coming soon", Style::Body) + 26 };
+            let text_w = card.w - ctrl_w - 30;
+            let lw = font::draw_fit(cv, card.x + 20, card.y + if d.desc.is_empty() { 17 } else { 13 }, d.label, th.text, Style::Body, text_w - pill_w);
             if !d.live {
                 widgets::pill(cv, card.x + 32 + lw, card.y + if d.desc.is_empty() { 16 } else { 12 }, "coming soon", th.dim, th.hover);
             }
             if !d.desc.is_empty() {
-                font::draw_fit(cv, card.x + 20, card.y + 36, d.desc, th.faint, Style::Body, card.w - 340);
+                font::draw_fit(cv, card.x + 20, card.y + 36, d.desc, th.faint, Style::Body, text_w);
             }
             let v = settings::get(d.key);
             let base = T_SET + i as u32 * 4;

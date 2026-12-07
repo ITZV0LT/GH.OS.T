@@ -61,6 +61,12 @@ pub trait FileSystem: Send {
     fn list(&self, path: &str) -> FsResult<Vec<DirEntry>>;
     fn stat(&self, path: &str) -> FsResult<DirEntry>;
     fn read(&self, path: &str) -> FsResult<Vec<u8>>;
+    /// The first `max` bytes of a file (enough to identify its type without reading it all).
+    fn read_head(&self, path: &str, max: usize) -> FsResult<Vec<u8>> {
+        let mut d = self.read(path)?;
+        d.truncate(max);
+        Ok(d)
+    }
     fn write(&mut self, path: &str, data: &[u8]) -> FsResult<()>;
     fn mkdir(&mut self, path: &str) -> FsResult<()>;
     fn remove(&mut self, path: &str) -> FsResult<()>;
@@ -189,6 +195,12 @@ impl Vfs {
     pub fn read(&self, path: &str) -> FsResult<Vec<u8>> {
         let (i, rel) = self.route(path);
         self.mounts[i].fs.read(&rel)
+    }
+
+    /// The first `max` bytes of a file (all of it if it is smaller).
+    pub fn read_head(&self, path: &str, max: usize) -> FsResult<Vec<u8>> {
+        let (i, rel) = self.route(path);
+        self.mounts[i].fs.read_head(&rel, max)
     }
 
     pub fn read_string(&self, path: &str) -> FsResult<String> {

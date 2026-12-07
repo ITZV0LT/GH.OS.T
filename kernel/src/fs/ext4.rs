@@ -210,6 +210,9 @@ impl<D: ByteIo> Ext4<D> {
                 run += 1;
             }
             let start = i * bs;
+            if start >= out.len() {
+                break;
+            }
             let end = ((i + run) * bs).min(out.len());
             let mut buf = vec![0u8; run * bs];
             self.read_block(map[i], &mut buf)?;
@@ -281,6 +284,20 @@ impl<D: ByteIo> Ext4<D> {
         let i = self.inode(ino)?;
         if i.mode & 0xF000 == 0x4000 {
             return Err("is a directory".into());
+        }
+        self.data(&i)
+    }
+
+    /// The first `max` bytes of a file (all of it if it is smaller).
+    pub fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        let ino = self.lookup(path)?;
+        let mut i = self.inode(ino)?;
+        if i.mode & 0xF000 == 0x4000 {
+            return Err("is a directory".into());
+        }
+        // symlinks keep their size: it decides how their target is stored
+        if i.mode & 0xF000 != 0xA000 {
+            i.size = i.size.min(max as u64);
         }
         self.data(&i)
     }

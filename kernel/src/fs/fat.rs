@@ -507,6 +507,11 @@ impl<D: ByteIo> FatFs<D> {
     }
 
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        self.read_head(path, usize::MAX)
+    }
+
+    /// The first `max` bytes of a file (all of it if it is smaller).
+    pub fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
         let e = match self.resolve(path)? {
             (_, Some(e)) => e,
             _ => return Err("is a directory".into()),
@@ -514,8 +519,8 @@ impl<D: ByteIo> FatFs<D> {
         if e.is_dir {
             return Err("is a directory".into());
         }
-        let mut out = Vec::with_capacity(e.size as usize);
-        let mut left = e.size as usize;
+        let mut left = (e.size as usize).min(max);
+        let mut out = Vec::with_capacity(left);
         // Read runs of contiguous clusters in one I/O.
         let chain = if e.cluster >= 2 { self.chain(e.cluster)? } else { Vec::new() };
         let mut i = 0;

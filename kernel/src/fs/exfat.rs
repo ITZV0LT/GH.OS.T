@@ -199,4 +199,12 @@ impl<D: ByteIo> ExFat<D> {
             _ => Err("is a directory".into()),
         }
     }
+
+    /// The first `max` bytes of a file (all of it if it is smaller).
+    pub fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        match self.lookup(path)? {
+            Some(e) if !e.is_dir => self.read_chain(e.cluster, Some(e.size.min(max as u64)), e.contiguous),
+            _ => Err("is a directory".into()),
+        }
+    }
 }

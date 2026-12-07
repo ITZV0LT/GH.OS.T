@@ -74,6 +74,13 @@ impl FileSystem for RamFs {
             Some(n) => Ok(n.data.clone()),
         }
     }
+    fn read_head(&self, path: &str, max: usize) -> FsResult<Vec<u8>> {
+        match self.nodes.get(&normalize(path)) {
+            None => Err(FsError::NotFound),
+            Some(n) if n.is_dir => Err(FsError::IsADirectory),
+            Some(n) => Ok(n.data[..n.data.len().min(max)].to_vec()),
+        }
+    }
     fn write(&mut self, path: &str, data: &[u8]) -> FsResult<()> {
         let p = normalize(path);
         self.check_parent(&p)?;

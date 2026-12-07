@@ -133,6 +133,15 @@ impl FileSystem for DiskMount {
         }
         .map_err(err)
     }
+    fn read_head(&self, path: &str, max: usize) -> FsResult<Vec<u8>> {
+        let p = self.p(path);
+        match &mut *self.fs.lock() {
+            Driver::Fat(f) => f.read_head(&p, max),
+            Driver::ExFat(x) => x.read_head(&p, max),
+            Driver::Ext(x) => x.read_head(&p, max),
+        }
+        .map_err(err)
+    }
     fn write(&mut self, path: &str, data: &[u8]) -> FsResult<()> {
         let p = self.p(path);
         match &mut *self.fs.lock() {

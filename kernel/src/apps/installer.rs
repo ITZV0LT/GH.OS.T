@@ -477,7 +477,7 @@ impl App for Installer {
             P_SUMMARY => "Ready to install",
             _ => if self.finished { "All done" } else if self.failed.is_some() { "Installation stopped" } else { "Installing" },
         };
-        font::draw(cv, x, y, title, th.text, Style::Huge);
+        font::draw_fit(cv, x, y, title, th.text, Style::Huge, r.right() - x - 24);
         y += 58;
         let old = cv.set_clip(Rect::new(x - 8, y - 4, r.right() - x, r.bottom() - 90 - y).intersect(&cv.clip()));
         match self.page {
@@ -524,7 +524,7 @@ impl App for Installer {
                 } else {
                     "GH.OS.T will show a lock screen at startup. The password is stored only as a salted hash."
                 };
-                font::draw(cv, x, y, msg, th.faint, Style::Body);
+                font::draw_wrapped(cv, x, y, msg, th.faint, Style::Body, w);
             }
             P_LOOK => {
                 for k in ["accent", "wallpaper", "transparency", "glow", "corners", "taskbar_align"] {
@@ -559,8 +559,8 @@ impl App for Installer {
             }
             P_DISK => {
                 if self.disk_options.is_empty() {
-                    font::draw(cv, x, y, "No usable disk was found (at least 2 GiB, not the installation media).", th.warn, Style::Body);
-                    font::draw(cv, x, y + 24, "SATA and NVMe disks are supported; USB target disks need the upcoming USB driver.", th.faint, Style::Body);
+                    let h = font::draw_wrapped(cv, x, y, "No usable disk was found (at least 2 GiB, not the installation media).", th.warn, Style::Body, w);
+                    font::draw_wrapped(cv, x, y + h + 4, "SATA and NVMe disks are supported; USB target disks need the upcoming USB driver.", th.faint, Style::Body, w);
                 }
                 let opts = self.disk_options.clone();
                 for (k, o) in opts.iter().enumerate() {
@@ -584,7 +584,7 @@ impl App for Installer {
                 }
                 y += 6;
                 self.check_row(cv, th, x, &mut y, "Start GH.OS.T by default when the computer turns on", 1);
-                font::draw(cv, x, y + 4, "GH.OS.T never resizes existing partitions. 'Alongside' only uses unallocated space.", th.faint, Style::Body);
+                font::draw_wrapped(cv, x, y + 4, "GH.OS.T never resizes existing partitions. 'Alongside' only uses unallocated space.", th.faint, Style::Body, w);
             }
             P_SUMMARY => {
                 let opt = self.disk_sel.and_then(|s| self.disk_options.get(s)).cloned();
@@ -638,9 +638,9 @@ impl App for Installer {
                 y += 44;
                 if let Some(e) = &self.failed {
                     font::draw_fit(cv, x, y, &format!("Error: {e}"), th.bad, Style::Bold, w);
-                    font::draw(cv, x, y + 26, "Nothing else was changed after this step. You can go back and try another option.", th.dim, Style::Body);
+                    font::draw_wrapped(cv, x, y + 26, "Nothing else was changed after this step. You can go back and try another option.", th.dim, Style::Body, w);
                 } else if self.finished {
-                    font::draw(cv, x, y, "GH.OS.T is installed. Remove the installation media, then restart.", th.ok, Style::Bold);
+                    font::draw_fit(cv, x, y, "GH.OS.T is installed. Remove the installation media, then restart.", th.ok, Style::Bold, w);
                     if let Some(j) = &self.job {
                         for (k, l) in j.log.iter().enumerate() {
                             font::draw_fit(cv, x, y + 28 + k as i32 * 22, l, th.warn, Style::Body, w);

@@ -82,8 +82,7 @@ impl App for DiskManager {
         let palette = [th.accent, 0xA97CFF, 0x3DFFB0, 0xFFB547, 0xFF6B9A, 0x7FB2FF];
         let disks = volumes::disks();
         if disks.is_empty() {
-            font::draw(cv, x, y, "No disks found. Storage drivers: Settings > Drivers (AHCI, NVMe; USB next).", th.dim, Style::Body);
-            y += 30;
+            y += font::draw_wrapped(cv, x, y, "No disks found. Storage drivers: Settings > Drivers (AHCI, NVMe; USB next).", th.dim, Style::Body, w) + 10;
         }
         for (d, vols) in &disks {
             let icon = match d.bus {
@@ -91,9 +90,9 @@ impl App for DiskManager {
                 _ => Icon::Disk,
             };
             icons::draw(cv, icon, Rect::new(x, y, 30, 30), th.accent);
-            font::draw(cv, x + 42, y, &d.model, th.text, Style::Bold);
+            font::draw_fit(cv, x + 42, y, &d.model, th.text, Style::Bold, w - 42);
             let sub = format!("disk{}  ·  {}  ·  {}  ·  {}  ·  {} B sectors", d.id, d.bus.name(), fs::human_size(d.bytes), d.scheme, d.sector_size);
-            font::draw(cv, x + 42, y + 20, &sub, th.dim, Style::Body);
+            font::draw_fit(cv, x + 42, y + 20, &sub, th.dim, Style::Body, w - 42);
             y += 48;
             let bar = Rect::new(x, y, w, 30);
             cv.round_rect(bar, 6, th.bg, 255);
@@ -160,7 +159,7 @@ impl App for DiskManager {
             y += 36;
         }
         for (path, parts, scheme) in images {
-            font::draw(cv, x, y, &format!("{}  -  {}", fs::file_name(&path), scheme), th.text, Style::Bold);
+            font::draw_fit(cv, x, y, &format!("{}  -  {}", fs::file_name(&path), scheme), th.text, Style::Bold, w);
             y += 26;
             let bar = Rect::new(x, y, w, 26);
             cv.round_rect(bar, 6, th.bg, 255);

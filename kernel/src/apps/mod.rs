@@ -50,7 +50,6 @@ pub const ALL_APPS: &[AppId] = &[
     AppId::ArchiveManager,
     AppId::Editor,
     AppId::ImageViewer,
-    AppId::Installer,
 ];
 
 impl AppId {
@@ -203,7 +202,39 @@ pub enum Action {
     Win(u32, WinCmd),
     ShowDesktop,
     Lock,
+    /// A command for the focused window, sent by its own menus.
+    App(AppCmd),
+    /// Put text on the clipboard.
+    CopyText(String),
     Nothing,
+}
+
+/// Commands a window's menus send back to it (see [`App::command`]).
+pub enum AppCmd {
+    SelectAll,
+    SelectNone,
+    InvertSelection,
+    Compress,
+    Refresh,
+    Properties,
+    /// Pin (true) or unpin (false) a folder in Quick access.
+    Pin(String, bool),
+    NewFolder,
+    NewFile,
+    NewTab(String),
+}
+
+static TEXT_CLIP: spin::Mutex<String> = spin::Mutex::new(String::new());
+
+/// Put text on the clipboard.
+pub fn copy_text(s: &str) {
+    *TEXT_CLIP.lock() = s.into();
+}
+
+/// The text on the clipboard.
+#[allow(dead_code)]
+pub fn clip_text() -> String {
+    TEXT_CLIP.lock().clone()
 }
 
 pub enum AskThen {
@@ -334,6 +365,8 @@ pub trait App {
     fn tick(&mut self, _sys: &mut Sys) -> bool {
         false
     }
+    /// A command from the window's own menus.
+    fn command(&mut self, _c: AppCmd, _sys: &mut Sys) {}
     fn wants_close(&self) -> bool {
         false
     }

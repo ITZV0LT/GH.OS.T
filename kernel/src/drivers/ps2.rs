@@ -177,14 +177,17 @@ impl Driver for Ps2Keyboard {
             match (ext, code) {
                 (_, 0x2A) | (_, 0x36) => {
                     self.mods.shift = !release;
+                    crate::input::set_held(self.mods);
                     continue;
                 }
                 (_, 0x1D) => {
                     self.mods.ctrl = !release;
+                    crate::input::set_held(self.mods);
                     continue;
                 }
                 (_, 0x38) => {
                     self.mods.alt = !release;
+                    crate::input::set_held(self.mods);
                     continue;
                 }
                 (true, 0x5B) | (true, 0x5C) => {

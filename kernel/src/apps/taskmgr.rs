@@ -93,6 +93,9 @@ pub struct TaskManager {
     disk_hist: BTreeMap<u32, VecDeque<f32>>,
     disk_prev: BTreeMap<u32, (u64, u64, u64)>,
     disk_rate: BTreeMap<u32, (f64, f64)>,
+    /// Network bytes/s and the last (bytes, tsc) sample.
+    net_rate: f64,
+    net_prev: Option<(u64, u64)>,
     rows: Vec<RowKey>,
     list_rect: Rect,
 }
@@ -117,6 +120,8 @@ impl TaskManager {
             disk_hist: BTreeMap::new(),
             disk_prev: BTreeMap::new(),
             disk_rate: BTreeMap::new(),
+            net_rate: 0.0,
+            net_prev: None,
             rows: Vec::new(),
             list_rect: Rect::default(),
         }
@@ -173,6 +178,12 @@ impl TaskManager {
             let active = (((rate_r + rate_w) / 200e6) * 100.0).min(100.0) as f32;
             push(self.disk_hist.entry(id).or_default(), active);
         }
+        let net_bytes: u64 = crate::net::adapters().iter().map(|a| a.counters.rx_bytes + a.counters.tx_bytes).sum();
+        if let Some((pb, pt)) = self.net_prev {
+            let dt = (now - pt).max(1) as f64 / hz;
+            self.net_rate = net_bytes.saturating_sub(pb) as f64 / dt;
+        }
+        self.net_prev = Some((net_bytes, now));
     }
 
     fn stat(&self, id: u32) -> Stat {
@@ -349,7 +360,7 @@ impl TaskManager {
     }
 
     fn cell_value(cv: &mut Canvas, th: &Theme, r: Rect, text: &str, heat: f32) {
-        if heat > 0.0 {
+        if heat > 0.02 {
             cv.fill(r, heat_color(th, heat));
         }
         let w = font::width(text, Style::Body);
@@ -375,7 +386,12 @@ fn push(h: &mut VecDeque<f32>, v: f32) {
 
 /// Windows-style "heat map" shading for busy values (0..1).
 fn heat_color(th: &Theme, f: f32) -> Color {
-    blend(th.surface, 0xF2C14E, (18.0 + f.clamp(0.0, 1.0) * 150.0) as u32)
+    blend(th.surface, 0xF2C14E, (12.0 + f.clamp(0.0, 1.0) * 120.0) as u32)
+}
+
+fn fmt_net(bps: f64) -> String {
+    let mbit = bps * 8.0 / 1e6;
+    if mbit >= 0.1 { format!("{mbit:.1} Mbps") } else { format!("{:.0} Kbps", bps * 8.0 / 1e3) }
 }
 
 fn fmt_mem(b: i64) -> String {
@@ -613,7 +629,7 @@ impl TaskManager {
             ("CPU", num_w, Some(format!("{cpu:.0}%"))),
             ("Memory", num_w, Some(format!("{}%", used * 100 / heap.max(1)))),
             ("Disk", num_w, Some(fmt_rate(disk_total))),
-            ("Network", num_w, Some("0%".into())),
+            ("Network", num_w, Some(fmt_net(self.net_rate))),
         ];
         for (k, (label, w, big)) in cols.iter().enumerate() {
             self.header_cell(cv, th, Rect::new(x, hy, *w, 52), label, big.clone(), k.min(5));
@@ -635,13 +651,13 @@ impl TaskManager {
                 self.row_bg(cv, th, rr, row.key);
                 icons::draw(cv, row.icon, Rect::new(rr.x + 32, rr.y + 7, 18, 18), th.accent);
                 font::draw_fit(cv, rr.x + 62, widgets::text_y(rr, Style::Body), &row.name, th.text, Style::Body, name_w - 72);
-                font::draw(cv, rr.x + name_w + 10, widgets::text_y(rr, Style::Body), &row.status, th.dim, Style::Body);
+                font::draw_fit(cv, rr.x + name_w + 10, widgets::text_y(rr, Style::Body), &row.status, th.dim, Style::Body, status_w - 20);
                 let mut cx = rr.x + name_w + status_w;
                 let cells = [
                     row.cpu.map(|c| (format!("{c:.1}%"), c / 100.0 * 4.0)),
                     row.mem.map(|m| (fmt_mem(m), (m as f32 / heap.max(1) as f32) * 6.0)),
                     row.disk.map(|d| (fmt_rate(d), (d / 20e6) as f32)),
-                    Some(("0 Mbps".to_string(), 0.0)),
+                    None,
                 ];
                 for c in cells {
                     let cell = Rect::new(cx, rr.y, num_w, ROW_H);
@@ -654,6 +670,12 @@ impl TaskManager {
                 y += ROW_H;
             }
             y += 8;
+        }
+        // column dividers down the whole table, like Windows Task Manager
+        let mut dx = list.x + name_w;
+        for w in [status_w, num_w, num_w, num_w, num_w] {
+            cv.fill_a(Rect::new(dx, list.y, 1, list.h), th.border, 200);
+            dx += w;
         }
         let content_h = y + self.scroll - list.y;
         cv.set_clip(old);
@@ -686,7 +708,10 @@ impl TaskManager {
             });
         }
         let nets = crate::drivers::pci::find(|p| p.class == 0x02 || p.class == 0x0D);
-        devs.push(Dev { title: if nets.iter().any(|n| n.class == 0x0D || n.subclass == 0x80) { "Wi-Fi / Ethernet".into() } else { "Ethernet".into() }, sub: "Not connected".into(), hist: VecDeque::new(), color: 0xFFB547 });
+        let ns = crate::net::status();
+        let net_title = if ns.wireless { "Wi-Fi" } else if nets.iter().any(|n| n.class == 0x0D || n.subclass == 0x80) { "Wi-Fi / Ethernet" } else { "Ethernet" };
+        let net_sub = if ns.online() { format!("{}  {}", fmt_net(self.net_rate), ns.adapter.clone().unwrap_or_default()) } else { "Not connected".into() };
+        devs.push(Dev { title: net_title.into(), sub: net_sub, hist: VecDeque::new(), color: 0xFFB547 });
         devs.push(Dev { title: "GPU".into(), sub: format!("Framebuffer {:.1} ms", sys.frame_us as f32 / 1000.0), hist: sys.frame_history.clone(), color: 0xFF6B9A });
         self.perf_sel = self.perf_sel.min(devs.len() - 1);
         let lw = 270;
@@ -700,7 +725,7 @@ impl TaskManager {
             let spark = Rect::new(row.x + 8, row.y + 10, 70, 48);
             let max = if d.title == "GPU" { 33.0 } else { 100.0 };
             graph(cv, th, spark, &d.hist, max, d.color, false);
-            font::draw(cv, spark.right() + 12, row.y + 14, &d.title, th.text, Style::Bold);
+            font::draw_fit(cv, spark.right() + 12, row.y + 14, &d.title, th.text, Style::Bold, row.right() - spark.right() - 16);
             font::draw_fit(cv, spark.right() + 12, row.y + 36, &d.sub, th.dim, Style::Body, row.right() - spark.right() - 16);
         }
         cv.vline(area.x + lw, area.y, area.h, th.border);
@@ -709,7 +734,7 @@ impl TaskManager {
         let w = area.right() - x - 24;
         let d = &devs[self.perf_sel];
         let mut y = area.y + 18;
-        font::draw(cv, x, y, &d.title, th.text, Style::Huge);
+        font::draw_fit(cv, x, y, &d.title, th.text, Style::Huge, w - 230);
         let model = match self.perf_sel {
             0 => info.cpu.clone(),
             1 => format!("{} system memory", crate::fs::human_size(info.total_ram)),

@@ -403,6 +403,8 @@ impl Desktop {
     // ------------------------------------------------------------------ windows
 
     pub fn open(&mut self, id: AppId, arg: Option<String>) {
+        // a new window takes the keyboard from the desktop
+        self.desk_focus = false;
         if single_instance(id) {
             if let Some(i) = self.windows.iter().position(|w| w.app.id() == id) {
                 if arg.is_some() {
@@ -444,6 +446,7 @@ impl Desktop {
     }
 
     fn focus_index(&mut self, i: usize) {
+        self.desk_focus = false;
         let mut win = self.windows.remove(i);
         let was_min = win.minimized || matches!(win.anim, Some(a) if a.end == anim::End::Minimize);
         win.minimized = false;
@@ -743,6 +746,12 @@ impl Desktop {
                     self.sys.notify("No password set", "Set a password during installation to use the lock screen.", Level::Info);
                 }
             }
+            Action::App(cmd) => {
+                if let Some(i) = self.focused() {
+                    self.windows[i].app.command(cmd, &mut self.sys);
+                }
+            }
+            Action::CopyText(t) => apps::copy_text(&t),
             Action::Nothing => {}
         }
     }
@@ -1733,11 +1742,10 @@ impl Desktop {
         match k.key {
             Key::Down | Key::Right => self.desk_sel = Some(self.desk_sel.map(|s| (s + 1).min(n - 1)).unwrap_or(0)),
             Key::Up | Key::Left => self.desk_sel = Some(self.desk_sel.map(|s| s.saturating_sub(1)).unwrap_or(0)),
-            Key::Enter => {
-                if let Some(i) = self.desk_sel {
-                    self.open_desktop_item(i);
-                }
-            }
+            Key::Enter => match self.desk_sel {
+                Some(i) => self.open_desktop_item(i),
+                None => return false,
+            },
             Key::F(2) | Key::Delete => {
                 let Some(i) = self.desk_sel else { return true };
                 let items = self.desktop_items();
@@ -2540,7 +2548,7 @@ impl Desktop {
         self.back.circle((r.x + 46) as f32, (fy + 32) as f32, 18.0, th.accent_soft(), 255);
         icons::draw(&mut self.back, Icon::Ghost, Rect::new(r.x + 34, fy + 20, 24, 24), th.accent);
         let name = self.account_name();
-        font::draw(&mut self.back, r.x + 74, fy + 15, &name, th.text, Style::Bold);
+        font::draw_fit(&mut self.back, r.x + 74, fy + 15, &name, th.text, Style::Bold, r.w - 74 - 160);
         font::draw(&mut self.back, r.x + 74, fy + 35, "Local account", th.dim, Style::Body);
         let mut bx = r.right() - 60;
         for (tag, icon) in [(T_POWER, Icon::Power), (T_HOME_SETTINGS, Icon::Gear), (T_HOME_FILES, Icon::Folder)] {
@@ -2777,7 +2785,7 @@ impl Desktop {
         let r = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
         widgets::panel(&mut self.back, th, r);
         self.hits.add(r, T_MODAL);
-        font::draw(&mut self.back, r.x + 28, r.y + 26, &m.title, th.text, Style::Title);
+        font::draw_fit(&mut self.back, r.x + 28, r.y + 26, &m.title, th.text, Style::Title, r.w - 56);
         for (j, l) in lines.iter().enumerate() {
             font::draw(&mut self.back, r.x + 28, r.y + 66 + j as i32 * 20, l, th.dim, Style::Body);
         }

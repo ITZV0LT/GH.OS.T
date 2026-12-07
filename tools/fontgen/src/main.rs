@@ -15,16 +15,18 @@
 use fontdue::{Font, FontSettings};
 use std::io::Write;
 
-/// (file, pixel size) in the order of the kernel's `Style` enum.
-const FACES: &[(&str, f32)] = &[
-    ("Inter-Regular.ttf", 15.0),       // Body
-    ("Inter-SemiBold.ttf", 15.0),      // Bold
-    ("Inter-SemiBold.ttf", 20.0),      // Title
-    ("Inter-Regular.ttf", 24.0),       // Big
-    ("Inter-SemiBold.ttf", 32.0),      // Huge
-    ("JetBrainsMono-Regular.ttf", 15.0), // Mono
-    ("Inter-Regular.ttf", 13.0),       // Small
-    ("Inter-Medium.ttf", 15.0),        // Medium
+/// (file, pixel size, characters (None = the full UI set)) in the order of the kernel's
+/// `Style` enum.
+const FACES: &[(&str, f32, Option<&str>)] = &[
+    ("Inter-Regular.ttf", 15.0, None),       // Body
+    ("Inter-SemiBold.ttf", 15.0, None),      // Bold
+    ("Inter-SemiBold.ttf", 20.0, None),      // Title
+    ("Inter-Regular.ttf", 24.0, None),       // Big
+    ("Inter-SemiBold.ttf", 32.0, None),      // Huge
+    ("JetBrainsMono-Regular.ttf", 15.0, None), // Mono
+    ("Inter-Regular.ttf", 13.0, None),       // Small
+    ("Inter-Medium.ttf", 15.0, None),        // Medium
+    ("Inter-SemiBold.ttf", 150.0, Some("GHOST. ")), // Display (wallpaper title)
 ];
 
 fn charset() -> Vec<char> {
@@ -43,7 +45,11 @@ fn main() {
     let mut bitmap: Vec<u8> = Vec::new();
     let chars = charset();
     let mut total = 0;
-    for (name, px) in FACES {
+    for (name, px, only) in FACES {
+        let chars: Vec<char> = match only {
+            Some(s) => s.chars().collect(),
+            None => chars.clone(),
+        };
         let data = std::fs::read(format!("{dir}/{name}")).unwrap_or_else(|e| panic!("{name}: {e}"));
         let font = Font::from_bytes(data, FontSettings { scale: *px, ..FontSettings::default() }).unwrap();
         // Vertical placement: center the capital height inside the nominal line box.

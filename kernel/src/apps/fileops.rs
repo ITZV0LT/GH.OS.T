@@ -31,12 +31,25 @@ fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && !name.contains('/') && name != "." && name != ".."
 }
 
+/// Paste the clipboard (one path, or several separated by newlines) into `dir`.
 pub fn paste(sys: &mut Sys, dir: &str) {
     let Some(clip) = sys.clipboard.clone() else { return };
-    let (src, cut) = match clip {
+    let (all, cut) = match clip {
         Clip::Copy(p) => (p, false),
         Clip::Cut(p) => (p, true),
     };
+    let paths: Vec<String> = all.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
+    if paths.len() > 1 {
+        let n = transfer(sys, &paths, dir, !cut);
+        if cut {
+            sys.clipboard = None;
+        }
+        if n > 0 && crate::settings::on("notif_files") {
+            sys.notify(if cut { "Moved" } else { "Copied" }, &format!("{n} items"), Level::Success);
+        }
+        return;
+    }
+    let src = all;
     if !sys.vfs.exists(&src) {
         sys.clipboard = None;
         return sys.notify("Nothing to paste", "The copied item no longer exists.", Level::Warning);
@@ -58,6 +71,28 @@ pub fn paste(sys: &mut Sys, dir: &str) {
         }
         Err(e) => sys.notify("Paste failed", &e.msg(), Level::Warning),
     }
+}
+
+/// Copy or move `paths` into `dir` (drag and drop, multi-item paste). Returns how many worked.
+pub fn transfer(sys: &mut Sys, paths: &[String], dir: &str, copy: bool) -> usize {
+    let mut done = 0;
+    for src in paths {
+        if !sys.vfs.exists(src) || fs::parent(src) == fs::normalize(dir) && !copy {
+            continue;
+        }
+        let name = unique_name(sys, dir, fs::file_name(src));
+        let dest = fs::join(dir, &name);
+        if dest == *src || dest.starts_with(&format!("{src}/")) {
+            sys.notify("Can't do that", "A folder can't be put inside itself.", Level::Warning);
+            continue;
+        }
+        let r = if copy { sys.vfs.copy(src, &dest) } else { sys.vfs.rename(src, &dest) };
+        match r {
+            Ok(()) => done += 1,
+            Err(e) => sys.notify(if copy { "Copy failed" } else { "Move failed" }, &format!("{}: {}", fs::file_name(src), e.msg()), Level::Warning),
+        }
+    }
+    done
 }
 
 pub fn rename(sys: &mut Sys, from: &str, new_name: &str) {

@@ -3,7 +3,7 @@
 use super::{Action, App, AppId, Level, Mouse, Sys};
 use crate::fs::{self, magic};
 use crate::gfx::font::{self, Style};
-use crate::gfx::{Canvas, Rect, blend};
+use crate::gfx::{Canvas, Color, Rect, blend};
 use crate::input::{Key, KeyEvent};
 use crate::settings;
 use crate::ui::theme::Theme;
@@ -21,7 +21,8 @@ enum Tone {
     Bad,
 }
 
-pub struct Terminal {
+/// One shell session (one tab).
+struct Session {
     cwd: String,
     lines: Vec<(String, Tone)>,
     input: String,
@@ -103,9 +104,9 @@ fn split_args(s: &str) -> Vec<String> {
     out
 }
 
-impl Terminal {
-    pub fn new(_sys: &mut Sys) -> Self {
-        let mut t = Terminal {
+impl Session {
+    fn new() -> Self {
+        let mut t = Session {
             cwd: "/home/ghost".into(),
             lines: Vec::new(),
             input: String::new(),
@@ -119,7 +120,7 @@ impl Terminal {
         t
     }
 
-    pub fn set_cwd(&mut self, dir: String) {
+    fn set_cwd(&mut self, dir: String) {
         self.cwd = dir;
     }
 
@@ -579,87 +580,107 @@ impl Terminal {
     }
 }
 
-impl App for Terminal {
-    fn id(&self) -> AppId {
-        AppId::Terminal
-    }
-    fn title(&self) -> String {
-        format!("Terminal - {}", self.cwd)
-    }
-    fn default_size(&self) -> (i32, i32) {
-        (940, 560)
-    }
-    fn wants_close(&self) -> bool {
-        self.close
-    }
-
-    fn draw(&mut self, cv: &mut Canvas, r: Rect, th: &Theme, sys: &mut Sys) {
-        let a = settings::get("term_opacity") as u32 * 255 / 100;
-        cv.fill_a(r, blend(th.bg, 0x000000, 80), a);
-        let lh = 20;
+impl Session {
+    /// Draw the session into `r`. Only the rows that are on screen are wrapped, so long
+    /// scrollback costs nothing.
+    fn draw_in(&mut self, cv: &mut Canvas, r: Rect, th: &Theme, blink: bool) {
+        let sc = scheme(th);
+        let lh = settings::get("term_line_height").clamp(16, 30);
         let cw = Style::Mono.char_w();
-        let inner = r.inset(12);
-        let cols = (inner.w / cw).max(10) as usize;
-        // Wrap all lines plus the prompt line.
-        let mut rows: Vec<(String, Tone)> = Vec::new();
-        for (l, t) in &self.lines {
-            if l.is_empty() {
-                rows.push((String::new(), *t));
-            }
-            let chars: Vec<char> = l.chars().collect();
-            for c in chars.chunks(cols) {
-                rows.push((c.iter().collect(), *t));
-            }
-        }
+        let pad = settings::get("term_padding").clamp(0, 40);
+        let inner = r.inset(pad);
+        let scrollbar = settings::on("term_scrollbar");
+        let text_w = inner.w - if scrollbar { 10 } else { 0 };
+        let cols = (text_w / cw).max(10) as usize;
+        let visible = (inner.h / lh).max(1) as usize;
+        let rows_of = |n: usize| -> usize { if n == 0 { 1 } else { n.div_ceil(cols) } };
+        // prompt rows
         let prompt = self.prompt();
-        let full = format!("{prompt}{}", self.input);
-        let chars: Vec<char> = full.chars().collect();
-        let prompt_rows_start = rows.len();
-        for c in chars.chunks(cols) {
-            rows.push((c.iter().collect(), Tone::Normal));
+        let full: Vec<char> = format!("{prompt}{}", self.input).chars().collect();
+        let mut prompt_rows = rows_of(full.len());
+        let caret_pos = prompt.chars().count() + self.cursor;
+        if caret_pos >= prompt_rows * cols {
+            prompt_rows += 1;
         }
-        if chars.is_empty() || chars.len() % cols == 0 && !chars.is_empty() && self.cursor == self.input.chars().count() {
-            rows.push((String::new(), Tone::Normal));
-        }
-        let visible = (inner.h / lh) as usize;
-        let max_scroll = rows.len().saturating_sub(visible) as i32;
+        let total: usize = self.lines.iter().map(|(l, _)| rows_of(l.chars().count())).sum::<usize>() + prompt_rows;
+        let max_scroll = total.saturating_sub(visible) as i32;
         self.scroll = self.scroll.clamp(0, max_scroll);
-        let start = (max_scroll - self.scroll) as usize;
-        for (k, (text, tone)) in rows.iter().enumerate().skip(start).take(visible) {
-            let y = inner.y + (k - start) as i32 * lh;
-            let c = match tone {
-                Tone::Normal => th.text,
-                Tone::Dim => th.dim,
-                Tone::Accent => th.accent,
-                Tone::Ok => th.ok,
-                Tone::Warn => th.warn,
-                Tone::Bad => th.bad,
-            };
-            if k == prompt_rows_start {
+        // rows from the bottom: skip `scroll` rows, take `visible`
+        let skip = self.scroll as usize;
+        let mut out: Vec<(String, Color, bool)> = Vec::with_capacity(visible); // (text, color, is prompt row)
+        let mut idx = 0usize; // row index counted from the bottom
+        let mut caret_row_from_bottom = None;
+        // prompt (bottom-most rows)
+        for k in (0..prompt_rows).rev() {
+            if k * cols <= caret_pos && caret_pos < (k + 1) * cols {
+                caret_row_from_bottom = Some(idx);
+            }
+            if idx >= skip && out.len() < visible {
+                let row: String = full.iter().skip(k * cols).take(cols).collect();
+                out.push((row, if k == 0 { sc.prompt } else { sc.text }, k == 0));
+            }
+            idx += 1;
+        }
+        'lines: for (l, tone) in self.lines.iter().rev() {
+            let chars: Vec<char> = if idx + rows_of(l.len()) >= skip { l.chars().collect() } else { Vec::new() };
+            let n = rows_of(if chars.is_empty() { l.chars().count() } else { chars.len() });
+            for k in (0..n).rev() {
+                if idx >= skip {
+                    if out.len() >= visible {
+                        break 'lines;
+                    }
+                    let row: String = chars.iter().skip(k * cols).take(cols).collect();
+                    out.push((row, sc.tone(*tone), false));
+                }
+                idx += 1;
+            }
+        }
+        // paint, top to bottom
+        let top_pad = (visible - out.len().min(visible)) as i32;
+        let _ = top_pad;
+        for (k, (text, color, is_prompt)) in out.iter().rev().enumerate() {
+            let y = inner.y + k as i32 * lh + (lh - 18) / 2;
+            if *is_prompt {
                 let pl = prompt.chars().count().min(text.chars().count());
                 let p: String = text.chars().take(pl).collect();
                 let rest: String = text.chars().skip(pl).collect();
-                let w = font::draw(cv, inner.x, y, &p, th.accent, Style::Mono);
-                font::draw(cv, inner.x + w, y, &rest, th.text, Style::Mono);
+                let w = font::draw(cv, inner.x, y, &p, sc.prompt, Style::Mono);
+                font::draw(cv, inner.x + w, y, &rest, sc.text, Style::Mono);
             } else {
-                font::draw(cv, inner.x, y, text, c, Style::Mono);
+                font::draw(cv, inner.x, y, text, *color, Style::Mono);
             }
         }
         // caret
-        let pos = prompt.chars().count() + self.cursor;
-        let row = prompt_rows_start + pos / cols;
-        if row >= start && row < start + visible && (sys.blink || !settings::on("term_blink")) {
-            let x = inner.x + (pos % cols) as i32 * cw;
-            let y = inner.y + (row - start) as i32 * lh;
-            match settings::get("term_cursor") {
-                1 => cv.fill(Rect::new(x, y + 16, cw, 2), th.accent),
-                2 => cv.fill(Rect::new(x, y, 2, 18), th.accent),
-                _ => cv.fill_a(Rect::new(x, y, cw, 18), th.accent, 170),
+        if let Some(cr) = caret_row_from_bottom {
+            if cr >= skip && cr < skip + out.len() && (blink || !settings::on("term_blink")) {
+                let row_on_screen = out.len() - 1 - (cr - skip);
+                let x = inner.x + (caret_pos % cols) as i32 * cw;
+                let y = inner.y + row_on_screen as i32 * lh + (lh - 18) / 2;
+                let c = sc.cursor;
+                match settings::get("term_cursor") {
+                    1 => cv.fill(Rect::new(x, y + 16, cw, 2), c),
+                    2 => cv.fill(Rect::new(x, y, 2, 18), c),
+                    3 => {
+                        let b = Rect::new(x, y, cw, 18);
+                        cv.fill(Rect::new(b.x, b.y, b.w, 1), c);
+                        cv.fill(Rect::new(b.x, b.bottom() - 1, b.w, 1), c);
+                        cv.fill(Rect::new(b.x, b.y, 1, b.h), c);
+                        cv.fill(Rect::new(b.right() - 1, b.y, 1, b.h), c);
+                    }
+                    _ => cv.fill_a(Rect::new(x, y, cw, 18), c, 170),
+                }
             }
+        }
+        // scrollbar
+        if scrollbar && total > visible {
+            let track_h = inner.h;
+            let th_h = (track_h * visible as i32 / total as i32).max(24);
+            let pos = (max_scroll - self.scroll) as i64 * (track_h - th_h) as i64 / max_scroll.max(1) as i64;
+            cv.round_rect(Rect::new(inner.right() - 6, inner.y + pos as i32, 4, th_h), 2, sc.dim, 200);
         }
     }
 
-    fn mouse(&mut self, ev: Mouse, _r: Rect, _sys: &mut Sys) -> bool {
+    fn mouse_in(&mut self, ev: Mouse) -> bool {
         if let Mouse::Wheel { lines, .. } = ev {
             self.scroll += lines;
             return true;
@@ -667,7 +688,7 @@ impl App for Terminal {
         false
     }
 
-    fn key(&mut self, k: KeyEvent, sys: &mut Sys) -> bool {
+    fn key_in(&mut self, k: KeyEvent, sys: &mut Sys) -> bool {
         self.scroll = 0;
         let n = self.input.chars().count();
         match k.key {
@@ -724,5 +745,348 @@ impl App for Terminal {
             _ => return false,
         }
         true
+    }
+}
+
+// ---------------------------------------------------------------- color schemes
+
+struct Scheme {
+    bg: Color,
+    text: Color,
+    dim: Color,
+    accent: Color,
+    ok: Color,
+    warn: Color,
+    bad: Color,
+    prompt: Color,
+    cursor: Color,
+}
+
+impl Scheme {
+    fn tone(&self, t: Tone) -> Color {
+        match t {
+            Tone::Normal => self.text,
+            Tone::Dim => self.dim,
+            Tone::Accent => self.accent,
+            Tone::Ok => self.ok,
+            Tone::Warn => self.warn,
+            Tone::Bad => self.bad,
+        }
+    }
+}
+
+pub const SCHEMES: &[&str] = &["Ghost", "Campbell", "One Half Dark", "Solarized Dark", "Matrix", "Light"];
+
+fn scheme(th: &Theme) -> Scheme {
+    let mut s = match settings::get("term_scheme") {
+        1 => Scheme { bg: 0x0C0C0C, text: 0xCCCCCC, dim: 0x767676, accent: 0x3B78FF, ok: 0x16C60C, warn: 0xC19C00, bad: 0xE74856, prompt: 0x3B78FF, cursor: 0xFFFFFF },
+        2 => Scheme { bg: 0x282C34, text: 0xDCDFE4, dim: 0x5C6370, accent: 0x61AFEF, ok: 0x98C379, warn: 0xE5C07B, bad: 0xE06C75, prompt: 0xC678DD, cursor: 0xDCDFE4 },
+        3 => Scheme { bg: 0x002B36, text: 0x93A1A1, dim: 0x586E75, accent: 0x268BD2, ok: 0x859900, warn: 0xB58900, bad: 0xDC322F, prompt: 0x2AA198, cursor: 0x93A1A1 },
+        4 => Scheme { bg: 0x000000, text: 0x33FF66, dim: 0x1A8C3A, accent: 0x7CFFA0, ok: 0x7CFFA0, warn: 0xCCFF66, bad: 0xFF5555, prompt: 0x7CFFA0, cursor: 0x33FF66 },
+        5 => Scheme { bg: 0xFAFAFA, text: 0x1E1E1E, dim: 0x7A7A7A, accent: 0x0451A5, ok: 0x107C10, warn: 0x986801, bad: 0xC50F1F, prompt: 0x0451A5, cursor: 0x1E1E1E },
+        _ => Scheme { bg: blend(th.bg, 0x000000, 80), text: th.text, dim: th.dim, accent: th.accent, ok: th.ok, warn: th.warn, bad: th.bad, prompt: th.accent, cursor: th.accent },
+    };
+    s.cursor = match settings::get("term_cursor_color") {
+        1 => s.text,
+        2 => 0xFFFFFF,
+        3 => 0xFFB000,
+        4 => 0x33FF66,
+        _ => s.cursor,
+    };
+    // text brightness: fade the text colors toward the background
+    let b = settings::get("term_brightness").clamp(40, 100) as u32;
+    if b < 100 {
+        let k = (100 - b) * 255 / 100;
+        for c in [&mut s.text, &mut s.dim, &mut s.accent, &mut s.ok, &mut s.warn, &mut s.bad, &mut s.prompt] {
+            *c = blend(*c, s.bg, k);
+        }
+    }
+    s
+}
+
+// ---------------------------------------------------------------- the tabbed window
+
+const T_TAB: u32 = 100;
+const T_TABX: u32 = 200;
+const T_NEW: u32 = 1;
+const T_GEAR: u32 = 2;
+const T_SET: u32 = 1000;
+const TABS_H: i32 = 34;
+
+/// Settings shown in the gear panel (all live in Settings > Terminal too).
+const PANEL: &[&str] = &[
+    "term_scheme",
+    "term_brightness",
+    "term_cursor",
+    "term_cursor_color",
+    "term_blink",
+    "term_prompt",
+    "term_line_height",
+    "term_opacity",
+    "term_effect",
+    "term_padding",
+    "term_edge",
+    "term_scrollbar",
+];
+
+pub struct Terminal {
+    tabs: Vec<Session>,
+    cur: usize,
+    hits: crate::ui::widgets::Hits,
+    hover: Option<u32>,
+    panel: bool,
+    panel_scroll: i32,
+}
+
+impl Terminal {
+    pub fn new(_sys: &mut Sys) -> Self {
+        Terminal { tabs: alloc::vec![Session::new()], cur: 0, hits: Default::default(), hover: None, panel: false, panel_scroll: 0 }
+    }
+
+    pub fn set_cwd(&mut self, dir: String) {
+        self.tabs[self.cur].set_cwd(dir);
+    }
+
+    fn new_tab(&mut self) {
+        let mut s = Session::new();
+        s.cwd = self.tabs[self.cur].cwd.clone();
+        self.tabs.push(s);
+        self.cur = self.tabs.len() - 1;
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if self.tabs.len() == 1 {
+            self.tabs[0].close = true;
+            return;
+        }
+        self.tabs.remove(i);
+        self.cur = self.cur.min(self.tabs.len() - 1);
+    }
+
+    fn tab_title(s: &Session) -> String {
+        let name = s.cwd.rsplit('/').find(|p| !p.is_empty()).unwrap_or("/");
+        format!("{name}")
+    }
+
+    fn draw_panel(&mut self, cv: &mut Canvas, r: Rect, th: &Theme) {
+        let w = 400.min(r.w - 20);
+        let row_h = 44;
+        let h = (PANEL.len() as i32 * row_h + 56).min(r.h - TABS_H - 16);
+        let pr = Rect::new(r.right() - w - 10, r.y + TABS_H + 6, w, h);
+        crate::ui::widgets::panel(cv, th, pr);
+        self.hits.add(pr, T_SET - 1);
+        font::draw(cv, pr.x + 18, pr.y + 14, "Terminal settings", th.text, Style::Bold);
+        let old = cv.set_clip(Rect::new(pr.x, pr.y + 44, pr.w, pr.h - 50).intersect(&cv.clip()));
+        let mut y = pr.y + 46 - self.panel_scroll;
+        for (k, key) in PANEL.iter().enumerate() {
+            let Some(d) = settings::def(key) else { continue };
+            let row = Rect::new(pr.x + 8, y, pr.w - 16, row_h - 4);
+            let tag = T_SET + k as u32 * 2;
+            if self.hover == Some(tag) || self.hover == Some(tag + 1) {
+                cv.round_rect(row, 6, th.hover, 255);
+            }
+            font::draw_fit(cv, row.x + 10, row.y + 11, d.label, th.text, Style::Body, row.w - 170);
+            let v = settings::get(key);
+            let value = settings::value_label(d, v);
+            // [-] value [+]
+            let minus = Rect::new(row.right() - 152, row.y + 6, 28, 28);
+            let plus = Rect::new(row.right() - 34, row.y + 6, 28, 28);
+            self.hits.add(minus, tag);
+            self.hits.add(plus, tag + 1);
+            font::draw_center(cv, minus.x, minus.w, minus.y + 4, "\u{2039}", th.dim, Style::Title);
+            font::draw_center(cv, plus.x, plus.w, plus.y + 4, "\u{203A}", th.dim, Style::Title);
+            font::draw_fit(cv, minus.right() + 4 + (90 - font::width(&value, Style::Small).min(86)) / 2, row.y + 13, &value, th.accent, Style::Small, 86);
+            y += row_h;
+        }
+        cv.set_clip(old);
+    }
+
+    fn panel_change(&mut self, k: usize, up: bool, sys: &mut Sys) {
+        let key = PANEL[k];
+        let Some(d) = settings::def(key) else { return };
+        let v = settings::get(key);
+        let nv = match d.kind {
+            settings::Kind::Toggle => (v == 0) as i32,
+            settings::Kind::Choice(opts) => {
+                let n = opts.len() as i32;
+                (v + if up { 1 } else { n - 1 }) % n
+            }
+            settings::Kind::Slider { min, max, step, .. } => (v + if up { step } else { -step }).clamp(min, max),
+        };
+        settings::set(key, nv);
+        crate::ui::save_settings(sys);
+    }
+}
+
+impl App for Terminal {
+    fn id(&self) -> AppId {
+        AppId::Terminal
+    }
+    fn title(&self) -> String {
+        format!("Terminal - {}", self.tabs[self.cur].cwd)
+    }
+    fn default_size(&self) -> (i32, i32) {
+        (940, 580)
+    }
+    fn wants_close(&self) -> bool {
+        self.tabs.len() == 1 && self.tabs[0].close
+    }
+
+    fn draw(&mut self, cv: &mut Canvas, r: Rect, th: &Theme, sys: &mut Sys) {
+        self.hits.clear();
+        // closed tabs (exit command)
+        if self.tabs.len() > 1 {
+            if let Some(i) = self.tabs.iter().position(|t| t.close) {
+                self.tabs.remove(i);
+                self.cur = self.cur.min(self.tabs.len() - 1);
+            }
+        }
+        let sc = scheme(th);
+        let alpha = settings::get("term_opacity") as u32 * 255 / 100;
+        // tab strip
+        let strip = Rect::new(r.x, r.y, r.w, TABS_H);
+        cv.fill(strip, th.bg);
+        let tw = ((r.w - 90) / self.tabs.len().max(1) as i32).clamp(70, 200);
+        for i in 0..self.tabs.len() {
+            let tr = Rect::new(r.x + 6 + i as i32 * tw, r.y + 4, tw - 4, TABS_H - 4);
+            if tr.right() > r.right() - 80 {
+                break;
+            }
+            let active = i == self.cur;
+            self.hits.add(tr, T_TAB + i as u32);
+            if active {
+                cv.round_rect(Rect::new(tr.x, tr.y, tr.w, tr.h + 6), 7, blend(sc.bg, th.bg, 255 - alpha), 255);
+            } else if self.hover == Some(T_TAB + i as u32) {
+                cv.round_rect(tr, 7, th.hover, 255);
+            }
+            crate::gfx::icons::draw(cv, crate::gfx::icons::Icon::Terminal, Rect::new(tr.x + 9, tr.y + 8, 14, 14), if active { th.accent } else { th.dim });
+            let title = Self::tab_title(&self.tabs[i]);
+            font::draw_fit(cv, tr.x + 30, tr.y + 7, &title, if active { th.text } else { th.dim }, Style::Small, tr.w - 58);
+            let xb = Rect::new(tr.right() - 24, tr.y + 4, 20, 20);
+            self.hits.add(xb, T_TABX + i as u32);
+            if self.hover == Some(T_TABX + i as u32) {
+                cv.round_rect(xb, 4, th.hover, 255);
+            }
+            font::draw_center(cv, xb.x, xb.w, xb.y + 2, "\u{00D7}", th.dim, Style::Body);
+        }
+        let nb = Rect::new((r.x + 6 + self.tabs.len() as i32 * tw).min(r.right() - 76), r.y + 5, 28, 24);
+        self.hits.add(nb, T_NEW);
+        if self.hover == Some(T_NEW) {
+            cv.round_rect(nb, 5, th.hover, 255);
+        }
+        font::draw_center(cv, nb.x, nb.w, nb.y + 1, "+", th.text, Style::Title);
+        let gear = Rect::new(r.right() - 40, r.y + 4, 30, 26);
+        self.hits.add(gear, T_GEAR);
+        if self.hover == Some(T_GEAR) || self.panel {
+            cv.round_rect(gear, 5, th.hover, 255);
+        }
+        crate::gfx::icons::draw(cv, crate::gfx::icons::Icon::Gear, Rect::new(gear.x + 6, gear.y + 4, 18, 18), th.dim);
+        // content
+        let body = Rect::new(r.x, strip.bottom(), r.w, r.h - TABS_H);
+        cv.fill_a(body, sc.bg, alpha);
+        match settings::get("term_effect") {
+            1 => {
+                // scanlines
+                let mut y = body.y;
+                while y < body.bottom() {
+                    cv.fill_a(Rect::new(body.x, y, body.w, 1), 0x000000, 60);
+                    y += 3;
+                }
+            }
+            2 => {
+                // vignette: darker edges
+                for k in 0..24 {
+                    let a = (24 - k) as u32 * 4;
+                    let e = Rect::new(body.x + k, body.y + k, body.w - 2 * k, body.h - 2 * k);
+                    cv.fill_a(Rect::new(e.x, e.y, e.w, 1), 0x000000, a);
+                    cv.fill_a(Rect::new(e.x, e.bottom() - 1, e.w, 1), 0x000000, a);
+                    cv.fill_a(Rect::new(e.x, e.y, 1, e.h), 0x000000, a);
+                    cv.fill_a(Rect::new(e.right() - 1, e.y, 1, e.h), 0x000000, a);
+                }
+            }
+            _ => {}
+        }
+        let blink = sys.blink;
+        self.tabs[self.cur].draw_in(cv, body, th, blink);
+        match settings::get("term_edge") {
+            1 => cv.fill_a(Rect::new(body.x, body.y, body.w, 1), th.border, 255),
+            2 | 3 => {
+                let c = sc.accent;
+                let e = body.inset(2);
+                let mut rings = alloc::vec![(e, 200u32)];
+                if settings::get("term_edge") == 3 {
+                    rings.push((e.inset(-1), 90));
+                    rings.push((e.inset(1), 60));
+                }
+                for (rr, a) in &rings {
+                    cv.fill_a(Rect::new(rr.x, rr.y, rr.w, 1), c, *a);
+                    cv.fill_a(Rect::new(rr.x, rr.bottom() - 1, rr.w, 1), c, *a);
+                    cv.fill_a(Rect::new(rr.x, rr.y, 1, rr.h), c, *a);
+                    cv.fill_a(Rect::new(rr.right() - 1, rr.y, 1, rr.h), c, *a);
+                }
+            }
+            _ => {}
+        }
+        if self.panel {
+            self.draw_panel(cv, r, th);
+        }
+    }
+
+    fn mouse(&mut self, ev: Mouse, _r: Rect, sys: &mut Sys) -> bool {
+        match ev {
+            Mouse::Move { x, y, .. } => {
+                let h = self.hits.at(x, y).map(|(t, _)| t);
+                let c = h != self.hover;
+                self.hover = h;
+                c
+            }
+            Mouse::Wheel { x, y, lines } => {
+                if self.panel && self.hits.at(x, y).is_some_and(|(t, _)| t >= T_SET - 1) {
+                    self.panel_scroll = (self.panel_scroll - lines * 30).max(0);
+                    return true;
+                }
+                self.tabs[self.cur].mouse_in(ev)
+            }
+            Mouse::Down { x, y, .. } => {
+                let hit = self.hits.at(x, y).map(|(t, _)| t);
+                match hit {
+                    Some(T_NEW) => self.new_tab(),
+                    Some(T_GEAR) => self.panel = !self.panel,
+                    Some(t) if (T_TABX..T_TABX + 100).contains(&t) => self.close_tab((t - T_TABX) as usize),
+                    Some(t) if (T_TAB..T_TAB + 100).contains(&t) => self.cur = (t - T_TAB) as usize,
+                    Some(t) if t >= T_SET => self.panel_change(((t - T_SET) / 2) as usize, (t - T_SET) % 2 == 1, sys),
+                    Some(t) if t == T_SET - 1 => {}
+                    _ => self.panel = false,
+                }
+                true
+            }
+            Mouse::Up { .. } => false,
+        }
+    }
+
+    fn key(&mut self, k: KeyEvent, sys: &mut Sys) -> bool {
+        let ctrl_shift = k.mods.ctrl && k.mods.shift;
+        match k.key {
+            Key::Char('t') | Key::Char('T') if ctrl_shift => {
+                self.new_tab();
+                return true;
+            }
+            Key::Char('w') | Key::Char('W') if ctrl_shift => {
+                let c = self.cur;
+                self.close_tab(c);
+                return true;
+            }
+            Key::Tab if k.mods.ctrl => {
+                let n = self.tabs.len();
+                self.cur = if k.mods.shift { (self.cur + n - 1) % n } else { (self.cur + 1) % n };
+                return true;
+            }
+            Key::Escape if self.panel => {
+                self.panel = false;
+                return true;
+            }
+            _ => {}
+        }
+        self.tabs[self.cur].key_in(k, sys)
     }
 }

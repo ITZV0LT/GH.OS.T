@@ -39,6 +39,17 @@ pub enum Icon {
     Battery,
     Globe,
     Onion,
+    Forward,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Trash,
+    Sort,
+    Grid,
+    Plus,
+    Panes,
+    More,
 }
 
 /// Cached alpha masks: (icon, size) -> size*size coverage.
@@ -330,6 +341,75 @@ fn render(cv: &mut Canvas, icon: Icon, r: Rect, c: Color) {
             cv.round_stroke(rect(0.08, 0.3, 0.76, 0.4), 3, c, 255);
             cv.fill(rect(0.84, 0.42, 0.08, 0.16), c);
             cv.fill(rect(0.14, 0.36, 0.5, 0.28), c);
+        }
+        Icon::Forward => {
+            ln(cv, p(0.2, 0.5), p(0.8, 0.5));
+            ln(cv, p(0.8, 0.5), p(0.55, 0.25));
+            ln(cv, p(0.8, 0.5), p(0.55, 0.75));
+        }
+        Icon::Cut => {
+            let (ax, ay) = p(0.3, 0.74);
+            let (bx, by) = p(0.7, 0.74);
+            cv.ring(ax, ay, s * 0.13, lw, c);
+            cv.ring(bx, by, s * 0.13, lw, c);
+            ln(cv, p(0.38, 0.64), p(0.7, 0.1));
+            ln(cv, p(0.62, 0.64), p(0.3, 0.1));
+        }
+        Icon::Copy => {
+            cv.round_stroke(rect(0.32, 0.1, 0.52, 0.62), (s * 0.06) as i32, c, 255);
+            ln(cv, p(0.18, 0.28), p(0.18, 0.9));
+            ln(cv, p(0.18, 0.9), p(0.66, 0.9));
+        }
+        Icon::Paste => {
+            cv.round_stroke(rect(0.18, 0.16, 0.64, 0.76), (s * 0.06) as i32, c, 255);
+            cv.round_rect(rect(0.34, 0.08, 0.32, 0.16), (s * 0.04) as i32, c, 255);
+            ln(cv, p(0.32, 0.46), p(0.68, 0.46));
+            ln(cv, p(0.32, 0.64), p(0.58, 0.64));
+        }
+        Icon::Rename => {
+            cv.round_stroke(rect(0.06, 0.3, 0.66, 0.4), (s * 0.06) as i32, c, 255);
+            ln(cv, p(0.18, 0.5), p(0.44, 0.5));
+            ln(cv, p(0.84, 0.16), p(0.84, 0.84));
+            ln(cv, p(0.76, 0.16), p(0.92, 0.16));
+            ln(cv, p(0.76, 0.84), p(0.92, 0.84));
+        }
+        Icon::Trash => {
+            ln(cv, p(0.14, 0.24), p(0.86, 0.24));
+            ln(cv, p(0.38, 0.24), p(0.42, 0.12));
+            ln(cv, p(0.42, 0.12), p(0.58, 0.12));
+            ln(cv, p(0.58, 0.12), p(0.62, 0.24));
+            ln(cv, p(0.22, 0.24), p(0.28, 0.9));
+            ln(cv, p(0.28, 0.9), p(0.72, 0.9));
+            ln(cv, p(0.72, 0.9), p(0.78, 0.24));
+            ln(cv, p(0.42, 0.4), p(0.43, 0.76));
+            ln(cv, p(0.58, 0.4), p(0.57, 0.76));
+        }
+        Icon::Sort => {
+            ln(cv, p(0.32, 0.14), p(0.32, 0.86));
+            ln(cv, p(0.32, 0.86), p(0.16, 0.68));
+            ln(cv, p(0.32, 0.86), p(0.48, 0.68));
+            ln(cv, p(0.68, 0.86), p(0.68, 0.14));
+            ln(cv, p(0.68, 0.14), p(0.52, 0.32));
+            ln(cv, p(0.68, 0.14), p(0.84, 0.32));
+        }
+        Icon::Grid => {
+            for (u, v) in [(0.12, 0.12), (0.54, 0.12), (0.12, 0.54), (0.54, 0.54)] {
+                cv.round_stroke(rect(u, v, 0.34, 0.34), (s * 0.05) as i32, c, 255);
+            }
+        }
+        Icon::Plus => {
+            ln(cv, p(0.5, 0.16), p(0.5, 0.84));
+            ln(cv, p(0.16, 0.5), p(0.84, 0.5));
+        }
+        Icon::Panes => {
+            cv.round_stroke(rect(0.08, 0.14, 0.84, 0.72), (s * 0.06) as i32, c, 255);
+            ln(cv, p(0.62, 0.14), p(0.62, 0.86));
+        }
+        Icon::More => {
+            for u in [0.22, 0.5, 0.78] {
+                let (dx, dy) = p(u, 0.5);
+                cv.circle(dx, dy, s * 0.07, c, 255);
+            }
         }
     }
 }

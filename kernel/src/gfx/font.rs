@@ -19,6 +19,8 @@ pub enum Style {
     Mono,
     Small,
     Medium,
+    /// Very large title lettering (only the characters of "GH.OS.T").
+    Display,
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +125,7 @@ impl Style {
             Style::Mono => 5,
             Style::Small => 6,
             Style::Medium => 7,
+            Style::Display => 8,
         };
         &fonts().faces[i]
     }
@@ -217,6 +220,16 @@ pub fn draw_fit(cv: &mut Canvas, x: i32, y: i32, s: &str, c: Color, style: Style
 pub fn draw_center(cv: &mut Canvas, x: i32, w: i32, y: i32, s: &str, c: Color, style: Style) {
     let tw = width(s, style);
     draw(cv, x + (w - tw) / 2, y, s, c, style);
+}
+
+/// Draw text word-wrapped to `max_w` pixels; returns the height used.
+pub fn draw_wrapped(cv: &mut Canvas, x: i32, y: i32, s: &str, c: Color, style: Style, max_w: i32) -> i32 {
+    let lh = style.line_height().max(style.height() + 4);
+    let lines = wrap(s, max_w.max(20), style);
+    for (k, line) in lines.iter().enumerate() {
+        draw(cv, x, y + k as i32 * lh, line, c, style);
+    }
+    lines.len() as i32 * lh
 }
 
 /// Split text into lines no wider than `max_w` pixels (word wrap, long words broken).
