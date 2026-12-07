@@ -275,32 +275,41 @@ fn base_key(code: u8, m: Mods) -> Option<Key> {
 
 static MOUSE_MANIFEST: Manifest = Manifest {
     id: "ps2-mouse",
-    name: "PS/2 mouse",
-    version: "0.1.0",
+    name: "PS/2 mouse and touchpad",
+    version: "0.2.0",
     kind: Kind::Input,
-    description: "PS/2 and IntelliMouse-compatible pointing devices with scroll wheel.",
+    description: "PS/2 mice with scroll wheel, and Synaptics / ELAN laptop touchpads with tap to click and two-finger scrolling.",
     essential: false,
 };
 
+/// The PS/2 aux port, as touchpad protocols see it.
+struct AuxPort;
+
+impl super::touchpad::Port for AuxPort {
+    fn cmd(&mut self, b: u8) -> bool {
+        mouse_write(b)
+    }
+    fn read(&mut self) -> Option<u8> {
+        read_data()
+    }
+}
+
 #[derive(Default)]
 pub struct Ps2Mouse {
-    packet: [u8; 4],
+    packet: [u8; 6],
     idx: usize,
     wheel: bool,
     last_byte: u64,
+    /// A touchpad in absolute mode (None = plain mouse protocol).
+    pad: Option<super::touchpad::Pad>,
+    /// Packets in a row that didn't decode (too many: fall back to mouse mode).
+    bad_run: u32,
 }
 
-impl Driver for Ps2Mouse {
-    fn manifest(&self) -> &'static Manifest {
-        &MOUSE_MANIFEST
-    }
-    fn probe(&mut self) -> bool {
-        init_controller()
-    }
-    fn start(&mut self) -> Result<(), String> {
-        if !mouse_write(0xF6) {
-            return Err("mouse did not respond".into());
-        }
+impl Ps2Mouse {
+    /// Plain mouse protocol: IntelliMouse wheel if present, 200 Hz, 8 counts/mm.
+    fn mouse_mode(&mut self) {
+        mouse_write(0xF6);
         // IntelliMouse magic sequence enables the scroll wheel (4-byte packets).
         for rate in [200u8, 100, 80] {
             mouse_write(0xF3);
@@ -315,8 +324,35 @@ impl Driver for Ps2Mouse {
         mouse_write(0xE8);
         mouse_write(3);
         mouse_write(0xE6);
+    }
+}
+
+impl Driver for Ps2Mouse {
+    fn manifest(&self) -> &'static Manifest {
+        &MOUSE_MANIFEST
+    }
+    fn probe(&mut self) -> bool {
+        init_controller()
+    }
+    fn start(&mut self) -> Result<(), String> {
+        if !mouse_write(0xF6) {
+            return Err("mouse did not respond".into());
+        }
+        self.pad = None;
+        // A laptop touchpad? Switch it to absolute mode for gestures.
+        if crate::settings::on("touchpad") && !crate::drivers::vmmouse::ACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
+            self.pad = super::touchpad::Pad::detect(&mut AuxPort);
+            match &self.pad {
+                Some(p) => crate::klog!("ps2: {} ({}x{} units, {} per mm)", p.name, p.g.x_max - p.g.x_min, p.g.y_max - p.g.y_min, p.g.res),
+                None => crate::klog!("ps2: no Synaptics or ELAN touchpad, using mouse mode"),
+            }
+        }
+        if self.pad.is_none() {
+            self.mouse_mode();
+        }
         mouse_write(0xF4);
         self.idx = 0;
+        self.bad_run = 0;
         Q.lock().mouse_on = true;
         Ok(())
     }
@@ -332,8 +368,12 @@ impl Driver for Ps2Mouse {
             self.idx = 0;
             return; // the VM absolute pointer is in charge
         }
-        let size = if self.wheel { 4 } else { 3 };
         let now = crate::time::uptime_ms();
+        if self.pad.is_some() {
+            self.poll_pad(bytes, now, out);
+            return;
+        }
+        let size = if self.wheel { 4 } else { 3 };
         if self.idx != 0 && !bytes.is_empty() && now - self.last_byte > 25 {
             self.idx = 0; // a half packet went stale: a byte was lost, start over
         }
@@ -360,11 +400,62 @@ impl Driver for Ps2Mouse {
                     self.idx = 0;
                     continue;
                 }
-                out.push(InputEvent::Mouse { dx, dy: -dy, wheel, buttons: p[0] & 7 });
+                // IntelliMouse counts wheel-down as positive; events use positive = up
+                out.push(InputEvent::Mouse { dx, dy: -dy, wheel: -wheel, buttons: p[0] & 7 });
             }
         }
     }
     fn details(&self) -> String {
-        if self.wheel { "IntelliMouse (wheel)".into() } else { "Standard 3-button".into() }
+        match &self.pad {
+            Some(p) => alloc::format!("{} - {} packets", p.name, p.good),
+            None if self.wheel => "IntelliMouse (wheel)".into(),
+            None => "Standard 3-button".into(),
+        }
+    }
+}
+
+impl Ps2Mouse {
+    /// Touchpad packets are 6 bytes; a lost byte shifts the stream, so packets that don't
+    /// decode are re-synchronized one byte at a time.
+    fn poll_pad(&mut self, bytes: Vec<u8>, now: u64, out: &mut Vec<InputEvent>) {
+        if self.idx != 0 && !bytes.is_empty() && now - self.last_byte > 30 {
+            self.idx = 0;
+        }
+        if !bytes.is_empty() {
+            self.last_byte = now;
+        }
+        let Some(pad) = self.pad.as_mut() else { return };
+        for b in bytes {
+            if self.idx == 0 && !pad.first_byte_ok(b) {
+                continue;
+            }
+            self.packet[self.idx] = b;
+            self.idx += 1;
+            if self.idx < 6 {
+                continue;
+            }
+            self.idx = 0;
+            let pk = self.packet;
+            if pad.packet(&pk, now, out) {
+                self.bad_run = 0;
+                continue;
+            }
+            self.bad_run += 1;
+            // shift by one byte and look for a packet start in the rest
+            if let Some(k) = (1..6).find(|&k| pad.first_byte_ok(pk[k])) {
+                self.packet[..6 - k].copy_from_slice(&pk[k..]);
+                self.idx = 6 - k;
+            }
+        }
+        if self.bad_run > 40 && pad.good == 0 {
+            // the pad isn't speaking the protocol we expected: plain mouse mode instead
+            crate::klog!("ps2: {} sent no valid packets, switching to mouse mode", pad.name);
+            self.pad = None;
+            Q.lock().mouse_on = false;
+            self.mouse_mode();
+            mouse_write(0xF4);
+            self.idx = 0;
+            Q.lock().mouse_on = true;
+        }
     }
 }

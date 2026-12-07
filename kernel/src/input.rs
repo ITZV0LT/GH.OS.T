@@ -61,6 +61,8 @@ pub enum InputEvent {
     Mouse { dx: i32, dy: i32, wheel: i32, buttons: u8 },
     /// Absolute position (0..=65535 across the screen), from VM pointer integration.
     MouseAbs { x: u16, y: u16, wheel: i32, buttons: u8 },
+    /// Precise scrolling from a touchpad: lines to scroll (positive = toward the top).
+    Scroll { lines: i32 },
 }
 
 /// Merge back-to-back pointer events that don't change buttons or the wheel, so the desktop

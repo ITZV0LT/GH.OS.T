@@ -1,0 +1,7 @@
+[package]
+name = "padtest"
+version = "0.1.0"
+edition = "2024"
+description = "Host-side test of the kernel's touchpad driver against simulated Synaptics and ELAN pads."
+
+[dependencies]

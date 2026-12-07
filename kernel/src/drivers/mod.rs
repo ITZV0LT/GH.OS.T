@@ -17,6 +17,7 @@ pub mod ps2;
 pub mod rtc;
 pub mod rtl8168;
 pub mod serial_uart;
+pub mod touchpad;
 pub mod vmmouse;
 pub mod wifi;
 pub mod wifisim;

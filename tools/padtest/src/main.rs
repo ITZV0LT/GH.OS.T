@@ -1,0 +1,256 @@
+//! padtest: run the kernel's touchpad code (kernel/src/drivers/touchpad.rs) against simulated
+//! Synaptics and ELAN touchpads: detection, absolute mode setup, packet decoding and gestures.
+//!   cargo run
+extern crate alloc;
+
+#[path = "../../../kernel/src/drivers/touchpad.rs"]
+mod touchpad;
+
+/// Stand-ins for the kernel modules the driver uses.
+mod input {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum InputEvent {
+        Mouse { dx: i32, dy: i32, wheel: i32, buttons: u8 },
+        Scroll { lines: i32 },
+    }
+}
+mod settings {
+    pub fn on(_key: &str) -> bool {
+        true
+    }
+    pub fn get(key: &str) -> i32 {
+        match key {
+            "touchpad_speed" | "touchpad_scroll_speed" => 10,
+            _ => 1,
+        }
+    }
+}
+
+use input::InputEvent;
+use std::collections::VecDeque;
+use touchpad::{Pad, Port};
+
+/// A simulated pad: answers the PS/2 commands like the real firmware does.
+struct Sim {
+    elan: bool,
+    args: Vec<u8>,
+    want_arg: Option<u8>,
+    e6_run: u32,
+    f8: bool,
+    f8_cmd: Option<u8>,
+    out: VecDeque<u8>,
+    log: Vec<u8>,
+}
+
+impl Sim {
+    fn new(elan: bool) -> Sim {
+        Sim { elan, args: Vec::new(), want_arg: None, e6_run: 0, f8: false, f8_cmd: None, out: VecDeque::new(), log: Vec::new() }
+    }
+    fn sliced(&self) -> Option<u8> {
+        (self.args.len() == 4).then(|| self.args[0] << 6 | self.args[1] << 4 | self.args[2] << 2 | self.args[3])
+    }
+    fn answer(&mut self) -> [u8; 3] {
+        if self.elan {
+            if let Some(c) = self.f8_cmd.take() {
+                return match c {
+                    0x02 => [0x10, 0x14, 0x0E],
+                    0x03 => [0x00, 0x00, 0x00],
+                    0x00 => [0x7C, 0x80, 0xD0], // x_max 3200, y_max 2000
+                    0x04 => [0x00, 0x22, 0x00],
+                    _ => [0; 3],
+                };
+            }
+            if self.e6_run >= 3 {
+                return [0x3C, 0x03, 0xC8];
+            }
+            return match self.sliced() {
+                Some(0x01) => [0x38, 0x1F, 0x17], // fw 0x381f17: ic 8 -> v4, clickpad
+                _ => [0x00, 0x00, 0x64],          // like a mouse's status
+            };
+        }
+        match self.sliced() {
+            Some(0x00) if self.args == [0, 0, 0, 0] => [0x01, 0x47, 0x18],
+            Some(0x02) => [0xD0, 0x00, 0x03], // extended, 5 requests, multi-finger, palm
+            Some(0x0C) => [0x12, 0x00, 0x00], // clickpad, max dimensions
+            Some(0x08) => [0x2F, 0x80, 0x2F], // 47 units/mm
+            Some(0x0D) => [0xB8, 0x00, 0x96], // x_max 5888, y_max 4800
+            _ => [0x00, 0x00, 0x64],
+        }
+    }
+}
+
+impl Port for Sim {
+    fn cmd(&mut self, b: u8) -> bool {
+        self.log.push(b);
+        if let Some(c) = self.want_arg.take() {
+            match c {
+                0xE8 => self.args.push(b),
+                0xF8 if self.f8 => {
+                    self.f8_cmd = Some(b);
+                    self.f8 = false;
+                }
+                _ => {}
+            }
+            return true;
+        }
+        match b {
+            0xE8 => {
+                if self.args.len() == 4 {
+                    self.args.clear();
+                }
+                self.want_arg = Some(0xE8);
+            }
+            0xE6 => {
+                self.e6_run += 1;
+                self.args.clear();
+            }
+            0xF3 => self.want_arg = Some(0xF3),
+            0xF8 => {
+                self.f8 = true;
+                self.want_arg = Some(0xF8);
+            }
+            0xE9 => {
+                let a = self.answer();
+                self.out.extend(a);
+                self.args.clear();
+                self.e6_run = 0;
+            }
+            0xF5 | 0xF4 | 0xF6 => {
+                self.e6_run = 0;
+            }
+            _ => {}
+        }
+        true
+    }
+    fn read(&mut self) -> Option<u8> {
+        self.out.pop_front()
+    }
+}
+
+/// A Synaptics absolute-mode packet (y grows upward on the pad).
+fn syn(x: i32, y: i32, z: u8, w: u8, click: bool) -> [u8; 6] {
+    let b0 = 0x80 | ((w >> 2) & 3) << 4 | ((w >> 1) & 1) << 2;
+    let b3 = 0xC0 | (((y >> 12) & 1) as u8) << 5 | (((x >> 12) & 1) as u8) << 4 | (w & 1) << 2 | click as u8;
+    [b0, (((y >> 8) & 0x0F) as u8) << 4 | ((x >> 8) & 0x0F) as u8, z, b3, x as u8, y as u8]
+}
+
+/// ELAN v4 packets.
+fn elan_head(id: u8, x: i32, y: i32, y_max: i32, click: bool) -> [u8; 6] {
+    let raw = y_max - y;
+    [0x30 | click as u8, 0x50 | ((x >> 8) & 0x0F) as u8, x as u8, (id + 1) << 5 | 0x10 | 0x01, 0x60 | ((raw >> 8) & 0x0F) as u8, raw as u8]
+}
+fn elan_status(fingers: u8) -> [u8; 6] {
+    [0x00, fingers, 0x00, 0x10, 0x00, 0x00]
+}
+fn elan_motion(id: u8, dx: i8, dy: i8, sid: Option<(u8, i8, i8)>) -> [u8; 6] {
+    let (s, dx2, dy2) = sid.map(|(s, a, b)| (s + 1, a, b)).unwrap_or((0, 0, 0));
+    [(id + 1) << 5, dx as u8, dy as u8, s << 5 | 0x10 | 0x02, dx2 as u8, dy2 as u8]
+}
+
+fn run(pad: &mut Pad, packets: &[[u8; 6]], t0: u64, step: u64) -> Vec<InputEvent> {
+    let mut out = Vec::new();
+    for (i, p) in packets.iter().enumerate() {
+        assert!(pad.packet(p, t0 + i as u64 * step, &mut out), "packet {i} {p:02x?} rejected");
+    }
+    out
+}
+
+fn sum_motion(ev: &[InputEvent]) -> (i32, i32) {
+    ev.iter().fold((0, 0), |a, e| match e {
+        InputEvent::Mouse { dx, dy, .. } => (a.0 + dx, a.1 + dy),
+        _ => a,
+    })
+}
+fn sum_scroll(ev: &[InputEvent]) -> i32 {
+    ev.iter().map(|e| if let InputEvent::Scroll { lines } = e { *lines } else { 0 }).sum()
+}
+fn button_seq(ev: &[InputEvent]) -> Vec<u8> {
+    let mut v = Vec::new();
+    for e in ev {
+        if let InputEvent::Mouse { buttons, .. } = e {
+            if v.last() != Some(buttons) {
+                v.push(*buttons);
+            }
+        }
+    }
+    v
+}
+
+fn check(name: &str, ok: bool, detail: String) {
+    println!("{} {name}: {detail}", if ok { "PASS" } else { "FAIL" });
+    if !ok {
+        std::process::exit(1);
+    }
+}
+
+fn main() {
+    // ------------------------------------------------ Synaptics
+    let mut sim = Sim::new(false);
+    let mut pad = Pad::detect(&mut sim).expect("Synaptics pad not detected");
+    check("synaptics detect", pad.name.contains("Synaptics"), format!("{} {:?}", pad.name, pad.g));
+    check("synaptics mode set", sim.log.ends_with(&[0xE6, 0xE8, 3, 0xE8, 0, 0xE8, 0, 0xE8, 1, 0xF3, 0x14]), format!("tail {:02x?}", &sim.log[sim.log.len() - 11..]));
+    // one finger sliding right
+    let mv: Vec<_> = (0..20).map(|i| syn(2500 + i * 40, 3000, 60, 6, false)).collect();
+    let ev = run(&mut pad, &mv, 1000, 12);
+    let (dx, dy) = sum_motion(&ev);
+    check("synaptics pointer", dx > 100 && dy.abs() < 5, format!("dx {dx} dy {dy}"));
+    run(&mut pad, &[syn(0, 0, 0, 0, false)], 1300, 12);
+    // two fingers moving down the pad (Synaptics y decreases)
+    let sc: Vec<_> = (0..25).map(|i| syn(3000, 3500 - i * 30, 70, 0, false)).collect();
+    let ev = run(&mut pad, &sc, 2000, 12);
+    let lines = sum_scroll(&ev);
+    check("synaptics two-finger scroll", lines > 5 && sum_motion(&ev) == (0, 0), format!("lines {lines}, natural = positive"));
+    run(&mut pad, &[syn(0, 0, 0, 0, false)], 2400, 12);
+    // a quick tap
+    let ev = run(&mut pad, &[syn(3000, 3000, 60, 6, false), syn(3002, 3000, 60, 6, false), syn(0, 0, 0, 0, false)], 5000, 12);
+    check("synaptics tap", button_seq(&ev) == [1, 0], format!("{:?}", button_seq(&ev)));
+    // two-finger tap
+    let ev = run(&mut pad, &[syn(3000, 3000, 60, 0, false), syn(3001, 3000, 60, 0, false), syn(0, 0, 0, 0, false)], 8000, 12);
+    check("synaptics two-finger tap", button_seq(&ev) == [2, 0], format!("{:?}", button_seq(&ev)));
+    // clickpad click in the bottom-right corner = right button
+    let ev = run(&mut pad, &[syn(5500, 1600, 60, 6, false), syn(5500, 1600, 60, 6, true), syn(5500, 1600, 60, 6, true), syn(5500, 1600, 60, 6, false), syn(0, 0, 0, 0, false)], 11000, 40);
+    check("synaptics corner click", button_seq(&ev) == [2, 0], format!("{:?}", button_seq(&ev)));
+    // click in the middle = left, drag while held
+    let mut pk = vec![syn(3000, 3000, 60, 6, false), syn(3000, 3000, 60, 6, true)];
+    pk.extend((1..10).map(|i| syn(3000 + i * 30, 3000, 60, 6, true)));
+    pk.push(syn(3300, 3000, 60, 6, false));
+    pk.push(syn(0, 0, 0, 0, false));
+    let ev = run(&mut pad, &pk, 14000, 12);
+    check("synaptics click-drag", button_seq(&ev) == [1, 0] && sum_motion(&ev).0 > 50, format!("{:?} motion {:?}", button_seq(&ev), sum_motion(&ev)));
+    // tap, then touch again and drag
+    let mut pk = vec![syn(3000, 3000, 60, 6, false), syn(0, 0, 0, 0, false), syn(3000, 3000, 60, 6, false)];
+    pk.extend((1..12).map(|i| syn(3000 + i * 25, 3000, 60, 6, false)));
+    pk.push(syn(0, 0, 0, 0, false));
+    let ev = run(&mut pad, &pk, 20000, 12);
+    check("synaptics tap-and-drag", button_seq(&ev) == [1, 0, 1, 0], format!("{:?}", button_seq(&ev)));
+    // a byte lost in the stream must not stop decoding: packets resync by first-byte checks
+    check("synaptics first-byte check", pad.first_byte_ok(0x80) && !pad.first_byte_ok(0xC0) && !pad.first_byte_ok(0x12), "ok".into());
+
+    // ------------------------------------------------ ELAN v4
+    let mut sim = Sim::new(true);
+    let mut pad = Pad::detect(&mut sim).expect("ELAN pad not detected");
+    check("elan detect", pad.name.contains("ELAN") && pad.name.contains("v4"), format!("{} {:?}", pad.name, pad.g));
+    check("elan absolute mode", sim.log.ends_with(&[0xF8, 0x00, 0xF8, 0x07, 0xF8, 0x00, 0xF8, 0x01, 0xE6]), format!("tail {:02x?}", &sim.log[sim.log.len() - 9..]));
+    let ym = pad.g.y_max;
+    // one finger: head, then motion packets to the right
+    let mut pk = vec![elan_head(0, 1000, 1000, ym, false)];
+    pk.extend((0..15).map(|_| elan_motion(0, 20, 0, None)));
+    let ev = run(&mut pad, &pk, 30000, 12);
+    let (dx, dy) = sum_motion(&ev);
+    check("elan pointer", dx > 100 && dy.abs() < 5, format!("dx {dx} dy {dy}"));
+    run(&mut pad, &[elan_status(0)], 30300, 12);
+    // two fingers moving down (ELAN raw y grows upward: negative dy in motion packets)
+    let mut pk = vec![elan_head(0, 1000, 800, ym, false), elan_head(1, 1400, 800, ym, false)];
+    pk.extend((0..20).map(|_| elan_motion(0, 0, -10, Some((1, 0, -10)))));
+    let ev = run(&mut pad, &pk, 31000, 12);
+    let lines = sum_scroll(&ev);
+    check("elan two-finger scroll", lines >= 4 && sum_motion(&ev) == (0, 0), format!("lines {lines}"));
+    run(&mut pad, &[elan_status(0)], 31400, 12);
+    // tap
+    let ev = run(&mut pad, &[elan_head(0, 1500, 1000, ym, false), elan_status(0)], 34000, 30);
+    check("elan tap", button_seq(&ev) == [1, 0], format!("{:?}", button_seq(&ev)));
+    // two-finger tap
+    let ev = run(&mut pad, &[elan_head(0, 1500, 1000, ym, false), elan_head(1, 1900, 1000, ym, false), elan_status(0)], 37000, 30);
+    check("elan two-finger tap", button_seq(&ev) == [2, 0], format!("{:?}", button_seq(&ev)));
+    println!("all touchpad tests passed");
+}

@@ -1093,6 +1093,7 @@ impl Desktop {
                     self.mx = (x as i64 * self.w as i64 / 65536) as i32;
                     self.my = (y as i64 * self.h as i64 / 65536) as i32;
                 }
+                InputEvent::Scroll { .. } => {}
             }
             return;
         }
@@ -1104,6 +1105,7 @@ impl Desktop {
                 let ay = (y as i64 * self.h as i64 / 65536) as i32;
                 self.mouse_to(ax, ay, wheel, buttons);
             }
+            InputEvent::Scroll { lines } => self.on_wheel(lines),
         }
         self.process_actions();
         self.launch_from = None;
