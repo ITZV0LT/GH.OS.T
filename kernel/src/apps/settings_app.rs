@@ -168,17 +168,7 @@ impl SettingsApp {
                     None => rows.push(("Ethernet".into(), "No supported adapter found".into())),
                 }
                 Self::info_card(cv, th, x, y, w, "Ethernet", &rows);
-                let wifi: Vec<(String, String)> = crate::drivers::wifi::adapters()
-                    .into_iter()
-                    .map(|a| {
-                        let fw = match a.firmware {
-                            Some(f) if a.firmware_present(&sys.vfs) => format!("firmware {f} found"),
-                            Some(f) => format!("needs {f} in /system/firmware"),
-                            None => "unknown chip".into(),
-                        };
-                        (a.name, format!("Detected - connecting comes in a later update ({fw})"))
-                    })
-                    .collect();
+                let wifi: Vec<(String, String)> = crate::drivers::wifi::adapters().into_iter().map(|a| (a.name.clone(), a.status())).collect();
                 let wifi = if wifi.is_empty() { alloc::vec![("Wi-Fi".into(), "No wireless adapter found".into())] } else { wifi };
                 Self::info_card(cv, th, x, y, w, "Wi-Fi", &wifi);
             }

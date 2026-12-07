@@ -1156,7 +1156,6 @@ impl Explorer {
                             cv.put_a(ox + xx, y + yy, p & 0xFFFFFF, (p >> 24).max(1));
                         }
                     }
-                    y += tth + 14;
                 }
             } else {
                 let head = sys.vfs.read_head(&path, 6000).unwrap_or_default();
@@ -1171,7 +1170,6 @@ impl Explorer {
                 } else {
                     icons::draw(cv, category_icon(row.category, false), Rect::new(dp.x + (dp.w - 64) / 2, y + 30, 64, 64), th.accent);
                     font::draw_center(cv, dp.x, dp.w, y + 110, "No preview available.", th.faint, Style::Body);
-                    y += 140;
                 }
             }
             font::draw_fit(cv, x, dp.bottom() - 46, &row.name, th.text, Style::Bold, w);

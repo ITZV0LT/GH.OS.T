@@ -2625,7 +2625,7 @@ impl Desktop {
         let wired: Vec<crate::net::Status> = adapters.iter().filter(|a| !a.wireless).cloned().collect();
         let ws = crate::wifi::status();
         let nets: Vec<crate::wifi::Network> = crate::wifi::networks().into_iter().take(8).collect();
-        let unsupported: Vec<String> = if ws.adapter.is_none() { crate::drivers::wifi::adapters().into_iter().map(|a| a.name).collect() } else { Vec::new() };
+        let unsupported: Vec<(String, String)> = if ws.adapter.is_none() { crate::drivers::wifi::adapters().into_iter().map(|a| (a.name.clone(), a.status())).collect() } else { Vec::new() };
         let wifi_rows = if ws.adapter.is_some() { nets.len().max(1) as i32 } else { 0 };
         let h = 138 + wired.len() as i32 * 64 + if ws.adapter.is_some() { 44 + wifi_rows * 48 } else { 0 } + unsupported.len() as i32 * 64 + if wired.is_empty() && ws.adapter.is_none() && unsupported.is_empty() { 30 } else { 0 };
         let r = self.flyout_rect(400, h);
@@ -2696,12 +2696,12 @@ impl Desktop {
                 y += 48;
             }
         }
-        for name in &unsupported {
+        for (name, state) in &unsupported {
             let card = Rect::new(r.x + 12, y, r.w - 24, 56);
             self.back.round_rect(card, 8, th.surface2, 255);
             icons::draw(&mut self.back, Icon::Wifi, Rect::new(card.x + 14, card.y + 14, 28, 28), th.dim);
             font::draw_fit(&mut self.back, card.x + 54, card.y + 9, name, th.text, Style::Body, card.w - 66);
-            font::draw(&mut self.back, card.x + 54, card.y + 30, "No driver for this Wi-Fi card yet", th.faint, Style::Small);
+            font::draw_fit(&mut self.back, card.x + 54, card.y + 30, state, th.faint, Style::Small, card.w - 66);
             y += 64;
         }
         if wired.is_empty() && ws.adapter.is_none() && unsupported.is_empty() {

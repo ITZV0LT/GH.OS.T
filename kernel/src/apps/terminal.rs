@@ -775,7 +775,6 @@ impl Scheme {
     }
 }
 
-pub const SCHEMES: &[&str] = &["Ghost", "Campbell", "One Half Dark", "Solarized Dark", "Matrix", "Light"];
 
 fn scheme(th: &Theme) -> Scheme {
     let mut s = match settings::get("term_scheme") {

@@ -1,6 +1,6 @@
-//! Wi-Fi adapter detection (groundwork). Finds the wireless card, identifies it and checks for
-//! the firmware file a full driver will load from `/system/firmware`. Connecting to networks
-//! needs the per-chip driver (Intel iwlwifi-class first), which is a later phase.
+//! Wi-Fi adapter detection. Finds every wireless card, names it and says which built-in driver
+//! (if any) runs it, so Settings and the network flyout can tell "working", "driver failed"
+//! and "no driver for this chip yet" apart.
 
 use super::pci::Device;
 use super::{Driver, Kind, Manifest};
@@ -13,13 +13,21 @@ static MANIFEST: Manifest = Manifest {
     name: "Wi-Fi adapters",
     version: "0.1.0",
     kind: Kind::Network,
-    description: "Detects Intel, Realtek, MediaTek, Qualcomm and Broadcom Wi-Fi cards and their firmware. Connecting is not supported yet.",
+    description: "Detects Intel, Realtek, MediaTek, Qualcomm and Broadcom Wi-Fi cards. Intel AX200 and Realtek RTL8821CE connect through their built-in drivers.",
     essential: false,
 };
 
 /// (vendor, device, name, firmware file)
 const KNOWN: &[(u16, u16, &str, &str)] = &[
     (0x8086, 0x2723, "Intel Wi-Fi 6 AX200", "iwlwifi-cc-a0-77.ucode"),
+    (0x10EC, 0xB821, "Realtek RTL8821CE", "rtw8821c_fw.bin"),
+    (0x10EC, 0xD723, "Realtek RTL8723DE", "rtw8723d_fw.bin"),
+    (0x10EC, 0x8852, "Realtek RTL8852AE", "rtw8852a_fw.bin"),
+    (0x10EC, 0xA85A, "Realtek RTL8852AE", "rtw8852a_fw.bin"),
+    (0x10EC, 0xB852, "Realtek RTL8852BE", "rtw8852b_fw.bin"),
+    (0x10EC, 0xB85B, "Realtek RTL8852BE", "rtw8852b_fw.bin"),
+    (0x10EC, 0xC852, "Realtek RTL8852CE", "rtw8852c_fw.bin"),
+    (0x10EC, 0xB851, "Realtek RTL8851BE", "rtw8851b_fw.bin"),
     (0x8086, 0x2725, "Intel Wi-Fi 6E AX210", "iwlwifi-ty-a0-gf-a0-89.ucode"),
     (0x8086, 0x02F0, "Intel Wi-Fi 6 AX201", "iwlwifi-QuZ-a0-hr-b0-77.ucode"),
     (0x8086, 0x06F0, "Intel Wi-Fi 6 AX201", "iwlwifi-QuZ-a0-hr-b0-77.ucode"),
@@ -39,17 +47,30 @@ const KNOWN: &[(u16, u16, &str, &str)] = &[
     (0x17CB, 0x1103, "Qualcomm QCNFA765", "ath11k-wcn6855.bin"),
 ];
 
-pub const FIRMWARE_DIR: &str = "/system/firmware";
-
 pub struct Adapter {
     pub dev: Device,
     pub name: String,
+    #[allow(dead_code)]
     pub firmware: Option<&'static str>,
+    /// The built-in driver for this chip, if GH.OS.T has one.
+    pub driver: Option<&'static str>,
 }
 
+/// Built-in Wi-Fi drivers: (driver id, vendor, device IDs).
+const DRIVERS: &[(&str, u16, &[u16])] = &[
+    ("iwlwifi", 0x8086, &[0x2723]),
+    ("rtw88", 0x10EC, &[0xC821, 0xB821, 0xC820, 0xC82A, 0xC82B]),
+];
+
 impl Adapter {
-    pub fn firmware_present(&self, vfs: &crate::fs::Vfs) -> bool {
-        self.firmware.is_some_and(|f| vfs.exists(&format!("{FIRMWARE_DIR}/{f}")))
+    /// What the adapter is doing, for Settings.
+    pub fn status(&self) -> String {
+        let running = crate::wifi::status().adapter;
+        match (self.driver, running) {
+            (Some(_), Some(name)) => format!("Working ({name})"),
+            (Some(d), None) => format!("Driver \"{d}\" didn't start: see Settings > Drivers"),
+            (None, _) => "No driver for this chip yet".into(),
+        }
     }
 }
 
@@ -62,6 +83,7 @@ pub fn adapters() -> Vec<Adapter> {
             Adapter {
                 name: k.map(|k| String::from(k.2)).unwrap_or_else(|| format!("{} wireless adapter ({:04X})", dev.vendor_name(), dev.device)),
                 firmware: k.map(|k| k.3),
+                driver: DRIVERS.iter().find(|d| d.1 == dev.vendor && d.2.contains(&dev.device)).map(|d| d.0),
                 dev,
             }
         })
@@ -83,8 +105,11 @@ impl Driver for Wifi {
     fn start(&mut self) -> Result<(), String> {
         self.found.clear();
         for a in adapters() {
-            crate::klog!("wifi: {} at {} - firmware {}", a.name, a.dev.location(), a.firmware.unwrap_or("unknown"));
-            self.found.push(a.name);
+            crate::klog!("wifi: {} ({:04X}:{:04X}) at {} - driver {}", a.name, a.dev.vendor, a.dev.device, a.dev.location(), a.driver.unwrap_or("none yet"));
+            self.found.push(match a.driver {
+                Some(d) => format!("{} (driver {d})", a.name),
+                None => format!("{} (no driver yet)", a.name),
+            });
         }
         Ok(())
     }
@@ -92,7 +117,7 @@ impl Driver for Wifi {
         if self.found.is_empty() {
             "No adapters".into()
         } else {
-            format!("{} (detected; connecting not supported yet)", self.found.join(", "))
+            self.found.join(", ")
         }
     }
 }
