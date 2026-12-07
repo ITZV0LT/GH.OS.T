@@ -2477,6 +2477,11 @@ impl Desktop {
 
     fn draw_home(&mut self, th: &Theme) {
         let r = self.home_rect();
+        // The Home menu opens over the middle of the screen, where the wallpaper's bright title
+        // sits: back it with an extra layer so the title doesn't show through the glass.
+        if th.alpha < 255 {
+            self.back.round_rect(r, th.radius, th.surface, 200);
+        }
         widgets::panel(&mut self.back, th, r);
         self.hits.add(r, T_HOME_PANEL);
         let blink = self.sys.blink;

@@ -1,8 +1,8 @@
 {
-  "version": "0.2.0",
-  "file": "ghost-0.2.0.efi",
-  "size": 2464768,
-  "sha256": "e53835f3c3fb149fc4f93e5e6b87f600bea7b6de3a29a2c716a7ea47250a021f",
-  "signature": "8827f7ce79dcb82e7ec3d3591f084b12b4087fec5dff18ebdc7666308b64e70d3806556027fa167dc45721df2bc30100c3429ab6e483bc7153e4d0b50225910e",
-  "notes": "Networking (Ethernet: Intel PRO/1000, Realtek/Killer), automatic signed updates, the Inter font, a notification center with calendar, and smoother animations."
+  "version": "0.3.0",
+  "file": "ghost-0.3.0.efi",
+  "size": 6499840,
+  "sha256": "8cacf009fa12ff95fe0a25feb39d05230a8fa64d5849797820449f0e19a2dfc3",
+  "signature": "683fdd5dcfdaf6af8037605f02cc30423ee09f21567eab60fbf5098664c4a9ce55b2d0c63aab0e580009c509700318da1abdf56158415930832e759f53fea200",
+  "notes": "A new File Explorer (tabs, view as large or small icons, sort and group, drag and drop, thumbnails, preview pane), terminal tabs and themes, a cleaner Task Manager, touchpad tap to click and two-finger scrolling, Wi-Fi drivers for Intel AX200 and Realtek RTL8821CE, the Browser with Tor built in, and automatic updates now off by default."
 }
