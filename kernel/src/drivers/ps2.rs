@@ -143,8 +143,64 @@ static KBD_MANIFEST: Manifest = Manifest {
 
 #[derive(Default)]
 pub struct Ps2Keyboard {
+    set1: Set1,
+}
+
+/// Scancode set 1 to key events, with modifier and Caps Lock state. USB keyboards translate
+/// their reports to set 1 and use this too.
+#[derive(Default)]
+pub struct Set1 {
     e0: bool,
-    mods: Mods,
+    pub mods: Mods,
+}
+
+impl Set1 {
+    pub fn feed(&mut self, b: u8, out: &mut Vec<InputEvent>) {
+        if b == 0xE0 {
+            self.e0 = true;
+            return;
+        }
+        let ext = core::mem::take(&mut self.e0);
+        let release = b & 0x80 != 0;
+        let code = b & 0x7F;
+        match (ext, code) {
+            (_, 0x2A) | (_, 0x36) => {
+                self.mods.shift = !release;
+                crate::input::set_held(self.mods);
+                return;
+            }
+            (_, 0x1D) => {
+                self.mods.ctrl = !release;
+                crate::input::set_held(self.mods);
+                return;
+            }
+            (_, 0x38) => {
+                self.mods.alt = !release;
+                crate::input::set_held(self.mods);
+                return;
+            }
+            (true, 0x5B) | (true, 0x5C) => {
+                self.mods.sup = !release;
+                let key = if release { Key::SuperUp } else { Key::Super };
+                out.push(InputEvent::Key(KeyEvent { key, mods: self.mods }));
+                return;
+            }
+            (false, 0x3A) => {
+                if !release {
+                    self.mods.caps = !self.mods.caps;
+                }
+                return;
+            }
+            _ => {}
+        }
+        if release {
+            return;
+        }
+        let key = if ext { ext_key(code) } else { base_key(code, self.mods) };
+        if let Some(key) = key {
+            out.push(InputEvent::Key(KeyEvent { key, mods: self.mods }));
+        }
+    }
 }
 
 impl Driver for Ps2Keyboard {
@@ -167,50 +223,7 @@ impl Driver for Ps2Keyboard {
         pump();
         let bytes: Vec<u8> = Q.lock().kbd.drain(..).collect();
         for b in bytes {
-            if b == 0xE0 {
-                self.e0 = true;
-                continue;
-            }
-            let ext = core::mem::take(&mut self.e0);
-            let release = b & 0x80 != 0;
-            let code = b & 0x7F;
-            match (ext, code) {
-                (_, 0x2A) | (_, 0x36) => {
-                    self.mods.shift = !release;
-                    crate::input::set_held(self.mods);
-                    continue;
-                }
-                (_, 0x1D) => {
-                    self.mods.ctrl = !release;
-                    crate::input::set_held(self.mods);
-                    continue;
-                }
-                (_, 0x38) => {
-                    self.mods.alt = !release;
-                    crate::input::set_held(self.mods);
-                    continue;
-                }
-                (true, 0x5B) | (true, 0x5C) => {
-                    self.mods.sup = !release;
-                    let key = if release { Key::SuperUp } else { Key::Super };
-                    out.push(InputEvent::Key(KeyEvent { key, mods: self.mods }));
-                    continue;
-                }
-                (false, 0x3A) => {
-                    if !release {
-                        self.mods.caps = !self.mods.caps;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            if release {
-                continue;
-            }
-            let key = if ext { ext_key(code) } else { base_key(code, self.mods) };
-            if let Some(key) = key {
-                out.push(InputEvent::Key(KeyEvent { key, mods: self.mods }));
-            }
+            self.set1.feed(b, out);
         }
     }
 }

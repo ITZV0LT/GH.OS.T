@@ -24,6 +24,7 @@ pub mod serial_uart;
 pub mod touchpad;
 pub mod vmmouse;
 pub mod wifi;
+pub mod xhci;
 pub mod wifisim;
 
 use crate::input::InputEvent;
@@ -136,6 +137,7 @@ fn builtin_drivers() -> Vec<Box<dyn Driver>> {
         Box::new(vmmouse::VmMouse::default()),
         Box::new(ahci::Ahci::default()),
         Box::new(nvme::Nvme::default()),
+        Box::new(xhci::Xhci::default()),
         Box::new(e1000::E1000::default()),
         Box::new(wifisim::WifiSim::default()),
         Box::new(iwlwifi::IwlWifi::default()),

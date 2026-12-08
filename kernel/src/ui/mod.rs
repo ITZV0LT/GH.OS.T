@@ -1981,12 +1981,15 @@ impl Desktop {
             self.sys.notify(&t, &b, l);
         }
         self.update_tick();
-        // Keep a copy of the system log on the boot drive (\GHOST\configoot-log.txt) so
-        // problems on real hardware can be read afterwards from another computer.
+        // Keep a copy of the system log on the boot drive (\GHOST\config\boot-log.txt, or
+        // \GHOST\logs on an installation stick) so problems on real hardware can be read
+        // afterwards from another computer.
         if now - self.log_saved_ms > 3000 && crate::syslog::total() != self.log_saved_total {
             self.log_saved_ms = now;
             self.log_saved_total = crate::syslog::total();
-            let _ = self.sys.vfs.write("/system/config/boot-log.txt", crate::syslog::text().as_bytes());
+            let log = crate::syslog::text();
+            let _ = self.sys.vfs.write("/system/config/boot-log.txt", log.as_bytes());
+            crate::hwreport::installer_logs(&mut self.sys, "boot-log.txt", log.as_bytes());
         }
         // hardware report for the boot drive: once drivers have settled, then every minute
         if (self.hw_report_ms == 0 && now > 8000) || (self.hw_report_ms != 0 && now - self.hw_report_ms > 60_000) {

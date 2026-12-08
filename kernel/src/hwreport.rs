@@ -53,4 +53,38 @@ pub fn text(sys: &Sys) -> String {
 pub fn save(sys: &mut Sys) {
     let t = text(sys);
     let _ = sys.vfs.write(PATH, t.as_bytes());
+    installer_logs(sys, "hardware.txt", t.as_bytes());
+}
+
+/// Where the installation USB stick GH.OS.T booted from is mounted, once found.
+static STICK: spin::Mutex<Option<String>> = spin::Mutex::new(None);
+
+/// Installation media keeps nothing else, but when it's a USB stick its \GHOST\logs folder
+/// gets the boot log and hardware report, so a test on another PC can be read afterwards.
+pub fn installer_logs(sys: &mut Sys, name: &str, data: &[u8]) {
+    use crate::storage::{Bus, volumes};
+    if crate::bootmedia::media() != crate::bootmedia::Media::Installer {
+        return;
+    }
+    let mut stick = STICK.lock();
+    if stick.is_none() {
+        for v in volumes::volumes().into_iter().filter(|v| v.bus == Bus::Usb && v.can_write && v.fs_type.is_some_and(|f| f.starts_with("FAT"))) {
+            let was_mounted = v.mount.is_some();
+            let Ok(m) = volumes::mount(&mut sys.vfs, &v.id, true) else { continue };
+            if sys.vfs.read(&format!("{m}/GHOST/media.cfg")).is_ok() {
+                crate::klog!("logs: saving to the installation stick ({m}/GHOST/logs)");
+                *stick = Some(m);
+                break;
+            }
+            if !was_mounted {
+                let _ = volumes::unmount(&mut sys.vfs, &v.id);
+            }
+        }
+    }
+    if let Some(m) = stick.as_ref() {
+        let _ = sys.vfs.mkdir_all(&format!("{m}/GHOST/logs"));
+        if sys.vfs.write(&format!("{m}/GHOST/logs/{name}"), data).is_err() {
+            *stick = None;
+        }
+    }
 }

@@ -1,0 +1,1157 @@
+//! USB through xHCI host controllers: flash drives, card readers and external disks (USB mass
+//! storage, bulk-only transport with SCSI commands), plus keyboards and mice (HID), which stop
+//! getting the firmware's help once GH.OS.T owns the controller.
+//!
+//! Written from the xHCI 1.2, USB 2.0/3.2, USB Mass Storage Bulk-Only 1.0 and HID 1.11
+//! specifications. Everything is polled: one command ring, one event ring and one transfer ring
+//! per endpoint, with commands and transfers waiting for their completion events. Devices on
+//! root ports are supported; devices behind USB hubs are not yet. Plugging and unplugging is
+//! noticed by checking the ports a few times a second.
+
+use super::pci::Device;
+use super::ps2::Set1;
+use super::{Driver, Kind, Manifest};
+use crate::input::InputEvent;
+use crate::storage::{self, BlockDevice, Bus, DiskInfo};
+use crate::time::{busy_wait_us, uptime_ms};
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering, fence};
+
+static MANIFEST: Manifest = Manifest {
+    id: "xhci",
+    name: "USB (xHCI)",
+    version: "0.1.0",
+    kind: Kind::Storage,
+    description: "USB 3 and USB 2 ports: flash drives, card readers and external disks, plus USB keyboards and mice.",
+    essential: false,
+};
+
+// TRB types
+const TRB_NORMAL: u32 = 1;
+const TRB_SETUP: u32 = 2;
+const TRB_DATA: u32 = 3;
+const TRB_STATUS: u32 = 4;
+const TRB_LINK: u32 = 6;
+const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
+const TRB_ADDRESS: u32 = 11;
+const TRB_CONFIG_EP: u32 = 12;
+const TRB_EVAL_CTX: u32 = 13;
+const TRB_RESET_EP: u32 = 14;
+const TRB_SET_DEQ: u32 = 16;
+const EV_TRANSFER: u32 = 32;
+const EV_COMMAND: u32 = 33;
+const EV_PORT: u32 = 34;
+// completion codes
+const CC_SUCCESS: u8 = 1;
+const CC_STALL: u8 = 6;
+const CC_SHORT: u8 = 13;
+// PORTSC
+const PORT_CCS: u32 = 1 << 0;
+const PORT_PED: u32 = 1 << 1;
+const PORT_PR: u32 = 1 << 4;
+const PORT_PP: u32 = 1 << 9;
+const PORT_CSC: u32 = 1 << 17;
+const PORT_PRC: u32 = 1 << 21;
+/// Write-1-to-clear change bits (and PED, which a 1 would disable).
+const PORT_RW1C: u32 = PORT_PED | (0x7F << 17);
+
+const RING_TRBS: usize = 256;
+/// Bounce buffer for disk transfers: one 64 KiB block never crosses a 64 KiB boundary, so one
+/// TRB moves it.
+const XFER: usize = 65536;
+const SPEED_FS: u8 = 1;
+const SPEED_LS: u8 = 2;
+const SPEED_HS: u8 = 3;
+
+fn dma(size: usize, align: usize) -> Result<usize, String> {
+    crate::dma::alloc(size, align).map(|p| p as usize).ok_or_else(|| String::from("out of DMA memory"))
+}
+
+fn r32(a: usize) -> u32 {
+    unsafe { (a as *const u32).read_volatile() }
+}
+fn w32(a: usize, v: u32) {
+    unsafe { (a as *mut u32).write_volatile(v) }
+}
+fn w64(a: usize, v: u64) {
+    w32(a, v as u32);
+    w32(a + 4, (v >> 32) as u32);
+}
+fn put32(a: usize, v: u32) {
+    unsafe { (a as *mut u32).write_volatile(v) }
+}
+fn zero(a: usize, len: usize) {
+    unsafe { core::ptr::write_bytes(a as *mut u8, 0, len) }
+}
+
+/// A producer ring (command or transfer) of 16-byte TRBs, closed by a link TRB.
+struct Ring {
+    base: usize,
+    idx: usize,
+    cycle: u32,
+}
+
+impl Ring {
+    fn new() -> Result<Ring, String> {
+        let base = dma(RING_TRBS * 16, 64)?;
+        Ok(Ring { base, idx: 0, cycle: 1 })
+    }
+    fn reset(&mut self) {
+        zero(self.base, RING_TRBS * 16);
+        self.idx = 0;
+        self.cycle = 1;
+    }
+    /// Queue one TRB; returns its address (completion events point at it).
+    fn push(&mut self, param: u64, status: u32, ctrl: u32) -> u64 {
+        let a = self.base + self.idx * 16;
+        put32(a, param as u32);
+        put32(a + 4, (param >> 32) as u32);
+        put32(a + 8, status);
+        fence(Ordering::SeqCst);
+        put32(a + 12, ctrl | self.cycle);
+        self.idx += 1;
+        if self.idx == RING_TRBS - 1 {
+            let l = self.base + self.idx * 16;
+            put32(l, self.base as u32);
+            put32(l + 4, (self.base as u64 >> 32) as u32);
+            put32(l + 8, 0);
+            fence(Ordering::SeqCst);
+            put32(l + 12, (TRB_LINK << 10) | (1 << 1) | self.cycle);
+            self.cycle ^= 1;
+            self.idx = 0;
+        }
+        a as u64
+    }
+    fn dequeue_ptr(&self) -> u64 {
+        (self.base + self.idx * 16) as u64 | self.cycle as u64
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Event {
+    typ: u32,
+    slot: u8,
+    ep: u8,
+    code: u8,
+    residual: u32,
+    ptr: u64,
+}
+
+/// DMA memory for one device slot, kept and reused when the slot number comes back.
+struct SlotMem {
+    input: usize,
+    output: usize,
+    ep0: Ring,
+    rings: Vec<(u8, Ring)>,
+    /// 4 KiB: control data at 0, CBW at 2048, CSW at 2112, HID reports from 3072.
+    small: usize,
+    buf: usize,
+}
+
+/// Where a drive lives: (controller, slot, generation) plus its bulk endpoints.
+#[derive(Clone, Copy)]
+struct Msd {
+    slot: u8,
+    bulk_in: u8,
+    bulk_out: u8,
+    ep_in: u8,
+    ep_out: u8,
+    lun: u8,
+}
+
+enum DevKind {
+    Storage { disk: Option<u32> },
+    Keyboard { dci: u8, last: [u8; 8], set1: Set1, repeat: Option<(u8, u64)> },
+    Mouse { dci: u8, len: u32, layout: Option<crate::drivers::hid::MouseLayout>, ids: bool },
+    Other,
+}
+
+struct UsbDev {
+    port: usize,
+    slot: u8,
+    generation: u64,
+    name: String,
+    kind: DevKind,
+}
+
+static GEN: AtomicU64 = AtomicU64::new(1);
+
+struct Hc {
+    pci: Device,
+    op: usize,
+    rt: usize,
+    db: usize,
+    ports: usize,
+    ctx: usize,
+    dcbaa: usize,
+    cmd: Ring,
+    ev_base: usize,
+    ev_idx: usize,
+    ev_cycle: u32,
+    pending: VecDeque<Event>,
+    slot_mem: Vec<Option<SlotMem>>,
+    devs: Vec<UsbDev>,
+    tag: u32,
+    last_scan: u64,
+}
+
+/// Every controller GH.OS.T runs (disks reach theirs through this).
+static HCS: spin::Mutex<Vec<Hc>> = spin::Mutex::new(Vec::new());
+
+impl Hc {
+    // ------------------------------------------------------------ bring-up
+    fn new(pci: Device) -> Result<Hc, String> {
+        let base = pci.bar(0).ok_or("no memory BAR")? as usize;
+        pci.enable_dma();
+        let caplen = r32(base) & 0xFF;
+        let hcs1 = r32(base + 4);
+        let hcs2 = r32(base + 8);
+        let hcc1 = r32(base + 0x10);
+        let op = base + caplen as usize;
+        let slots = (hcs1 & 0xFF).min(32) as usize;
+        let ports = ((hcs1 >> 24) & 0xFF) as usize;
+        let ctx = if hcc1 & 4 != 0 { 64 } else { 32 };
+        let db = base + (r32(base + 0x14) & !3) as usize;
+        let rt = base + (r32(base + 0x18) & !0x1F) as usize;
+        let scratch = (((hcs2 >> 21) & 0x1F) << 5 | ((hcs2 >> 27) & 0x1F)) as usize;
+        Self::take_ownership(base, hcc1);
+        // stop and reset
+        w32(op, r32(op) & !1);
+        for _ in 0..200 {
+            if r32(op + 4) & 1 != 0 {
+                break;
+            }
+            busy_wait_us(100);
+        }
+        w32(op, r32(op) | 2);
+        let mut ok = false;
+        for _ in 0..1000 {
+            if r32(op) & 2 == 0 && r32(op + 4) & (1 << 11) == 0 {
+                ok = true;
+                break;
+            }
+            busy_wait_us(1000);
+        }
+        if !ok {
+            return Err("controller reset timed out".into());
+        }
+        w32(op + 0x38, slots as u32);
+        let dcbaa = dma((slots + 1) * 8, 64)?;
+        if scratch > 0 {
+            if scratch > 256 {
+                return Err(format!("controller wants {scratch} scratchpad pages"));
+            }
+            let arr = dma(scratch * 8, 64)?;
+            for i in 0..scratch {
+                let page = dma(4096, 4096)?;
+                unsafe { ((arr + i * 8) as *mut u64).write_volatile(page as u64) };
+            }
+            unsafe { (dcbaa as *mut u64).write_volatile(arr as u64) };
+        }
+        w64(op + 0x30, dcbaa as u64);
+        let mut cmd = Ring::new()?;
+        cmd.reset();
+        w64(op + 0x18, cmd.base as u64 | 1);
+        let ev_base = dma(RING_TRBS * 16, 64)?;
+        let erst = dma(64, 64)?;
+        unsafe {
+            (erst as *mut u64).write_volatile(ev_base as u64);
+            ((erst + 8) as *mut u32).write_volatile(RING_TRBS as u32);
+        }
+        let ir = rt + 0x20;
+        w32(ir + 0x08, 1);
+        w64(ir + 0x18, ev_base as u64);
+        w64(ir + 0x10, erst as u64);
+        w32(op, r32(op) | 1);
+        for _ in 0..200 {
+            if r32(op + 4) & 1 == 0 {
+                break;
+            }
+            busy_wait_us(100);
+        }
+        let mut hc = Hc {
+            pci,
+            op,
+            rt,
+            db,
+            ports,
+            ctx,
+            dcbaa,
+            cmd,
+            ev_base,
+            ev_idx: 0,
+            ev_cycle: 1,
+            pending: VecDeque::new(),
+            slot_mem: (0..=slots).map(|_| None).collect(),
+            devs: Vec::new(),
+            tag: 1,
+            last_scan: 0,
+        };
+        if hcc1 & (1 << 3) != 0 {
+            // port power control: switch every port on
+            for p in 1..=ports {
+                let sc = r32(hc.port(p));
+                w32(hc.port(p), (sc & !PORT_RW1C) | PORT_PP);
+            }
+            busy_wait_us(20_000);
+        }
+        hc.last_scan = uptime_ms();
+        Ok(hc)
+    }
+
+    /// Ask the firmware to let go of the controller (USB legacy support capability).
+    fn take_ownership(base: usize, hcc1: u32) {
+        let mut off = ((hcc1 >> 16) & 0xFFFF) as usize * 4;
+        for _ in 0..64 {
+            if off == 0 {
+                return;
+            }
+            let p = base + off;
+            let cap = r32(p);
+            if cap & 0xFF == 1 {
+                if cap & (1 << 16) != 0 {
+                    unsafe { ((p + 3) as *mut u8).write_volatile(1) };
+                    for _ in 0..1000 {
+                        if r32(p) & (1 << 16) == 0 {
+                            break;
+                        }
+                        busy_wait_us(1000);
+                    }
+                }
+                // no SMIs from the controller; clear any pending ones
+                w32(p + 4, (r32(p + 4) & 0x000E_1FEE) | 0xE000_0000);
+                return;
+            }
+            let next = ((cap >> 8) & 0xFF) as usize;
+            if next == 0 {
+                return;
+            }
+            off += next * 4;
+        }
+    }
+
+    fn port(&self, p: usize) -> usize {
+        self.op + 0x400 + 0x10 * (p - 1)
+    }
+
+    // ------------------------------------------------------------ events and commands
+    fn next_event(&mut self) -> Option<Event> {
+        let a = self.ev_base + self.ev_idx * 16;
+        let ctrl = r32(a + 12);
+        if ctrl & 1 != self.ev_cycle {
+            return None;
+        }
+        fence(Ordering::SeqCst);
+        let (d0, d1, d2) = (r32(a), r32(a + 4), r32(a + 8));
+        self.ev_idx += 1;
+        if self.ev_idx == RING_TRBS {
+            self.ev_idx = 0;
+            self.ev_cycle ^= 1;
+        }
+        w64(self.rt + 0x20 + 0x18, (self.ev_base + self.ev_idx * 16) as u64 | (1 << 3));
+        Some(Event {
+            typ: (ctrl >> 10) & 0x3F,
+            slot: (ctrl >> 24) as u8,
+            ep: ((ctrl >> 16) & 0x1F) as u8,
+            code: (d2 >> 24) as u8,
+            residual: d2 & 0xFF_FFFF,
+            ptr: d0 as u64 | (d1 as u64) << 32,
+        })
+    }
+
+    /// Wait for an event matching `want`; others are kept for whoever waits for them.
+    fn wait(&mut self, want: impl Fn(&Event) -> bool, ms: u64) -> Result<Event, String> {
+        if let Some(i) = self.pending.iter().position(&want) {
+            return Ok(self.pending.remove(i).unwrap());
+        }
+        let end = uptime_ms() + ms;
+        loop {
+            while let Some(e) = self.next_event() {
+                if want(&e) {
+                    return Ok(e);
+                }
+                if e.typ == EV_TRANSFER && self.pending.len() < 64 {
+                    self.pending.push_back(e);
+                }
+            }
+            if uptime_ms() > end {
+                return Err("the USB device didn't answer".into());
+            }
+            crate::arch::spin_hint();
+        }
+    }
+
+    fn command(&mut self, param: u64, ctrl: u32) -> Result<Event, String> {
+        let ptr = self.cmd.push(param, 0, ctrl);
+        w32(self.db, 0);
+        let ev = self.wait(|e| e.typ == EV_COMMAND && e.ptr == ptr, 1500)?;
+        if ev.code != CC_SUCCESS {
+            return Err(format!("USB command {} failed (code {})", (ctrl >> 10) & 0x3F, ev.code));
+        }
+        Ok(ev)
+    }
+
+    fn mem(&mut self, slot: u8) -> &mut SlotMem {
+        self.slot_mem[slot as usize].as_mut().expect("slot memory")
+    }
+
+    fn ring(&mut self, slot: u8, dci: u8) -> &mut Ring {
+        let m = self.mem(slot);
+        if dci == 1 {
+            return &mut m.ep0;
+        }
+        let i = m.rings.iter().position(|r| r.0 == dci).expect("endpoint ring");
+        &mut m.rings[i].1
+    }
+
+    fn doorbell(&self, slot: u8, dci: u8) {
+        fence(Ordering::SeqCst);
+        w32(self.db + slot as usize * 4, dci as u32);
+    }
+
+    // ------------------------------------------------------------ transfers
+    /// A control transfer on endpoint 0. Returns the data stage (IN) contents.
+    fn control(&mut self, slot: u8, rtype: u8, req: u8, value: u16, index: u16, len: u16, out: Option<&[u8]>) -> Result<Vec<u8>, String> {
+        let len = len.min(2048);
+        let small = self.mem(slot).small;
+        if let Some(d) = out {
+            unsafe { core::ptr::copy_nonoverlapping(d.as_ptr(), small as *mut u8, d.len().min(len as usize)) };
+        }
+        let dir_in = rtype & 0x80 != 0;
+        let trt = if len == 0 { 0 } else if dir_in { 3 } else { 2 };
+        let setup = rtype as u64 | (req as u64) << 8 | (value as u64) << 16 | (index as u64) << 32 | (len as u64) << 48;
+        let r = self.ring(slot, 1);
+        r.push(setup, 8, (TRB_SETUP << 10) | (1 << 6) | (trt << 16));
+        if len > 0 {
+            r.push(small as u64, len as u32, (TRB_DATA << 10) | if dir_in { 1 << 16 } else { 0 });
+        }
+        r.push(0, 0, (TRB_STATUS << 10) | (1 << 5) | if len == 0 || !dir_in { 1 << 16 } else { 0 });
+        self.doorbell(slot, 1);
+        let ev = self.wait(|e| e.typ == EV_TRANSFER && e.slot == slot && e.ep == 1, 2000)?;
+        if ev.code != CC_SUCCESS && ev.code != CC_SHORT {
+            if ev.code == CC_STALL {
+                self.recover(slot, 1, 0);
+            }
+            return Err(format!("USB request {req:#x} failed (code {})", ev.code));
+        }
+        let mut v = vec![0u8; if dir_in { len as usize } else { 0 }];
+        unsafe { core::ptr::copy_nonoverlapping(small as *const u8, v.as_mut_ptr(), v.len()) };
+        Ok(v)
+    }
+
+    /// Restart a halted endpoint (and clear the halt on the device for bulk endpoints).
+    fn recover(&mut self, slot: u8, dci: u8, ep_addr: u8) {
+        let _ = self.command(0, (TRB_RESET_EP << 10) | (dci as u32) << 16 | (slot as u32) << 24);
+        let deq = self.ring(slot, dci).dequeue_ptr();
+        let _ = self.command(deq, (TRB_SET_DEQ << 10) | (dci as u32) << 16 | (slot as u32) << 24);
+        if dci != 1 {
+            let _ = self.control(slot, 0x02, 1, 0, ep_addr as u16, 0, None);
+        }
+    }
+
+    /// One bulk (or interrupt) transfer; returns (completion code, bytes not transferred).
+    fn bulk(&mut self, slot: u8, dci: u8, buf: usize, len: u32, ms: u64) -> Result<(u8, u32), String> {
+        let ptr = self.ring(slot, dci).push(buf as u64, len & 0x1_FFFF, (TRB_NORMAL << 10) | (1 << 5) | (1 << 2));
+        self.doorbell(slot, dci);
+        let ev = self.wait(|e| e.typ == EV_TRANSFER && e.slot == slot && e.ep == dci && e.ptr == ptr, ms)?;
+        Ok((ev.code, ev.residual))
+    }
+
+    /// One SCSI command over bulk-only transport. Data moves through the slot's bounce buffer.
+    fn bot(&mut self, m: &Msd, cdb: &[u8], len: u32, dir_in: bool) -> Result<u32, String> {
+        let small = self.mem(m.slot).small;
+        let buf = self.mem(m.slot).buf;
+        let tag = self.tag;
+        self.tag = self.tag.wrapping_add(1);
+        let cbw = small + 2048;
+        zero(cbw, 31);
+        unsafe {
+            let p = cbw as *mut u8;
+            core::ptr::copy_nonoverlapping(b"USBC".as_ptr(), p, 4);
+            core::ptr::copy_nonoverlapping(tag.to_le_bytes().as_ptr(), p.add(4), 4);
+            core::ptr::copy_nonoverlapping(len.to_le_bytes().as_ptr(), p.add(8), 4);
+            *p.add(12) = if dir_in { 0x80 } else { 0 };
+            *p.add(13) = m.lun;
+            *p.add(14) = cdb.len() as u8;
+            core::ptr::copy_nonoverlapping(cdb.as_ptr(), p.add(15), cdb.len().min(16));
+        }
+        let (code, _) = self.bulk(m.slot, m.bulk_out, cbw, 31, 5000)?;
+        if code == CC_STALL {
+            self.recover(m.slot, m.bulk_out, m.ep_out);
+            return Err("the drive refused the command".into());
+        }
+        let mut residue = 0;
+        if len > 0 {
+            let dci = if dir_in { m.bulk_in } else { m.bulk_out };
+            let (code, left) = self.bulk(m.slot, dci, buf, len, 15_000)?;
+            match code {
+                CC_SUCCESS | CC_SHORT => residue = left,
+                CC_STALL => self.recover(m.slot, dci, if dir_in { m.ep_in } else { m.ep_out }),
+                c => return Err(format!("USB transfer failed (code {c})")),
+            }
+        }
+        let csw = small + 2112;
+        let mut code = self.bulk(m.slot, m.bulk_in, csw, 13, 5000)?.0;
+        if code == CC_STALL {
+            self.recover(m.slot, m.bulk_in, m.ep_in);
+            code = self.bulk(m.slot, m.bulk_in, csw, 13, 5000)?.0;
+        }
+        if code != CC_SUCCESS && code != CC_SHORT {
+            return Err(format!("no status from the drive (code {code})"));
+        }
+        let s = unsafe { core::slice::from_raw_parts(csw as *const u8, 13) };
+        if &s[0..4] != b"USBS" || s[4..8] != tag.to_le_bytes() {
+            return Err("the drive answered out of step".into());
+        }
+        match s[12] {
+            0 => Ok(residue),
+            1 => Err("check condition".into()),
+            _ => Err("phase error".into()),
+        }
+    }
+
+    fn scsi_in(&mut self, m: &Msd, cdb: &[u8], len: u32) -> Result<Vec<u8>, String> {
+        let left = self.bot(m, cdb, len, true)?;
+        let n = len.saturating_sub(left) as usize;
+        let buf = self.mem(m.slot).buf;
+        let mut v = vec![0u8; n];
+        unsafe { core::ptr::copy_nonoverlapping(buf as *const u8, v.as_mut_ptr(), n) };
+        Ok(v)
+    }
+
+    /// Sense key / ASC after a failed command.
+    fn sense(&mut self, m: &Msd) -> (u8, u8) {
+        match self.scsi_in(m, &[0x03, 0, 0, 0, 18, 0], 18) {
+            Ok(s) if s.len() >= 13 => (s[2] & 0x0F, s[12]),
+            _ => (0xFF, 0),
+        }
+    }
+
+    // ------------------------------------------------------------ devices
+    /// Bring up whatever is plugged into root port `p`.
+    fn attach(&mut self, hc_index: usize, p: usize) -> Result<(), String> {
+        let reg = self.port(p);
+        let sc = r32(reg);
+        if sc & PORT_CCS == 0 {
+            return Ok(());
+        }
+        w32(reg, (sc & !PORT_RW1C) | (sc & (0x7F << 17)));
+        if sc & PORT_PED == 0 {
+            // USB 2 port: reset it to enable (USB 3 ports enable themselves)
+            w32(reg, (sc & !PORT_RW1C) | PORT_PR);
+            let mut done = false;
+            for _ in 0..300 {
+                if r32(reg) & PORT_PRC != 0 {
+                    done = true;
+                    break;
+                }
+                busy_wait_us(1000);
+            }
+            let sc = r32(reg);
+            w32(reg, (sc & !PORT_RW1C) | PORT_PRC);
+            if !done || r32(reg) & PORT_PED == 0 {
+                return Err(format!("port {p} didn't enable"));
+            }
+            busy_wait_us(10_000);
+        }
+        let speed = ((r32(reg) >> 10) & 0xF) as u8;
+        let slot = self.command(0, TRB_ENABLE_SLOT << 10)?.slot;
+        if slot == 0 || slot as usize >= self.slot_mem.len() {
+            return Err("no free USB slot".into());
+        }
+        if self.slot_mem[slot as usize].is_none() {
+            let m = SlotMem { input: dma(33 * 64, 64)?, output: dma(32 * 64, 64)?, ep0: Ring::new()?, rings: Vec::new(), small: dma(4096, 4096)?, buf: dma(XFER, XFER)? };
+            self.slot_mem[slot as usize] = Some(m);
+        }
+        let ctx = self.ctx;
+        let (input, output) = {
+            let m = self.mem(slot);
+            m.ep0.reset();
+            for r in m.rings.iter_mut() {
+                r.1.reset();
+            }
+            zero(m.input, 33 * ctx);
+            zero(m.output, 32 * ctx);
+            (m.input, m.output)
+        };
+        unsafe { ((self.dcbaa + slot as usize * 8) as *mut u64).write_volatile(output as u64) };
+        let mps0: u32 = match speed {
+            SPEED_LS | SPEED_FS => 8,
+            SPEED_HS => 64,
+            _ => 512,
+        };
+        let ep0 = self.mem(slot).ep0.base as u64;
+        put32(input + 4, 0b11);
+        put32(input + ctx, (speed as u32) << 20 | 1 << 27);
+        put32(input + ctx + 4, (p as u32) << 16);
+        put32(input + 2 * ctx + 4, 3 << 1 | 4 << 3 | mps0 << 16);
+        put32(input + 2 * ctx + 8, ep0 as u32 | 1);
+        put32(input + 2 * ctx + 12, (ep0 >> 32) as u32);
+        put32(input + 2 * ctx + 16, 8);
+        let generation = GEN.fetch_add(1, Ordering::Relaxed);
+        self.devs.push(UsbDev { port: p, slot, generation, name: format!("USB device on port {p}"), kind: DevKind::Other });
+        self.command(input as u64, (TRB_ADDRESS << 10) | (slot as u32) << 24)?;
+        busy_wait_us(2000);
+        let d8 = self.control(slot, 0x80, 6, 0x0100, 0, 8, None)?;
+        if speed == SPEED_FS && d8[7] != 8 && matches!(d8[7], 16 | 32 | 64) {
+            put32(input, 0);
+            put32(input + 4, 0b10);
+            put32(input + 2 * ctx + 4, 3 << 1 | 4 << 3 | (d8[7] as u32) << 16);
+            self.command(input as u64, (TRB_EVAL_CTX << 10) | (slot as u32) << 24)?;
+        }
+        let dd = self.control(slot, 0x80, 6, 0x0100, 0, 18, None)?;
+        let (vid, pid) = (u16::from_le_bytes([dd[8], dd[9]]), u16::from_le_bytes([dd[10], dd[11]]));
+        let c9 = self.control(slot, 0x80, 6, 0x0200, 0, 9, None)?;
+        let total = u16::from_le_bytes([c9[2], c9[3]]).min(1024);
+        let cfg = self.control(slot, 0x80, 6, 0x0200, 0, total, None)?;
+        let parsed = parse_config(&cfg);
+        let Some(chosen) = parsed.into_iter().next() else {
+            crate::klog!("usb: {vid:04x}:{pid:04x} on port {p}: nothing GH.OS.T drives (class {:02x})", dd[4]);
+            if let Some(d) = self.devs.last_mut() {
+                d.name = format!("USB device {vid:04x}:{pid:04x}");
+            }
+            return Ok(());
+        };
+        self.control(slot, 0x00, 9, cfg[5] as u16, 0, 0, None)?;
+        // configure the interface's endpoints
+        let mut max_dci = 1u8;
+        put32(input, 0);
+        let mut add = 1u32;
+        for ep in &chosen.eps {
+            let dci = ep.dci();
+            max_dci = max_dci.max(dci);
+            add |= 1 << dci;
+            let ring_base = {
+                let m = self.mem(slot);
+                if !m.rings.iter().any(|r| r.0 == dci) {
+                    m.rings.push((dci, Ring::new()?));
+                }
+                let i = m.rings.iter().position(|r| r.0 == dci).unwrap();
+                m.rings[i].1.reset();
+                m.rings[i].1.base as u64
+            };
+            let e = input + (dci as usize + 1) * ctx;
+            zero(e, ctx);
+            let (typ, interval) = match (ep.attr & 3, ep.addr & 0x80 != 0) {
+                (2, false) => (2u32, 0u32),
+                (2, true) => (6, 0),
+                (3, true) => (7, interval_exp(speed, ep.interval)),
+                (3, false) => (3, interval_exp(speed, ep.interval)),
+                _ => continue,
+            };
+            put32(e, interval << 16);
+            put32(e + 4, 3 << 1 | typ << 3 | (ep.mps as u32 & 0x7FF) << 16);
+            put32(e + 8, ring_base as u32 | 1);
+            put32(e + 12, (ring_base >> 32) as u32);
+            put32(e + 16, if typ == 7 || typ == 3 { 8 | (ep.mps as u32) << 16 } else { 3072 });
+        }
+        put32(input + 4, add);
+        put32(input + ctx, (speed as u32) << 20 | (max_dci as u32) << 27);
+        put32(input + ctx + 4, (p as u32) << 16);
+        self.command(input as u64, (TRB_CONFIG_EP << 10) | (slot as u32) << 24)?;
+        let iface = chosen.number as u16;
+        let kind = match chosen.class {
+            Class::Storage => {
+                let i = chosen.eps.iter().find(|e| e.attr & 3 == 2 && e.addr & 0x80 != 0).ok_or("no bulk IN endpoint")?;
+                let o = chosen.eps.iter().find(|e| e.attr & 3 == 2 && e.addr & 0x80 == 0).ok_or("no bulk OUT endpoint")?;
+                let m = Msd { slot, bulk_in: i.dci(), bulk_out: o.dci(), ep_in: i.addr, ep_out: o.addr, lun: 0 };
+                let disk = self.open_disk(hc_index, generation, &m, vid, pid);
+                if let Err(e) = &disk {
+                    crate::klog!("usb: drive {vid:04x}:{pid:04x} on port {p}: {e}");
+                }
+                DevKind::Storage { disk: disk.ok() }
+            }
+            Class::Keyboard => {
+                let _ = self.control(slot, 0x21, 0x0B, 0, iface, 0, None); // boot protocol
+                let _ = self.control(slot, 0x21, 0x0A, 0, iface, 0, None); // report only on change
+                let dci = chosen.eps.iter().find(|e| e.attr & 3 == 3 && e.addr & 0x80 != 0).ok_or("no interrupt endpoint")?.dci();
+                let small = self.mem(slot).small;
+                self.bulk_queue(slot, dci, small + 3072, 8);
+                crate::klog!("usb: keyboard {vid:04x}:{pid:04x} on port {p}");
+                DevKind::Keyboard { dci, last: [0; 8], set1: Set1::default(), repeat: None }
+            }
+            Class::Mouse => {
+                let ep = chosen.eps.iter().find(|e| e.attr & 3 == 3 && e.addr & 0x80 != 0).ok_or("no interrupt endpoint")?;
+                let (dci, len) = (ep.dci(), (ep.mps as u32).clamp(4, 64));
+                let rd = self.control(slot, 0x81, 6, 0x2200, iface, chosen.report_len.clamp(16, 1024), None).unwrap_or_default();
+                let desc = crate::drivers::hid::parse(&rd);
+                let layout = crate::drivers::hid::mouse_layout(&desc);
+                if layout.is_none() {
+                    let _ = self.control(slot, 0x21, 0x0B, 0, iface, 0, None); // boot protocol: buttons, x, y
+                }
+                let _ = self.control(slot, 0x21, 0x0A, 0, iface, 0, None);
+                let small = self.mem(slot).small;
+                self.bulk_queue(slot, dci, small + 3072, len);
+                crate::klog!("usb: mouse {vid:04x}:{pid:04x} on port {p}");
+                DevKind::Mouse { dci, len, ids: desc.uses_ids && layout.is_some(), layout }
+            }
+        };
+        if let Some(d) = self.devs.iter_mut().find(|d| d.slot == slot && d.generation == generation) {
+            d.kind = kind;
+            d.name = format!("USB {} {vid:04x}:{pid:04x}", chosen.class.label());
+        }
+        Ok(())
+    }
+
+    /// Queue a transfer without waiting (HID reports).
+    fn bulk_queue(&mut self, slot: u8, dci: u8, buf: usize, len: u32) {
+        self.ring(slot, dci).push(buf as u64, len, (TRB_NORMAL << 10) | (1 << 5) | (1 << 2));
+        self.doorbell(slot, dci);
+    }
+
+    fn open_disk(&mut self, hc_index: usize, generation: u64, m: &Msd, vid: u16, pid: u16) -> Result<u32, String> {
+        let inq = self.scsi_in(m, &[0x12, 0, 0, 0, 36, 0], 36)?;
+        if inq.len() < 36 || inq[0] & 0x1F != 0 {
+            return Err("not a disk (or no medium)".into());
+        }
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+        let model = format!("{} {}", text(&inq[8..16]), text(&inq[16..32])).trim().to_string();
+        // wait for the medium (card readers without a card answer "not present")
+        let mut ready = false;
+        for _ in 0..20 {
+            if self.bot(m, &[0; 6], 0, false).is_ok() {
+                ready = true;
+                break;
+            }
+            let (key, asc) = self.sense(m);
+            if key == 2 && asc == 0x3A {
+                return Err(format!("{model}: no medium"));
+            }
+            busy_wait_us(100_000);
+        }
+        if !ready {
+            return Err(format!("{model}: never became ready"));
+        }
+        let cap = self.scsi_in(m, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8)?;
+        if cap.len() < 8 {
+            return Err("no capacity".into());
+        }
+        let mut last = u32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]) as u64;
+        let mut bsize = u32::from_be_bytes([cap[4], cap[5], cap[6], cap[7]]);
+        if last == 0xFFFF_FFFF {
+            let c16 = self.scsi_in(m, &[0x9E, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0], 32)?;
+            if c16.len() >= 12 {
+                last = u64::from_be_bytes(c16[0..8].try_into().unwrap());
+                bsize = u32::from_be_bytes(c16[8..12].try_into().unwrap());
+            }
+        }
+        if !(512..=4096).contains(&bsize) || !bsize.is_power_of_two() {
+            return Err(format!("unsupported block size {bsize}"));
+        }
+        let disk = UsbDisk { hc: hc_index, generation, m: *m, blocks: last + 1, bsize, model: if model.is_empty() { format!("USB drive {vid:04x}:{pid:04x}") } else { model }, removable: inq[1] & 0x80 != 0 };
+        crate::klog!("usb: drive {} on slot {}: {} x {} B", disk.model, m.slot, disk.blocks, bsize);
+        Ok(storage::register(Box::new(disk)))
+    }
+
+    fn detach(&mut self, p: usize) {
+        while let Some(i) = self.devs.iter().position(|d| d.port == p) {
+            let d = self.devs.remove(i);
+            if let DevKind::Storage { disk: Some(id) } = d.kind {
+                storage::unregister(id);
+            }
+            crate::klog!("usb: {} unplugged", d.name);
+            let _ = self.command(0, (TRB_DISABLE_SLOT << 10) | (d.slot as u32) << 24);
+            unsafe { ((self.dcbaa + d.slot as usize * 8) as *mut u64).write_volatile(0) };
+            self.pending.retain(|e| e.slot != d.slot);
+        }
+    }
+
+    /// Look for plugged / unplugged devices.
+    fn scan_ports(&mut self, hc_index: usize) {
+        for p in 1..=self.ports {
+            let sc = r32(self.port(p));
+            let present = self.devs.iter().any(|d| d.port == p);
+            if sc & PORT_CSC != 0 {
+                w32(self.port(p), (sc & !PORT_RW1C) | PORT_CSC);
+            }
+            if sc & PORT_CCS != 0 && !present {
+                if let Err(e) = self.attach(hc_index, p) {
+                    crate::klog!("usb: port {p}: {e}");
+                }
+            } else if sc & PORT_CCS == 0 && present {
+                self.detach(p);
+            }
+        }
+    }
+
+    /// HID: handle finished reports and queue the next ones; key repeat.
+    fn poll_hid(&mut self, out: &mut Vec<InputEvent>) {
+        while let Some(e) = self.next_event() {
+            if e.typ == EV_TRANSFER && self.pending.len() < 64 {
+                self.pending.push_back(e);
+            }
+        }
+        let now = uptime_ms();
+        for i in 0..self.devs.len() {
+            let slot = self.devs[i].slot;
+            let dci = match &self.devs[i].kind {
+                DevKind::Keyboard { dci, .. } | DevKind::Mouse { dci, .. } => *dci,
+                _ => continue,
+            };
+            let Some(pos) = self.pending.iter().position(|e| e.slot == slot && e.ep == dci) else {
+                if let DevKind::Keyboard { repeat: Some((code, at)), set1, .. } = &mut self.devs[i].kind {
+                    if now >= *at {
+                        *at = now + 33;
+                        feed_usage(set1, *code, true, out);
+                    }
+                }
+                continue;
+            };
+            let ev = self.pending.remove(pos).unwrap();
+            let small = self.mem(slot).small;
+            let data: Vec<u8> = unsafe { core::slice::from_raw_parts((small + 3072) as *const u8, 64) }.to_vec();
+            let ok = ev.code == CC_SUCCESS || ev.code == CC_SHORT;
+            let len = match &mut self.devs[i].kind {
+                DevKind::Keyboard { last, set1, repeat, .. } => {
+                    if ok && data[2] != 1 {
+                        keyboard_report(last, set1, repeat, &data[..8], now, out);
+                    }
+                    8
+                }
+                DevKind::Mouse { len, layout, ids, .. } => {
+                    if ok {
+                        let got = (*len).saturating_sub(ev.residual) as usize;
+                        let rep = &data[..got.min(data.len())];
+                        match layout {
+                            Some(l) => {
+                                let (rid, body) = if *ids { (rep.first().copied().unwrap_or(0), rep.get(1..).unwrap_or(&[])) } else { (0, rep) };
+                                if rid == l.report_id {
+                                    let (dx, dy, wheel, buttons) = crate::drivers::hid::decode_mouse(l, body);
+                                    out.push(InputEvent::Mouse { dx, dy, wheel, buttons });
+                                }
+                            }
+                            None if rep.len() >= 3 => {
+                                let wheel = rep.get(3).map(|&w| w as i8 as i32).unwrap_or(0);
+                                out.push(InputEvent::Mouse { dx: rep[1] as i8 as i32, dy: rep[2] as i8 as i32, wheel, buttons: rep[0] & 7 });
+                            }
+                            None => {}
+                        }
+                    }
+                    *len
+                }
+                _ => continue,
+            };
+            if ev.code == CC_STALL {
+                self.recover(slot, dci, 0);
+            }
+            self.bulk_queue(slot, dci, small + 3072, len);
+        }
+    }
+}
+
+/// xHCI interval exponent (period = 2^n x 125 us) from an endpoint's bInterval.
+fn interval_exp(speed: u8, b: u8) -> u32 {
+    match speed {
+        SPEED_LS | SPEED_FS => {
+            let frames = (b.max(1) as u32) * 8;
+            (31 - frames.leading_zeros()).clamp(3, 10)
+        }
+        _ => (b.clamp(1, 16) - 1) as u32,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Class {
+    Storage,
+    Keyboard,
+    Mouse,
+}
+
+impl Class {
+    fn label(self) -> &'static str {
+        match self {
+            Class::Storage => "drive",
+            Class::Keyboard => "keyboard",
+            Class::Mouse => "mouse",
+        }
+    }
+}
+
+struct Ep {
+    addr: u8,
+    attr: u8,
+    mps: u16,
+    interval: u8,
+}
+
+impl Ep {
+    fn dci(&self) -> u8 {
+        (self.addr & 0x0F) * 2 + (self.addr >> 7)
+    }
+}
+
+struct Iface {
+    number: u8,
+    class: Class,
+    eps: Vec<Ep>,
+    report_len: u16,
+}
+
+/// Interfaces GH.OS.T can drive, best first (a drive before a keyboard before a mouse).
+fn parse_config(c: &[u8]) -> Vec<Iface> {
+    let mut out: Vec<Iface> = Vec::new();
+    let mut cur: Option<Iface> = None;
+    let mut i = 0;
+    while i + 2 <= c.len() {
+        let len = c[i] as usize;
+        if len < 2 || i + len > c.len() {
+            break;
+        }
+        let d = &c[i..i + len];
+        match d[1] {
+            4 if len >= 9 => {
+                if let Some(f) = cur.take() {
+                    out.push(f);
+                }
+                let class = match (d[5], d[6], d[7]) {
+                    (8, 1..=6, 0x50) => Some(Class::Storage),
+                    (3, 1, 1) => Some(Class::Keyboard),
+                    (3, _, 2) => Some(Class::Mouse),
+                    _ => None,
+                };
+                cur = class.map(|class| Iface { number: d[2], class, eps: Vec::new(), report_len: 0 });
+            }
+            0x21 if len >= 9 => {
+                if let Some(f) = cur.as_mut() {
+                    f.report_len = u16::from_le_bytes([d[7], d[8]]);
+                }
+            }
+            5 if len >= 7 => {
+                if let Some(f) = cur.as_mut() {
+                    f.eps.push(Ep { addr: d[2], attr: d[3], mps: u16::from_le_bytes([d[4], d[5]]) & 0x7FF, interval: d[6] });
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    if let Some(f) = cur.take() {
+        out.push(f);
+    }
+    out.sort_by_key(|f| match f.class {
+        Class::Storage => 0,
+        Class::Keyboard => 1,
+        Class::Mouse => 2,
+    });
+    out
+}
+
+// ---------------------------------------------------------------- keyboards
+/// HID usage -> scancode set 1 (0x100 = E0 prefix), for usages 0x00..0x65.
+const USAGE_SET1: [u16; 0x66] = [
+    0, 0, 0, 0, 0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, // 00-0F
+    0x32, 0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C, 0x02, 0x03, // 10-1F
+    0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x1C, 0x01, 0x0E, 0x0F, 0x39, 0x0C, 0x0D, 0x1A, // 20-2F
+    0x1B, 0x2B, 0x2B, 0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, // 30-3F
+    0x41, 0x42, 0x43, 0x44, 0x57, 0x58, 0x137, 0x46, 0, 0x152, 0x147, 0x149, 0x153, 0x14F, 0x151, 0x14D, // 40-4F
+    0x14B, 0x150, 0x148, 0x45, 0x135, 0x37, 0x4A, 0x4E, 0x11C, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, // 50-5F
+    0x48, 0x49, 0x52, 0x53, 0x56, 0x15D, // 60-65
+];
+/// Modifier bits: left ctrl, shift, alt, GUI, right ctrl, shift, alt, GUI.
+const MOD_SET1: [u16; 8] = [0x1D, 0x2A, 0x38, 0x15B, 0x11D, 0x36, 0x138, 0x15C];
+
+fn feed_code(set1: &mut Set1, code: u16, press: bool, out: &mut Vec<InputEvent>) {
+    if code == 0 {
+        return;
+    }
+    if code & 0x100 != 0 {
+        set1.feed(0xE0, out);
+    }
+    set1.feed((code & 0x7F) as u8 | if press { 0 } else { 0x80 }, out);
+}
+
+fn feed_usage(set1: &mut Set1, usage: u8, press: bool, out: &mut Vec<InputEvent>) {
+    if let Some(&code) = USAGE_SET1.get(usage as usize) {
+        feed_code(set1, code, press, out);
+    }
+}
+
+/// Turn the difference between two boot keyboard reports into key presses and releases.
+fn keyboard_report(last: &mut [u8; 8], set1: &mut Set1, repeat: &mut Option<(u8, u64)>, rep: &[u8], now: u64, out: &mut Vec<InputEvent>) {
+    for (bit, &code) in MOD_SET1.iter().enumerate() {
+        let (was, is) = (last[0] >> bit & 1 != 0, rep[0] >> bit & 1 != 0);
+        if was != is {
+            feed_code(set1, code, is, out);
+        }
+    }
+    for &u in &last[2..8] {
+        if u > 3 && !rep[2..8].contains(&u) {
+            feed_usage(set1, u, false, out);
+            if repeat.is_some_and(|r| r.0 == u) {
+                *repeat = None;
+            }
+        }
+    }
+    for &u in &rep[2..8] {
+        if u > 3 && !last[2..8].contains(&u) {
+            feed_usage(set1, u, true, out);
+            // Caps Lock and the like don't repeat
+            *repeat = if u == 0x39 || u == 0x53 || u == 0x47 { None } else { Some((u, now + 500)) };
+        }
+    }
+    last.copy_from_slice(&rep[..8]);
+}
+
+// ---------------------------------------------------------------- disks
+struct UsbDisk {
+    hc: usize,
+    generation: u64,
+    m: Msd,
+    blocks: u64,
+    bsize: u32,
+    model: String,
+    removable: bool,
+}
+
+impl UsbDisk {
+    fn rw(&mut self, lba: u64, count: u32, buf: *mut u8, write: bool) -> Result<(), String> {
+        let mut hcs = HCS.lock();
+        let hc = hcs.get_mut(self.hc).ok_or("USB controller gone")?;
+        if !hc.devs.iter().any(|d| d.slot == self.m.slot && d.generation == self.generation) {
+            return Err("the USB drive was unplugged".into());
+        }
+        let per = (XFER as u32 / self.bsize).max(1);
+        let mut done = 0u32;
+        while done < count {
+            let n = (count - done).min(per);
+            let at = lba + done as u64;
+            let bytes = n as usize * self.bsize as usize;
+            let bounce = hc.mem(self.m.slot).buf;
+            let src = unsafe { buf.add(done as usize * self.bsize as usize) };
+            if write {
+                unsafe { core::ptr::copy_nonoverlapping(src, bounce as *mut u8, bytes) };
+            }
+            let op = if write { 0x2A } else { 0x28 };
+            let cdb: Vec<u8> = if at + n as u64 > 0xFFFF_FFFF {
+                let mut c = vec![op + 0x60, 0];
+                c.extend_from_slice(&at.to_be_bytes());
+                c.extend_from_slice(&n.to_be_bytes());
+                c.extend_from_slice(&[0, 0]);
+                c
+            } else {
+                let l = (at as u32).to_be_bytes();
+                vec![op, 0, l[0], l[1], l[2], l[3], 0, (n >> 8) as u8, n as u8, 0]
+            };
+            let mut tries = 0;
+            loop {
+                match hc.bot(&self.m, &cdb, bytes as u32, !write) {
+                    Ok(_) => break,
+                    Err(e) if tries < 2 => {
+                        tries += 1;
+                        let _ = hc.sense(&self.m);
+                        crate::klog!("usb: {} {} at {at}: {e}, retrying", self.model, if write { "write" } else { "read" });
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if !write {
+                unsafe { core::ptr::copy_nonoverlapping(bounce as *const u8, src, bytes) };
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+impl BlockDevice for UsbDisk {
+    fn info(&self) -> DiskInfo {
+        DiskInfo { model: self.model.clone(), serial: String::new(), sectors: self.blocks, sector_size: self.bsize, bus: Bus::Usb, removable: true || self.removable, driver: MANIFEST.id }
+    }
+    fn read(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> Result<(), String> {
+        self.rw(lba, count, buf.as_mut_ptr(), false)
+    }
+    fn write(&mut self, lba: u64, count: u32, buf: &[u8]) -> Result<(), String> {
+        self.rw(lba, count, buf.as_ptr() as *mut u8, true)
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        let mut hcs = HCS.lock();
+        let hc = hcs.get_mut(self.hc).ok_or("USB controller gone")?;
+        // SYNCHRONIZE CACHE; drives without a cache may refuse it, which is fine
+        let _ = hc.bot(&self.m, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0, false);
+        Ok(())
+    }
+    fn max_sectors(&self) -> u32 {
+        (XFER as u32 / self.bsize).max(1)
+    }
+}
+
+// ---------------------------------------------------------------- driver
+#[derive(Default)]
+pub struct Xhci {
+    found: usize,
+    summary: String,
+}
+
+impl Driver for Xhci {
+    fn manifest(&self) -> &'static Manifest {
+        &MANIFEST
+    }
+    fn probe(&mut self) -> bool {
+        self.found = super::pci::find(|d| d.class == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30).len();
+        self.found > 0
+    }
+    fn start(&mut self) -> Result<(), String> {
+        let mut hcs = HCS.lock();
+        hcs.clear();
+        for d in super::pci::find(|d| d.class == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30) {
+            match Hc::new(d.clone()) {
+                Ok(hc) => {
+                    crate::klog!("usb: xHCI controller at {} with {} ports", d.location(), hc.ports);
+                    hcs.push(hc);
+                }
+                Err(e) => crate::klog!("usb: controller at {}: {e}", d.location()),
+            }
+        }
+        if hcs.is_empty() {
+            return Err("no USB controller started".into());
+        }
+        // give devices a moment to connect, then enumerate (drives must exist before the
+        // boot volume is looked for)
+        busy_wait_us(100_000);
+        for i in 0..hcs.len() {
+            hcs[i].scan_ports(i);
+        }
+        let n: usize = hcs.iter().map(|h| h.devs.len()).sum();
+        self.summary = format!("{} controller(s), {n} device(s)", hcs.len());
+        Ok(())
+    }
+    fn stop(&mut self) {
+        let mut hcs = HCS.lock();
+        for hc in hcs.iter_mut() {
+            for d in hc.devs.drain(..) {
+                if let DevKind::Storage { disk: Some(id) } = d.kind {
+                    storage::unregister(id);
+                }
+            }
+            w32(hc.op, r32(hc.op) & !1);
+            hc.pci.disable_dma();
+        }
+        hcs.clear();
+    }
+    fn poll(&mut self, out: &mut Vec<InputEvent>) {
+        let Some(mut hcs) = HCS.try_lock() else { return };
+        let now = uptime_ms();
+        for i in 0..hcs.len() {
+            hcs[i].poll_hid(out);
+            if now - hcs[i].last_scan >= 300 {
+                hcs[i].last_scan = now;
+                hcs[i].scan_ports(i);
+            }
+        }
+        let n: usize = hcs.iter().map(|h| h.devs.len()).sum();
+        let names: Vec<String> = hcs.iter().flat_map(|h| h.devs.iter().map(|d| d.name.clone())).collect();
+        self.summary = if names.is_empty() { format!("{} controller(s), no devices", hcs.len()) } else { format!("{n} device(s): {}", names.join(", ")) };
+    }
+    fn details(&self) -> String {
+        self.summary.clone()
+    }
+}
+
+#[allow(dead_code)]
+const _UNUSED: u32 = EV_PORT;

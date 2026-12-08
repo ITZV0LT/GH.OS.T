@@ -16,7 +16,6 @@ use spin::Mutex;
 pub enum Bus {
     Sata,
     Nvme,
-    #[allow(dead_code)] // USB mass storage (xHCI) is the next storage driver
     Usb,
 }
 
@@ -297,6 +296,16 @@ pub fn unregister_driver(driver: &str) {
     let mut d = DISKS.lock();
     let before = d.len();
     d.retain(|e| e.disk.lock().info.driver != driver);
+    if d.len() != before {
+        volumes::mark_dirty();
+    }
+}
+
+/// Called when one disk goes away (a USB drive was unplugged).
+pub fn unregister(id: u32) {
+    let mut d = DISKS.lock();
+    let before = d.len();
+    d.retain(|e| e.id != id);
     if d.len() != before {
         volumes::mark_dirty();
     }
