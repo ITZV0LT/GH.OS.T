@@ -115,6 +115,7 @@ pub static DEFS: &[Def] = &[
     // ---------------------------------------------------------------- Display
     d!("night_light", Display, "Color", "Night light", "Warm the screen colors to reduce blue light.", T, OFF, true),
     d!("night_light_strength", Display, "Color", "Night light strength", "", sl(10, 80, 5, "%"), 35, true),
+    d!("display_brightness", Display, "Brightness", "Brightness", "The screen backlight (laptops with Intel graphics, or firmware brightness control).", sl(5, 100, 5, "%"), 80, true),
     d!("dim_level", Display, "Brightness", "Software dimming", "Darken the image (for panels without brightness control).", sl(0, 70, 5, "%"), 0, true),
     d!("show_fps", Display, "Overlay", "Performance overlay", "Show frame time in the corner.", T, OFF, true),
     d!("refresh_policy", Display, "Rendering", "Redraw policy", "When the compositor repaints.", C(&["On change (efficient)", "Every frame"]), 0, true),
@@ -258,8 +259,8 @@ pub static DEFS: &[Def] = &[
     d!("screen_reader", Accessibility, "Hearing", "Screen reader", "Needs audio drivers.", T, OFF, false),
     // ---------------------------------------------------------------- Power
     d!("idle_dim", Power, "Screen", "Dim screen after", "0 = never", sl(0, 60, 1, " min"), 0, true),
-    d!("power_button", Power, "Buttons", "Power button action", "", C(&["Shut down", "Do nothing"]), 0, false),
-    d!("lid_action", Power, "Buttons", "Lid close action", "", C(&["Do nothing", "Shut down"]), 0, false),
+    d!("power_button", Power, "Buttons", "When I press the power button", "", C(&["Ask what to do", "Shut down", "Turn off the screen and lock", "Do nothing"]), 0, true),
+    d!("lid_action", Power, "Buttons", "When I close the lid", "", C(&["Turn off the screen and lock", "Do nothing", "Shut down"]), 0, true),
     d!("cpu_idle", Power, "Processor", "Idle CPU when nothing happens", "Halt the CPU between timer ticks (saves power and heat).", T, ON, true),
     // ---------------------------------------------------------------- Terminal
     d!("term_prompt", Terminal, "Appearance", "Prompt style", "", C(&["ghost:/path >", "$", "ghost@gh.os.t:/path$"]), 0, true),

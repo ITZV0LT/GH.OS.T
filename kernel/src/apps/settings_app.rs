@@ -250,6 +250,23 @@ impl SettingsApp {
                 Self::info_card(cv, th, x, y, w, "Watchdog", &rows);
             }
             Cat::Drivers => self.draw_drivers(cv, th, x, y, w, sys),
+            Cat::Power => {
+                let bat = crate::acpi::battery();
+                let rows = alloc::vec![
+                    ("Processor temperature".into(), crate::hwmon::cpu_temp().map(|t| format!("{t} °C")).unwrap_or_else(|| "no sensor GH.OS.T can read".into())),
+                    ("Battery".into(), match bat {
+                        Some(b) => format!("{}%{}", b.percent, if b.charging { ", charging" } else if crate::acpi::ac_online() == Some(true) { ", plugged in" } else { "" }),
+                        None => "none".into(),
+                    }),
+                    ("Lid".into(), match crate::acpi::lid_open() {
+                        Some(true) => "open".to_string(),
+                        Some(false) => "closed".to_string(),
+                        None => "none".to_string(),
+                    }),
+                    ("Brightness control".into(), if crate::acpi::brightness_control() { "available".to_string() } else { "not available on this computer yet".to_string() }),
+                ];
+                Self::info_card(cv, th, x, y, w, "Power", &rows);
+            }
             Cat::Sound => {
                 let dev = crate::audio::device();
                 let rows = match &dev {

@@ -273,3 +273,45 @@ pub fn battery_status<H: Handler>(it: &Interp<H>, path: &AmlName, full: Option<u
 pub fn ac_online<H: Handler>(it: &Interp<H>, path: &AmlName) -> Option<bool> {
     eval_int(it, path, "_PSR").map(|v| v != 0)
 }
+
+/// Does `path` have a child object named `seg` (a method, usually)?
+pub fn has<H: Handler>(it: &Interp<H>, path: &AmlName, seg: &str) -> bool {
+    child(path, seg).is_some_and(|n| it.namespace.lock().get(n).is_ok())
+}
+
+/// Every thermal zone in the namespace.
+pub fn thermal_zones<H: Handler>(it: &Interp<H>) -> Vec<AmlName> {
+    let mut out = Vec::new();
+    let _ = it.namespace.lock().traverse(|name, level| {
+        if level.kind == NamespaceLevelKind::ThermalZone {
+            out.push(name.clone());
+        }
+        Ok(true)
+    });
+    out
+}
+
+/// A thermal zone's temperature in tenths of a degree Celsius (_TMP is in tenths of a kelvin).
+pub fn zone_temp<H: Handler>(it: &Interp<H>, path: &AmlName) -> Option<i64> {
+    let k = eval_int(it, path, "_TMP")? as i64;
+    (k > 2000 && k < 4500).then_some(k - 2732)
+}
+
+/// The display output whose backlight the firmware controls (_BCL/_BCM), with its levels
+/// (the list after the AC and battery defaults, sorted).
+pub fn backlight<H: Handler>(it: &Interp<H>, devices: &[AmlName]) -> Option<(AmlName, Vec<u64>)> {
+    for d in devices {
+        if !has(it, d, "_BCM") {
+            continue;
+        }
+        let Some(o) = eval(it, d, "_BCL", vec![]) else { continue };
+        let all = ints(&o);
+        let mut levels: Vec<u64> = all.iter().skip(2).copied().filter(|&v| v <= 100).collect();
+        levels.sort_unstable();
+        levels.dedup();
+        if levels.len() >= 2 {
+            return Some((d.clone(), levels));
+        }
+    }
+    None
+}

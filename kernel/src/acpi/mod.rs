@@ -10,7 +10,7 @@ pub mod devices;
 pub mod ec;
 
 use acpi::aml::namespace::AmlName;
-use acpi::aml::object::Object;
+use acpi::aml::object::{Object, WrappedObject};
 use acpi::aml::op_region::RegionSpace;
 use acpi::{Handle, Handler, PciAddress, RawPhysicalMapping};
 use alloc::boxed::Box;
@@ -184,6 +184,40 @@ struct State {
     it: Interp<KHandler>,
     battery: Option<(AmlName, Option<u64>)>,
     ac: Option<AmlName>,
+    ec: Option<AmlName>,
+    lid: Option<AmlName>,
+    lid_open: Option<bool>,
+    buttons: Vec<(AmlName, PowerEvent)>,
+    backlight: Option<(AmlName, Vec<u64>)>,
+    thermal: Vec<AmlName>,
+    /// PM1a event block (I/O port): the power button's fixed status bit lives there.
+    pm1a: u16,
+}
+
+/// Things the firmware reports that the desktop acts on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PowerEvent {
+    PowerButton,
+    SleepButton,
+    LidClosed,
+    LidOpened,
+    BrightnessUp,
+    BrightnessDown,
+}
+
+static EVENTS: Mutex<Vec<PowerEvent>> = Mutex::new(Vec::new());
+
+/// Events since the last call.
+pub fn take_events() -> Vec<PowerEvent> {
+    core::mem::take(&mut *EVENTS.lock())
+}
+
+fn push_event(e: PowerEvent) {
+    crate::klog!("acpi: {e:?}");
+    let mut q = EVENTS.lock();
+    if q.len() < 16 {
+        q.push(e);
+    }
 }
 /// The kernel runs on one CPU; the interpreter never crosses threads.
 struct Shared(State);
@@ -226,6 +260,11 @@ struct Tables {
     dsdt_rev: u8,
     ssdts: Vec<usize>,
     ec: Option<(u16, u16)>,
+    pm1a: u16,
+    pm1_evt_len: u8,
+    pm1a_cnt: u16,
+    smi_cmd: u16,
+    acpi_enable: u8,
 }
 
 unsafe fn rd32(a: usize) -> u32 {
@@ -246,7 +285,7 @@ fn find_tables(rsdp: usize) -> Result<Tables, String> {
         let rev = *((rsdp + 15) as *const u8);
         let (root, entry) = if rev >= 2 && rd64(rsdp + 24) != 0 { (rd64(rsdp + 24) as usize, 8) } else { (rd32(rsdp + 16) as usize, 4) };
         let len = rd32(root + 4) as usize;
-        let mut t = Tables { dsdt: 0, dsdt_rev: 2, ssdts: Vec::new(), ec: None };
+        let mut t = Tables { dsdt: 0, dsdt_rev: 2, ssdts: Vec::new(), ec: None, pm1a: 0, pm1_evt_len: 0, pm1a_cnt: 0, smi_cmd: 0, acpi_enable: 0 };
         let mut off = 36;
         while off + entry <= len {
             let a = if entry == 8 { rd64(root + off) as usize } else { rd32(root + off) as usize };
@@ -259,6 +298,11 @@ fn find_tables(rsdp: usize) -> Result<Tables, String> {
                     let flen = rd32(a + 4) as usize;
                     let x = if flen >= 148 { rd64(a + 140) as usize } else { 0 };
                     t.dsdt = if x != 0 { x } else { rd32(a + 40) as usize };
+                    t.pm1a = rd32(a + 56) as u16;
+                    t.smi_cmd = rd32(a + 48) as u16;
+                    t.acpi_enable = *((a + 52) as *const u8);
+                    t.pm1a_cnt = rd32(a + 64) as u16;
+                    t.pm1_evt_len = *((a + 88) as *const u8);
                 }
                 b"SSDT" => t.ssdts.push(a),
                 b"ECDT" => {
@@ -314,7 +358,9 @@ pub fn init() -> Result<(), String> {
     report.insert(0, format!("ACPI: DSDT revision {}, {} SSDTs, {} devices ({} ms)", t.dsdt_rev, t.ssdts.len(), devs.len(), crate::time::uptime_ms() - start));
 
     // embedded controller: use its ports and tell the firmware it can be used (_REG)
+    let mut ec_path = None;
     if let Some((path, data, cmd)) = devices::ec_ports(&it, &devs) {
+        ec_path = Some(path.clone());
         if t.ec.is_none() {
             ec::set_ports(data, cmd);
         }
@@ -387,9 +433,47 @@ pub fn init() -> Result<(), String> {
     for l in &report {
         crate::klog!("acpi: {l}");
     }
+    // ACPI mode (SCI_EN): buttons, the lid and hotkeys now report to us, not the firmware's SMI
+    // handler. Then let the power button set its status bit (some chipsets need the enable).
+    if t.pm1a_cnt != 0 && t.smi_cmd != 0 && t.acpi_enable != 0 && unsafe { crate::arch::inw(t.pm1a_cnt) } & 1 == 0 {
+        unsafe { crate::arch::outb(t.smi_cmd, t.acpi_enable) };
+        for _ in 0..300 {
+            if unsafe { crate::arch::inw(t.pm1a_cnt) } & 1 != 0 {
+                break;
+            }
+            crate::time::busy_wait_us(1000);
+        }
+        report.push(format!("ACPI mode {}", if unsafe { crate::arch::inw(t.pm1a_cnt) } & 1 != 0 { "on" } else { "didn't turn on" }));
+    }
+    if t.pm1a != 0 && t.pm1_evt_len >= 4 {
+        let en = t.pm1a + t.pm1_evt_len as u16 / 2;
+        unsafe { crate::arch::outw(en, crate::arch::inw(en) | 1 << 8) };
+    }
+
+    // lid, buttons, backlight, temperatures
+    let lid = devices::find(&it, &devs, &["PNP0C0D"]).into_iter().map(|(p, _)| p).next();
+    let mut buttons: Vec<(AmlName, PowerEvent)> = devices::find(&it, &devs, &["PNP0C0C"]).into_iter().map(|(p, _)| (p, PowerEvent::PowerButton)).collect();
+    buttons.extend(devices::find(&it, &devs, &["PNP0C0E"]).into_iter().map(|(p, _)| (p, PowerEvent::SleepButton)));
+    let backlight = devices::backlight(&it, &devs);
+    let thermal = devices::thermal_zones(&it);
+    let lid_open = lid.as_ref().and_then(|l| devices::eval_int(&it, l, "_LID")).map(|v| v != 0);
+    report.push(format!(
+        "Lid: {}; backlight: {}; thermal zones: {}; power button port {:#x}",
+        match lid_open {
+            Some(true) => "open",
+            Some(false) => "closed",
+            None => "none",
+        },
+        backlight.as_ref().map(|(p, l)| format!("{} ({} levels)", p.as_string(), l.len())).unwrap_or_else(|| "none".into()),
+        thermal.len(),
+        t.pm1a
+    ));
+    for l in report.iter().skip(report.len() - 1) {
+        crate::klog!("acpi: {l}");
+    }
     *I2C_HID.lock() = hid;
     *REPORT.lock() = report;
-    *STATE.lock() = Some(Shared(State { it, battery, ac }));
+    *STATE.lock() = Some(Shared(State { it, battery, ac, ec: ec_path, lid, lid_open, buttons, backlight, thermal, pm1a: t.pm1a }));
     refresh_battery();
     Ok(())
 }
@@ -422,6 +506,8 @@ pub const MARKER: &str = "/system/config/acpi-starting";
 #[derive(Default)]
 pub struct AcpiDriver {
     last_battery: u64,
+    last_events: u64,
+    last_lid: u64,
     error: Option<String>,
 }
 
@@ -441,6 +527,14 @@ impl crate::drivers::Driver for AcpiDriver {
         if now - self.last_battery >= 15_000 {
             self.last_battery = now;
             refresh_battery();
+        }
+        if ready() && now - self.last_events >= 100 {
+            self.last_events = now;
+            let lid = now - self.last_lid >= 1000;
+            if lid {
+                self.last_lid = now;
+            }
+            poll_events(lid);
         }
     }
     fn details(&self) -> String {
@@ -468,4 +562,111 @@ pub fn boot(vfs: &mut crate::fs::Vfs) -> Option<String> {
             None
         }
     }
+}
+
+// ---------------------------------------------------------------- power events, lid, brightness
+
+/// Poll the firmware for events (called from the ACPI driver about every 100 ms).
+fn poll_events(lid_check: bool) {
+    let mut battery = false;
+    let mut g = STATE.lock();
+    let Some(Shared(s)) = g.as_mut() else { return };
+    // the power button's fixed event (PWRBTN_STS, write 1 to clear)
+    if s.pm1a != 0 {
+        let sts = unsafe { crate::arch::inw(s.pm1a) };
+        if sts != 0xFFFF && sts & (1 << 8) != 0 {
+            unsafe { crate::arch::outw(s.pm1a, 1 << 8) };
+            push_event(PowerEvent::PowerButton);
+        }
+    }
+    // embedded controller events: run the _Qxx method each one names
+    if let Some(ecp) = s.ec.clone() {
+        for _ in 0..4 {
+            let Some(q) = ec::query() else { break };
+            let name = format!("_Q{q:02X}");
+            let _ = devices::eval(&s.it, &ecp, &name, vec![]);
+        }
+    }
+    // what the firmware's methods notified
+    let notes: Vec<(WrappedObject, u64)> = core::mem::take(&mut *s.it.notifications.lock());
+    let same = |s: &State, path: &AmlName, o: &WrappedObject| s.it.namespace.lock().get(path.clone()).is_ok_and(|x| x.ptr_eq(o));
+    for (obj, v) in notes {
+        if let Some((bl, _)) = s.backlight.clone() {
+            let parent = bl.parent().ok();
+            let hit = same(s, &bl, &obj) || parent.as_ref().is_some_and(|p| same(s, p, &obj));
+            if hit {
+                match v {
+                    0x86 => push_event(PowerEvent::BrightnessUp),
+                    0x87 => push_event(PowerEvent::BrightnessDown),
+                    _ => {}
+                }
+                continue;
+            }
+        }
+        if let Some(l) = s.lid.clone() {
+            if same(s, &l, &obj) {
+                s.lid_open = None; // re-read below
+                continue;
+            }
+        }
+        let buttons = s.buttons.clone();
+        if let Some((_, e)) = buttons.iter().find(|(p, _)| same(s, p, &obj)) {
+            if v == 0x80 {
+                push_event(*e);
+            }
+            continue;
+        }
+        if v == 0x80 || v == 0x81 {
+            // most likely the battery or the charger
+            battery = true;
+        }
+    }
+    if lid_check || s.lid_open.is_none() {
+        if let Some(l) = s.lid.clone() {
+            if let Some(v) = devices::eval_int(&s.it, &l, "_LID") {
+                let open = v != 0;
+                if s.lid_open.is_some_and(|o| o != open) {
+                    push_event(if open { PowerEvent::LidOpened } else { PowerEvent::LidClosed });
+                }
+                s.lid_open = Some(open);
+            }
+        }
+    }
+    drop(g);
+    if battery {
+        refresh_battery();
+    }
+}
+
+/// Lid state, if the laptop has one.
+pub fn lid_open() -> Option<bool> {
+    STATE.lock().as_ref().and_then(|Shared(s)| s.lid_open)
+}
+
+/// Hottest thermal zone, in degrees Celsius.
+pub fn temperature() -> Option<i32> {
+    let g = STATE.lock();
+    let Shared(s) = g.as_ref()?;
+    s.thermal.iter().filter_map(|z| devices::zone_temp(&s.it, z)).max().map(|t| (t / 10) as i32)
+}
+
+/// Can GH.OS.T change the screen brightness on this computer?
+pub fn brightness_control() -> bool {
+    crate::drivers::backlight::available() || STATE.lock().as_ref().is_some_and(|Shared(s)| s.backlight.is_some())
+}
+
+/// Set the screen brightness (percent). Native graphics registers first, then the firmware's
+/// method (which on newer laptops only works with a graphics driver listening).
+pub fn set_brightness(percent: i32) {
+    let p = percent.clamp(5, 100);
+    if crate::drivers::backlight::set(p) {
+        return;
+    }
+    let g = STATE.lock();
+    let Some(Shared(s)) = g.as_ref() else { return };
+    let Some((path, levels)) = &s.backlight else { return };
+    let (lo, hi) = (levels[0] as i64, *levels.last().unwrap() as i64);
+    let want = lo + (hi - lo) * p as i64 / 100;
+    let level = levels.iter().min_by_key(|&&l| (l as i64 - want).abs()).copied().unwrap_or(hi as u64);
+    let _ = devices::eval(&s.it, path, "_BCM", vec![Object::Integer(level).wrap()]);
 }

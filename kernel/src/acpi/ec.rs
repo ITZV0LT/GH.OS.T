@@ -119,3 +119,25 @@ impl RegionHandler for EcRegion {
         self.wr(r, off, 8, v)
     }
 }
+
+/// SCI_EVT: the controller has an event for the host.
+const SCI_EVT: u8 = 0x20;
+/// QR_EC: ask which event.
+const QR_EC: u8 = 0x84;
+
+/// The next pending event number (the firmware's _Qxx method to run), if any.
+pub fn query() -> Option<u8> {
+    let (data, cmd) = ports();
+    if status() & SCI_EVT == 0 {
+        return None;
+    }
+    if !wait(|s| s & IBF == 0) {
+        return None;
+    }
+    unsafe { crate::arch::outb(cmd, QR_EC) };
+    if !wait(|s| s & OBF != 0) {
+        return None;
+    }
+    let q = unsafe { crate::arch::inb(data) };
+    (q != 0).then_some(q)
+}

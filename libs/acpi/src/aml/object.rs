@@ -117,6 +117,11 @@ unsafe impl Send for WrappedObject {}
 unsafe impl Sync for WrappedObject {}
 
 impl WrappedObject {
+    /// Whether two handles point at the same object (GH.OS.T change).
+    pub fn ptr_eq(&self, other: &WrappedObject) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn new(object: Object) -> WrappedObject {
         #[allow(clippy::arc_with_non_send_sync)]
         WrappedObject(Arc::new(UnsafeCell::new(object)))

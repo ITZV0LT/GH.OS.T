@@ -38,11 +38,20 @@ pub struct Mods {
 }
 
 static HELD: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static MOD_CHANGES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Remember which modifier keys are held (keyboard drivers call this).
 pub fn set_held(m: Mods) {
     let v = m.shift as u8 | (m.ctrl as u8) << 1 | (m.alt as u8) << 2 | (m.sup as u8) << 3;
-    HELD.store(v, core::sync::atomic::Ordering::Relaxed);
+    if HELD.swap(v, core::sync::atomic::Ordering::Relaxed) != v {
+        MOD_CHANGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Counts modifier presses and releases, which produce no event of their own (so a
+/// lone Shift can wake the screen).
+pub fn modifier_changes() -> u32 {
+    MOD_CHANGES.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Modifier keys held right now (for Ctrl/Shift-click).

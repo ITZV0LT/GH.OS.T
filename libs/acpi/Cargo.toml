@@ -2,7 +2,8 @@
 # GH.OS.T changes: builds on stable Rust (the allocator-API `platform` module is removed) and the
 # AML interpreter calls custom operation-region handlers with the field offset (needed for the
 # embedded controller). Fixed: Not/FindSetLeftBit/FindSetRightBit took the wrong operands and
-# never stored to their target, Not was logical instead of bitwise.
+# never stored to their target, Not was logical instead of bitwise. Notify calls are kept for the
+# host (BaseInterpreter::notifications) instead of being ignored.
 [package]
 name = "acpi"
 version = "7.0.0-pre2"

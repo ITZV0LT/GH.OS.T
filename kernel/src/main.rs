@@ -23,6 +23,7 @@ mod formats;
 mod fs;
 mod gfx;
 mod heap;
+mod hwmon;
 mod hwreport;
 mod input;
 mod interrupts;

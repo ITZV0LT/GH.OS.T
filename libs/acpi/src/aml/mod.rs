@@ -111,6 +111,8 @@ where
     pub object_token: Spinlock<ObjectToken>,
     integer_size: IntegerSize,
     region_handlers: Spinlock<BTreeMap<RegionSpace, Box<R>>>,
+    /// Notify(object, value) calls made by AML since the host last took them (GH.OS.T change).
+    pub notifications: Spinlock<Vec<(WrappedObject, u64)>>,
 
     global_lock_mutex: Handle,
 
@@ -177,6 +179,7 @@ where
             object_token: Spinlock::new(unsafe { ObjectToken::create_interpreter_token() }),
             integer_size: IntegerSize::from_revision(dsdt_revision),
             region_handlers: Spinlock::new(BTreeMap::new()),
+            notifications: Spinlock::new(Vec::new()),
             global_lock_mutex,
             global_lock_acquisition_count: AtomicU64::new(0),
             registers,
@@ -625,10 +628,13 @@ where
                         }
                     }
                     Opcode::Notify => {
-                        // TODO: support notify handlers (ACPICA without one ignores it too)
+                        // kept for the host to act on (GH.OS.T change)
                         extract_args!(op => [Argument::Object(object), Argument::Object(value)]);
                         let value = value.clone().unwrap_transparent_reference().as_integer()?;
-                        info!("Ignoring Notify of {} with value {}", object, value);
+                        let mut n = self.notifications.lock();
+                        if n.len() < 64 {
+                            n.push((object.clone(), value));
+                        }
                         context.retire_op(op);
                     }
                     Opcode::FromBCD => self.do_from_bcd(&mut context, op)?,

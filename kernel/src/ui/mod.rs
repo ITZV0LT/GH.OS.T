@@ -38,6 +38,7 @@ const T_TRAY_NET: u32 = 10;
 const T_NET_SETTINGS: u32 = 51;
 const T_VOL_MUTE: u32 = 56;
 const T_VOL_TRACK: u32 = 57;
+const T_BRIGHT_TRACK: u32 = 58;
 const T_WIFI_SCAN: u32 = 52;
 /// Wi-Fi network rows in the network flyout.
 const T_WIFI_ROW: u32 = 3000;
@@ -198,6 +199,11 @@ pub struct Desktop {
     last_blink: u64,
     last_sample: u64,
     last_input: u64,
+    /// The screen is off (lid closed, power button): any input wakes it.
+    screen_off: bool,
+    screen_off_at: u64,
+    /// `input::modifier_changes()` last seen while the screen was off.
+    screen_off_mods: u32,
     cpu_sample: (u64, u64),
     alt_tab_down: bool,
     lock: Option<lock::Lock>,
@@ -291,6 +297,9 @@ impl Desktop {
             last_blink: 0,
             last_sample: 0,
             last_input: 0,
+            screen_off: false,
+            screen_off_at: 0,
+            screen_off_mods: 0,
             cpu_sample: (crate::arch::rdtsc(), crate::interrupts::idle_tsc()),
             alt_tab_down: false,
             lock: None,
@@ -641,6 +650,9 @@ impl Desktop {
                 } else {
                     crate::tz::set_setting(k, v);
                 }
+                if k == "display_brightness" {
+                    crate::acpi::set_brightness(settings::get(k));
+                }
                 save_settings(&mut self.sys);
             }
             Action::CloseWindow(id) => {
@@ -784,6 +796,7 @@ impl Desktop {
                 }
             }
             Action::CopyText(t) => apps::copy_text(&t),
+            Action::ScreenOff => self.screen_off(),
             Action::Nothing => {}
         }
     }
@@ -1130,6 +1143,13 @@ impl Desktop {
     pub fn input(&mut self, ev: InputEvent) {
         self.last_input = crate::time::uptime_ms();
         self.stats.events += 1;
+        if self.screen_off {
+            // input still arriving from the click that turned the screen off doesn't count
+            if crate::time::uptime_ms() - self.screen_off_at > 600 {
+                self.screen_on();
+            }
+            return;
+        }
         if let Some(l) = &mut self.lock {
             match ev {
                 InputEvent::Key(k) => {
@@ -1436,6 +1456,11 @@ impl Desktop {
                     save_settings(&mut self.sys);
                     return;
                 }
+                Some((T_BRIGHT_TRACK, tr)) => {
+                    let v = ((x - tr.x) * 100 / tr.w.max(1)).clamp(5, 100);
+                    self.set_brightness(v);
+                    return;
+                }
                 Some((T_VOL_TRACK, tr)) => {
                     let v = ((x - tr.x) * 100 / tr.w.max(1)).clamp(0, 100);
                     self.set_volume(v);
@@ -1623,6 +1648,81 @@ impl Desktop {
             }
             _ => self.dirty = true,
         }
+    }
+
+    /// Screen brightness (5..=100), saved.
+    fn set_brightness(&mut self, v: i32) {
+        let v = v.clamp(5, 100);
+        settings::set("display_brightness", v);
+        crate::acpi::set_brightness(v);
+        save_settings(&mut self.sys);
+        self.dirty = true;
+    }
+
+    /// Lid closed, power button...: lock, then blank the screen and dim the backlight.
+    fn screen_off(&mut self) {
+        if self.screen_off {
+            return;
+        }
+        self.lock_if_protected();
+        self.screen_off = true;
+        self.screen_off_at = crate::time::uptime_ms();
+        self.screen_off_mods = crate::input::modifier_changes();
+        self.home = false;
+        self.flyout = Flyout::None;
+        if crate::acpi::brightness_control() {
+            crate::acpi::set_brightness(5);
+        }
+        crate::klog!("power: screen off");
+        self.dirty = true;
+    }
+
+    fn screen_on(&mut self) {
+        if !self.screen_off {
+            return;
+        }
+        self.screen_off = false;
+        if crate::acpi::brightness_control() {
+            crate::acpi::set_brightness(settings::get("display_brightness"));
+        }
+        crate::klog!("power: screen on");
+        self.dirty = true;
+    }
+
+    fn power_event(&mut self, e: crate::acpi::PowerEvent) {
+        use crate::acpi::PowerEvent as P;
+        match e {
+            P::PowerButton => {
+                if self.screen_off {
+                    return self.screen_on();
+                }
+                match settings::get("power_button") {
+                    0 => self.sys.actions.push(Action::Prompt {
+                        title: "Power".into(),
+                        body: "What do you want the computer to do?".into(),
+                        buttons: alloc::vec![
+                            ("Shut down".into(), Action::Shutdown),
+                            ("Restart".into(), Action::Reboot),
+                            ("Turn off the screen".into(), Action::ScreenOff),
+                            ("Cancel".into(), Action::Nothing),
+                        ],
+                    }),
+                    1 => self.sys.actions.push(Action::Shutdown),
+                    2 => self.screen_off(),
+                    _ => {}
+                }
+            }
+            P::SleepButton => self.screen_off(),
+            P::LidClosed => match settings::get("lid_action") {
+                0 => self.screen_off(),
+                2 => self.sys.actions.push(Action::Shutdown),
+                _ => {}
+            },
+            P::LidOpened => self.screen_on(),
+            P::BrightnessUp => self.set_brightness(settings::get("display_brightness") + 10),
+            P::BrightnessDown => self.set_brightness(settings::get("display_brightness") - 10),
+        }
+        self.process_actions();
     }
 
     /// Set the master volume (0..=100), unmute, and tick so the new level can be heard.
@@ -2020,6 +2120,19 @@ impl Desktop {
 
     pub fn tick(&mut self) {
         let now = crate::time::uptime_ms();
+        for e in crate::acpi::take_events() {
+            self.power_event(e);
+        }
+        if self.screen_off {
+            // a lone Shift or Ctrl wakes the screen too (modifiers send no input event)
+            let m = crate::input::modifier_changes();
+            if m != self.screen_off_mods {
+                self.screen_off_mods = m;
+                if now - self.screen_off_at > 600 {
+                    self.screen_on();
+                }
+            }
+        }
         let later: Vec<_> = LATER.lock().drain(..).collect();
         for (t, b, l) in later {
             self.sys.notify(&t, &b, l);
@@ -2253,6 +2366,12 @@ impl Desktop {
         let tc = crate::arch::rdtsc();
         let region = self.region;
         self.back.set_limit(region);
+        if self.screen_off {
+            let full = self.back.bounds();
+            self.back.fill(full, 0x000000);
+            self.back.set_limit(None);
+            return;
+        }
         if self.lock.is_some() {
             if self.lock_wall.is_none() {
                 let mut c = Canvas::new(self.w, self.h);
@@ -2783,7 +2902,8 @@ impl Desktop {
         let wifi_rows = if ws.adapter.is_some() { nets.len().max(1) as i32 } else { 0 };
         let battery = crate::acpi::battery();
         let sound = crate::audio::device();
-        let h = 138 + if battery.is_some() { 84 } else { 0 } + if sound.is_some() { 84 } else { 0 } + wired.len() as i32 * 64 + if ws.adapter.is_some() { 44 + wifi_rows * 48 } else { 0 } + unsupported.len() as i32 * 64 + if wired.is_empty() && ws.adapter.is_none() && unsupported.is_empty() { 30 } else { 0 };
+        let bright = crate::acpi::brightness_control();
+        let h = 138 + if battery.is_some() { 84 } else { 0 } + if sound.is_some() { 84 } else { 0 } + if bright { 64 } else { 0 } + wired.len() as i32 * 64 + if ws.adapter.is_some() { 44 + wifi_rows * 48 } else { 0 } + unsupported.len() as i32 * 64 + if wired.is_empty() && ws.adapter.is_none() && unsupported.is_empty() { 30 } else { 0 };
         let r = self.flyout_rect(400, h);
         widgets::panel(&mut self.back, th, r);
         self.hits.add(r, T_FLYOUT);
@@ -2864,6 +2984,21 @@ impl Desktop {
             font::draw(&mut self.back, r.x + 20, y, "No network adapters were found.", th.dim, Style::Body);
         }
         let mut card_y = r.bottom() - 48;
+        if bright {
+            card_y -= 64;
+            let card = Rect::new(r.x + 12, card_y, r.w - 24, 56);
+            self.back.round_rect(card, 8, th.surface2, 255);
+            icons::draw(&mut self.back, Icon::Monitor, Rect::new(card.x + 16, card.y + 16, 24, 24), th.text);
+            let v = settings::get("display_brightness").clamp(5, 100);
+            let track = Rect::new(card.x + 60, card.y + 22, card.w - 130, 12);
+            self.hits.add(track.inset(-6), T_BRIGHT_TRACK);
+            let bar = Rect::new(track.x, track.y + 4, track.w, 4);
+            self.back.round_rect(bar, 2, th.hover, 255);
+            let fill = bar.w * v / 100;
+            self.back.round_rect(Rect::new(bar.x, bar.y, fill.max(4), bar.h), 2, th.accent, 255);
+            self.back.circle((bar.x + fill) as f32, (bar.y + 2) as f32, 7.0, th.accent, 255);
+            font::draw(&mut self.back, card.right() - 58, card.y + 18, &format!("{v}%"), th.text, Style::Body);
+        }
         if let Some(dev) = &sound {
             card_y -= 80;
             let card = Rect::new(r.x + 12, card_y, r.w - 24, 70);

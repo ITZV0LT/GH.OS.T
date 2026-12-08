@@ -198,6 +198,8 @@ pub enum Action {
     /// Settings > Create bootable media: confirm, then write the ISO over this USB disk.
     WriteMedia(u32),
     WriteMediaNow(u32),
+    /// Lock and blank the screen until a key, the mouse or opening the lid wakes it.
+    ScreenOff,
     /// Download, verify and install the update found by the last check.
     InstallUpdate,
     StopDriver(usize, bool),

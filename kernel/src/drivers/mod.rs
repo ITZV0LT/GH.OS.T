@@ -8,6 +8,7 @@
 //! To add a driver: create `drivers/<name>.rs`, implement `Driver`, add it to `builtin_drivers()`.
 
 pub mod ahci;
+pub mod backlight;
 pub mod display;
 pub mod e1000;
 pub mod hda;
