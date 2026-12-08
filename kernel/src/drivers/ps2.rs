@@ -373,6 +373,12 @@ impl Driver for Ps2Mouse {
             self.poll_pad(bytes, now, out);
             return;
         }
+        // an I2C touchpad that is reporting may also show up here through the firmware's PS/2
+        // emulation: drop that copy of the movement
+        if now.saturating_sub(super::i2c_hid::LAST_REPORT_MS.load(core::sync::atomic::Ordering::Relaxed)) < 150 {
+            self.idx = 0;
+            return;
+        }
         let size = if self.wheel { 4 } else { 3 };
         if self.idx != 0 && !bytes.is_empty() && now - self.last_byte > 25 {
             self.idx = 0; // a half packet went stale: a byte was lost, start over

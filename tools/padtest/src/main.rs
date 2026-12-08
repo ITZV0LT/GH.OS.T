@@ -5,6 +5,8 @@ extern crate alloc;
 
 #[path = "../../../kernel/src/drivers/touchpad.rs"]
 mod touchpad;
+#[path = "../../../kernel/src/drivers/hid.rs"]
+mod hid;
 
 /// Stand-ins for the kernel modules the driver uses.
 mod input {
@@ -252,5 +254,54 @@ fn main() {
     // two-finger tap
     let ev = run(&mut pad, &[elan_head(0, 1500, 1000, ym, false), elan_head(1, 1900, 1000, ym, false), elan_status(0)], 37000, 30);
     check("elan two-finger tap", button_seq(&ev) == [2, 0], format!("{:?}", button_seq(&ev)));
+    // ------------------------------------------------ I2C precision touchpads (HID descriptors)
+    // Pass a file of "name hex-bytes" lines (e.g. the PTP descriptors in Linux's
+    // tools/testing/selftests/hid/tests/test_multitouch.py) to check the HID parser.
+    if let Some(path) = std::env::args().nth(1) {
+        let text = std::fs::read_to_string(&path).expect("descriptor file");
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let (name, hex) = line.split_once(' ').unwrap();
+            let bytes: Vec<u8> = hex.split_whitespace().map(|b| u8::from_str_radix(b, 16).unwrap()).collect();
+            let d = hid::parse(&bytes);
+            let l = hid::touchpad_layout(&d);
+            if l.is_none() && d.fields.iter().any(|f| f.app == 0x000D_0004) {
+                println!("SKIP {name}: a touch screen, not a touchpad");
+                continue;
+            }
+            check(&format!("{name} layout"), l.is_some(), format!("{} fields", d.fields.len()));
+            let l = l.unwrap();
+            let size_mm = (l.x_max - l.x_min) / l.res.max(1);
+            check(
+                &format!("{name} geometry"),
+                !l.fingers.is_empty() && l.x_max > l.x_min && l.y_max > l.y_min && (40..=200).contains(&size_mm),
+                format!("report {:#04x}, {} fingers, x {}..{} y {}..{}, {} units/mm ({} mm wide), count {:?}, button {:?}", l.report_id, l.fingers.len(), l.x_min, l.x_max, l.y_min, l.y_max, l.res, size_mm, l.contact_count.is_some(), l.button.is_some()),
+            );
+            let im = l.input_mode.clone();
+            check(&format!("{name} input mode feature"), im.is_some(), format!("{:?}", im.as_ref().map(|f| (f.report_id, f.bit_offset, f.bit_size))));
+            // build a report: two fingers down, then decode it
+            let mut rep = vec![0u8; d.report_bytes(hid::ReportKind::Input, l.report_id)];
+            for (k, f) in l.fingers.iter().take(2).enumerate() {
+                hid::insert(&mut rep, &f.tip, 1);
+                if let Some(c) = &f.confidence {
+                    hid::insert(&mut rep, c, 1);
+                }
+                if let Some(id) = &f.id {
+                    hid::insert(&mut rep, id, k as u32);
+                }
+                hid::insert(&mut rep, &f.x, (100 + k * 300) as u32);
+                hid::insert(&mut rep, &f.y, (200 + k * 50) as u32);
+            }
+            if let Some(c) = &l.contact_count {
+                hid::insert(&mut rep, c, 2);
+            }
+            let (contacts, count, _) = hid::decode_touchpad(&l, &rep);
+            let want = l.fingers.len().min(2);
+            let ok = contacts.len() == want && contacts[0].x == 100 && (want == 1 || (contacts[1].x == 400 && contacts[1].y == 250)) && count.is_none_or(|c| c == 2);
+            check(&format!("{name} decode"), ok, format!("{contacts:?} count {count:?}"));
+            if let Some(m) = hid::mouse_layout(&d) {
+                println!("     mouse collection: report {:#04x}, {} buttons, wheel {}", m.report_id, m.buttons.len(), m.wheel.is_some());
+            }
+        }
+    }
     println!("all touchpad tests passed");
 }

@@ -8,6 +8,7 @@ pub mod explorer;
 pub mod fileops;
 pub mod imageview;
 pub mod installer;
+pub mod run;
 pub mod settings_app;
 pub mod taskmgr;
 pub mod terminal;
@@ -37,6 +38,8 @@ pub enum AppId {
     Editor,
     ImageViewer,
     Installer,
+    /// The Run dialog (Win+R).
+    Run,
 }
 
 pub const ALL_APPS: &[AppId] = &[
@@ -67,6 +70,7 @@ impl AppId {
             AppId::Browser => "browser",
             AppId::ImageViewer => "images",
             AppId::Installer => "installer",
+            AppId::Run => "run",
         }
     }
     pub fn from_key(k: &str) -> Option<AppId> {
@@ -74,7 +78,7 @@ impl AppId {
     }
     pub fn name(self) -> &'static str {
         match self {
-            AppId::Explorer => "File Explorer",
+            AppId::Explorer => "Files",
             AppId::Settings => "Settings",
             AppId::TaskManager => "Task Manager",
             AppId::Watchdog => "Watchdog",
@@ -85,6 +89,7 @@ impl AppId {
             AppId::Browser => "Browser",
             AppId::ImageViewer => "Image Viewer",
             AppId::Installer => "Install GH.OS.T",
+            AppId::Run => "Run",
         }
     }
     pub fn icon(self) -> Icon {
@@ -100,11 +105,12 @@ impl AppId {
             AppId::Browser => Icon::Globe,
             AppId::ImageViewer => Icon::Image,
             AppId::Installer => Icon::Disk,
+            AppId::Run => Icon::Forward,
         }
     }
     pub fn keywords(self) -> &'static str {
         match self {
-            AppId::Explorer => "files folders browse documents this pc",
+            AppId::Explorer => "files file explorer folders browse documents this pc",
             AppId::Settings => "preferences options control panel configure",
             AppId::TaskManager => "processes performance memory drivers devices",
             AppId::Watchdog => "antivirus security scan quarantine malware",
@@ -115,6 +121,7 @@ impl AppId {
             AppId::Browser => "web internet browser tor search www http",
             AppId::ImageViewer => "photos pictures images",
             AppId::Installer => "install setup installer disk",
+            AppId::Run => "run command open program",
         }
     }
 }
@@ -138,6 +145,7 @@ pub fn create(id: AppId, arg: Option<String>, sys: &mut Sys) -> Box<dyn App> {
         AppId::Browser => Box::new(browser::Browser::new(arg)),
         AppId::ImageViewer => Box::new(imageview::ImageViewer::new(arg, sys)),
         AppId::Installer => Box::new(installer::Installer::new(sys)),
+        AppId::Run => Box::new(run::Run::new()),
     }
 }
 
@@ -243,6 +251,8 @@ pub enum AskThen {
     Rename(String),
     NewFolder(String),
     NewFile(String),
+    /// "YYYY-MM-DD HH:MM" local date and time to set the clock to.
+    SetTime,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

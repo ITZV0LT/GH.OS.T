@@ -145,6 +145,11 @@ fn vgrad(cv: &mut Canvas, top: Color, bottom: Color) {
     }
 }
 
+/// The Spectral background without the GH.OS.T title (the lock screen's background).
+pub fn render_plain_spectral(cv: &mut Canvas, accent: Color) {
+    spectral(cv, accent, false);
+}
+
 /// Render wallpaper `index` (see NAMES) using the given accent.
 pub fn render(cv: &mut Canvas, index: usize, accent: Color) {
     let (w, h) = (cv.w as f32, cv.h as f32);
@@ -214,8 +219,16 @@ pub fn render(cv: &mut Canvas, index: usize, accent: Color) {
         5 => {
             vgrad(cv, blend(0x07090D, accent, 22), blend(0x07090D, accent, 8));
         }
-        _ => {
-            // Spectral (default): deep blue-black, cyan/violet glows, star dust, ghost haze
+        _ => spectral(cv, accent, true),
+    }
+}
+
+/// Spectral (default): deep blue-black, cyan/violet glows, star dust, light streaks and (on the
+/// desktop) the name in big letters.
+fn spectral(cv: &mut Canvas, accent: Color, with_title: bool) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    {
+        {
             vgrad(cv, 0x081019, 0x03050A);
             glow(cv, w * 0.18, h * 0.22, w * 0.2, accent, 0.55);
             glow(cv, w * 0.82, h * 0.78, w * 0.22, 0x5B3CFF, 0.45);
@@ -239,7 +252,9 @@ pub fn render(cv: &mut Canvas, index: usize, accent: Color) {
                 cv.line(x0, y0, x0 + len, y0 + len * 0.35, 1.0, blend(0x081019, accent, 70));
                 drawn += 1;
             }
-            title(cv, accent);
+            if with_title {
+                title(cv, accent);
+            }
         }
     }
 }

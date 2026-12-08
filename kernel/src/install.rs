@@ -366,7 +366,7 @@ pub const STEPS: &[&str] = &[
 ];
 
 fn clock() -> (u32, u32, u32, u32, u32, u32) {
-    let t = crate::drivers::rtc::now(0);
+    let t = crate::drivers::rtc::now(crate::tz::display_offset());
     (t.year as u32, t.month, t.day, t.hour, t.minute, t.second)
 }
 

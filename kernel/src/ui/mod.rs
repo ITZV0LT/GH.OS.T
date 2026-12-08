@@ -199,6 +199,12 @@ pub struct Desktop {
     cpu_sample: (u64, u64),
     alt_tab_down: bool,
     lock: Option<lock::Lock>,
+    /// The lock screen's background (Spectral without the title), drawn when it's needed.
+    lock_wall: Option<Canvas>,
+    time_sync_ms: u64,
+    battery_seen: Option<(u8, bool, Option<bool>)>,
+    /// Uptime when the hardware report was last written (0 = not yet).
+    hw_report_ms: u64,
     sub_x: f32,
     sub_y: f32,
     /// What is currently on screen (without the pointer), for damage detection.
@@ -235,7 +241,7 @@ pub struct Desktop {
 }
 
 fn single_instance(id: AppId) -> bool {
-    matches!(id, AppId::Settings | AppId::TaskManager | AppId::Watchdog | AppId::DiskManager | AppId::Installer)
+    matches!(id, AppId::Settings | AppId::TaskManager | AppId::Watchdog | AppId::DiskManager | AppId::Installer | AppId::Run)
 }
 
 impl Desktop {
@@ -285,6 +291,10 @@ impl Desktop {
             cpu_sample: (crate::arch::rdtsc(), crate::interrupts::idle_tsc()),
             alt_tab_down: false,
             lock: None,
+            lock_wall: None,
+            time_sync_ms: 0,
+            battery_seen: None,
+            hw_report_ms: 0,
             sub_x: 0.0,
             sub_y: 0.0,
             front: {
@@ -425,6 +435,8 @@ impl Desktop {
         } else {
             (((wa.w - ww) / 2 - 120 + n * 32) % (wa.w - ww).max(1), (60 + n * 32) % (wa.h - wh).max(1))
         };
+        // Run sits in the bottom-left corner, like Windows
+        let (x, y) = if id == AppId::Run { (12, wa.h - wh - 12) } else { (x, y) };
         let mut win = Window { id: self.next_id, app, rect: Rect::new(x.max(0), y.max(0), ww, wh), minimized: false, restore: None, anim: None };
         if id == AppId::Installer {
             win.restore = Some(win.rect);
@@ -607,7 +619,7 @@ impl Desktop {
                 if k == "__reset__" {
                     settings::reset_all();
                 } else {
-                    settings::set(k, v);
+                    crate::tz::set_setting(k, v);
                 }
                 save_settings(&mut self.sys);
             }
@@ -780,6 +792,22 @@ impl Desktop {
                 crate::wifi::connect(&ssid, text, "");
                 self.flyout = Flyout::Network;
             }
+            AskThen::SetTime => match parse_datetime(text) {
+                Some((y, mo, d, h, mi, s)) => {
+                    let utc = rtc::local_to_utc(y, mo, d, h, mi, s);
+                    rtc::set_utc(utc);
+                    if settings::on("ntp") {
+                        // a time set by hand would be overwritten by the next sync
+                        settings::set("ntp", 0);
+                        save_settings(&mut self.sys);
+                        self.sys.notify("Clock set", "Set time automatically was turned off so your time stays.", Level::Success);
+                    } else {
+                        self.sys.notify("Clock set", &format!("{} {:02}:{:02}", format_date(&local_time()), h, mi), Level::Success);
+                    }
+                    self.clock = self.clock_text();
+                }
+                None => self.sys.notify("Couldn't read that date", "Type it like 2026-12-07 18:30.", Level::Warning),
+            },
         }
         self.desk_cache = None;
     }
@@ -835,9 +863,10 @@ impl Desktop {
     /// Win+X style menu on the Home button.
     fn power_user_menu(&self) -> Vec<MenuItem> {
         alloc::vec![
-            MenuItem::new("File Explorer", Action::Open(AppId::Explorer, None)).icon(Icon::Folder).hint("Win+E"),
-            MenuItem::new("Settings", Action::Open(AppId::Settings, None)).icon(Icon::Gear).hint("Win+I"),
-            MenuItem::new("Terminal", Action::Open(AppId::Terminal, None)).icon(Icon::Terminal).hint("Win+R"),
+            MenuItem::new("Files", Action::Open(AppId::Explorer, None)).icon(Icon::Folder).hint("Win+F"),
+            MenuItem::new("Settings", Action::Open(AppId::Settings, None)).icon(Icon::Gear).hint("Win+S"),
+            MenuItem::new("Terminal", Action::Open(AppId::Terminal, None)).icon(Icon::Terminal).hint("Win+T"),
+            MenuItem::new("Run", Action::Open(AppId::Run, None)).icon(Icon::Forward).hint("Win+R"),
             MenuItem::new("Task Manager", Action::Open(AppId::TaskManager, None)).icon(Icon::Chart).hint("Ctrl+Shift+Esc"),
             MenuItem::new("Disk Manager", Action::Open(AppId::DiskManager, None)).icon(Icon::Disk),
             MenuItem::new("Watchdog", Action::Open(AppId::Watchdog, None)).icon(Icon::Shield),
@@ -1640,11 +1669,12 @@ impl Desktop {
             self.super_pending = false;
             let top = self.focused().map(|i| self.windows[i].id);
             match k.key {
-                Key::Char('e') | Key::Char('E') => self.open(AppId::Explorer, None),
-                Key::Char('i') | Key::Char('I') => self.open(AppId::Settings, None),
+                Key::Char('e') | Key::Char('E') | Key::Char('f') | Key::Char('F') => self.open(AppId::Explorer, None),
+                Key::Char('i') | Key::Char('I') | Key::Char('s') | Key::Char('S') => self.open(AppId::Settings, None),
                 Key::Char('d') | Key::Char('D') => self.run_action(Action::ShowDesktop),
                 Key::Char('l') | Key::Char('L') => self.run_action(Action::Lock),
-                Key::Char('r') | Key::Char('R') | Key::Char('t') | Key::Char('T') => self.open(AppId::Terminal, None),
+                Key::Char('r') | Key::Char('R') => self.open(AppId::Run, None),
+                Key::Char('t') | Key::Char('T') => self.open(AppId::Terminal, None),
                 Key::Char('x') | Key::Char('X') => {
                     let items = self.power_user_menu();
                     self.open_menu(items);
@@ -1940,6 +1970,11 @@ impl Desktop {
             self.log_saved_total = crate::syslog::total();
             let _ = self.sys.vfs.write("/system/config/boot-log.txt", crate::syslog::text().as_bytes());
         }
+        // hardware report for the boot drive: once drivers have settled, then every minute
+        if (self.hw_report_ms == 0 && now > 8000) || (self.hw_report_ms != 0 && now - self.hw_report_ms > 60_000) {
+            self.hw_report_ms = now;
+            crate::hwreport::save(&mut self.sys);
+        }
         crate::tor::save_state(&mut self.sys.vfs);
         if let Some(text) = crate::wifi::take_known_text() {
             let _ = self.sys.vfs.write("/system/config/wifi.conf", text.as_bytes());
@@ -1969,6 +2004,15 @@ impl Desktop {
             if c != self.clock {
                 self.clock = c;
                 self.dirty = true;
+            }
+            if now - self.time_sync_ms >= 1000 {
+                self.time_sync_ms = now;
+                crate::timesync::tick();
+                let b = crate::acpi::battery().map(|b| (b.percent, b.charging, crate::acpi::ac_online()));
+                if b != self.battery_seen {
+                    self.battery_seen = b;
+                    self.dirty = true;
+                }
             }
             let dur = settings::get("notif_duration") as u64 * 1000;
             let before = self.toasts.len();
@@ -2140,7 +2184,19 @@ impl Desktop {
         let tc = crate::arch::rdtsc();
         let region = self.region;
         self.back.set_limit(region);
-        self.back.copy_rect_from(&self.wall, region.unwrap_or(self.wall.bounds()));
+        if self.lock.is_some() {
+            if self.lock_wall.is_none() {
+                let mut c = Canvas::new(self.w, self.h);
+                let accent = settings::ACCENTS[settings::get("accent") as usize % settings::ACCENTS.len()].1;
+                wallpaper::render_plain_spectral(&mut c, accent);
+                self.lock_wall = Some(c);
+            }
+            let lw = self.lock_wall.as_ref().unwrap();
+            self.back.copy_rect_from(lw, region.unwrap_or(lw.bounds()));
+        } else {
+            self.lock_wall = None;
+            self.back.copy_rect_from(&self.wall, region.unwrap_or(self.wall.bounds()));
+        }
         self.prof_mark(0, tc);
         self.back.set_clip(self.back.bounds());
         if self.lock.is_some() {
@@ -2448,15 +2504,35 @@ impl Desktop {
             icons::draw(&mut me.back, icon, r.inset(item / 4 + 1), color);
             *rx -= 2;
         };
-        if settings::on("tray_watchdog") {
-            let c = if settings::on("wd_enabled") { th.ok } else { th.bad };
-            tray_icon(self, &mut rx, T_TRAY_WD, Icon::Shield, c);
-        }
-        if settings::on("tray_network") {
+        // Quick settings: network and battery share one button, like Windows 11
+        let battery = crate::acpi::battery();
+        if settings::on("tray_network") || battery.is_some() {
             let ns = crate::net::status();
             let net_color = if ns.online() { th.text } else { th.faint };
             let net_icon = if ns.wireless || (!ns.online() && crate::wifi::status().adapter.is_some()) { Icon::Wifi } else { Icon::Network };
-            tray_icon(self, &mut rx, T_TRAY_NET, net_icon, net_color);
+            let cell = item * 3 / 4;
+            let n = settings::on("tray_network") as i32 + battery.is_some() as i32;
+            let w = cell * n + 12;
+            rx -= w;
+            let r = Rect::new(rx, y, w, item);
+            self.hits.add(r, T_TRAY_NET);
+            if self.hover == Some(T_TRAY_NET) || self.flyout == Flyout::Network {
+                self.back.round_rect(r, 6, th.hover, 255);
+            }
+            let mut cx = r.x + 6;
+            let isz = item / 2;
+            if settings::on("tray_network") {
+                icons::draw(&mut self.back, net_icon, Rect::new(cx + (cell - isz) / 2, y + (item - isz) / 2, isz, isz), net_color);
+                cx += cell;
+            }
+            if let Some(b) = battery {
+                battery_glyph(&mut self.back, Rect::new(cx + (cell - isz) / 2, y + (item - isz) / 2, isz, isz), b.percent, b.charging || crate::acpi::ac_online() == Some(true), th);
+            }
+            rx -= 2;
+        }
+        if settings::on("tray_watchdog") {
+            let c = if settings::on("wd_enabled") { th.ok } else { th.bad };
+            tray_icon(self, &mut rx, T_TRAY_WD, Icon::Shield, c);
         }
         if settings::on("tray_memory") {
             let (used, total) = crate::heap::stats();
@@ -2477,11 +2553,9 @@ impl Desktop {
 
     fn draw_home(&mut self, th: &Theme) {
         let r = self.home_rect();
-        // The Home menu opens over the middle of the screen, where the wallpaper's bright title
-        // sits: back it with an extra layer so the title doesn't show through the glass.
-        if th.alpha < 255 {
-            self.back.round_rect(r, th.radius, th.surface, 200);
-        }
+        // The Home (start) menu is always fully solid, whatever the transparency setting.
+        let solid = Theme { alpha: 255, ..*th };
+        let th = &solid;
         widgets::panel(&mut self.back, th, r);
         self.hits.add(r, T_HOME_PANEL);
         let blink = self.sys.blink;
@@ -2630,9 +2704,10 @@ impl Desktop {
         let wired: Vec<crate::net::Status> = adapters.iter().filter(|a| !a.wireless).cloned().collect();
         let ws = crate::wifi::status();
         let nets: Vec<crate::wifi::Network> = crate::wifi::networks().into_iter().take(8).collect();
-        let unsupported: Vec<(String, String)> = if ws.adapter.is_none() { crate::drivers::wifi::adapters().into_iter().map(|a| (a.name.clone(), a.status())).collect() } else { Vec::new() };
+        let unsupported: Vec<(String, String)> = if ws.adapter.is_none() { crate::drivers::wifi::adapters().into_iter().map(|a| (format!("{} ({:04X}:{:04X})", a.name, a.dev.vendor, a.dev.device), a.status())).collect() } else { Vec::new() };
         let wifi_rows = if ws.adapter.is_some() { nets.len().max(1) as i32 } else { 0 };
-        let h = 138 + wired.len() as i32 * 64 + if ws.adapter.is_some() { 44 + wifi_rows * 48 } else { 0 } + unsupported.len() as i32 * 64 + if wired.is_empty() && ws.adapter.is_none() && unsupported.is_empty() { 30 } else { 0 };
+        let battery = crate::acpi::battery();
+        let h = 138 + if battery.is_some() { 84 } else { 0 } + wired.len() as i32 * 64 + if ws.adapter.is_some() { 44 + wifi_rows * 48 } else { 0 } + unsupported.len() as i32 * 64 + if wired.is_empty() && ws.adapter.is_none() && unsupported.is_empty() { 30 } else { 0 };
         let r = self.flyout_rect(400, h);
         widgets::panel(&mut self.back, th, r);
         self.hits.add(r, T_FLYOUT);
@@ -2711,6 +2786,27 @@ impl Desktop {
         }
         if wired.is_empty() && ws.adapter.is_none() && unsupported.is_empty() {
             font::draw(&mut self.back, r.x + 20, y, "No network adapters were found.", th.dim, Style::Body);
+        }
+        if let Some(bat) = battery {
+            let plugged = crate::acpi::ac_online() == Some(true) || bat.charging;
+            let card = Rect::new(r.x + 12, r.bottom() - 48 - 80, r.w - 24, 70);
+            self.back.round_rect(card, 8, th.surface2, 255);
+            battery_glyph(&mut self.back, Rect::new(card.x + 12, card.y + 12, 34, 34), bat.percent, plugged, th);
+            font::draw(&mut self.back, card.x + 56, card.y + 10, &format!("{}%", bat.percent), th.text, Style::Title);
+            let left = bat.minutes.filter(|&m| m > 0 && m < 24 * 60).map(|m| if m >= 60 { format!("{} h {:02} min", m / 60, m % 60) } else { format!("{m} min") });
+            let state = match (bat.charging, plugged, left) {
+                (true, _, Some(l)) => format!("Charging, {l} until full"),
+                (true, _, None) => "Charging".into(),
+                (false, true, _) => "Plugged in".into(),
+                (false, false, Some(l)) => format!("On battery, about {l} left"),
+                (false, false, None) => "On battery".into(),
+            };
+            font::draw_fit(&mut self.back, card.x + 56, card.y + 40, &state, th.dim, Style::Body, card.w - 68);
+            let bar = Rect::new(card.x + 12, card.bottom() - 10, card.w - 24, 4);
+            self.back.round_rect(bar, 2, th.hover, 255);
+            let fill = bar.w * bat.percent.min(100) as i32 / 100;
+            let col = if bat.percent <= 15 && !plugged { th.bad } else { th.accent };
+            self.back.round_rect(Rect::new(bar.x, bar.y, fill.max(4), bar.h), 2, col, 255);
         }
         let b = Rect::new(r.x + 12, r.bottom() - 48, r.w - 24, 36);
         self.hits.add(b, T_NET_SETTINGS);
@@ -2878,7 +2974,7 @@ pub fn notify_later(title: &str, body: &str, level: Level) {
 
 pub fn short_name(id: AppId) -> String {
     match id {
-        AppId::Explorer => "Explorer".into(),
+        AppId::Explorer => "Files".into(),
         AppId::TaskManager => "Tasks".into(),
         AppId::DiskManager => "Disks".into(),
         AppId::ArchiveManager => "Archives".into(),
@@ -2892,6 +2988,43 @@ pub fn short_name(id: AppId) -> String {
 pub fn local_time() -> rtc::DateTime {
     let off = crate::tz::display_offset();
     rtc::now(off)
+}
+
+/// A battery outline filled to `percent`, with a lightning bolt while plugged in.
+fn battery_glyph(cv: &mut Canvas, r: Rect, percent: u8, plugged: bool, th: &Theme) {
+    let s = r.w.min(r.h);
+    let bh = (s * 11 / 20).max(8);
+    let body = Rect::new(r.x, r.y + (r.h - bh) / 2, s - s / 8, bh);
+    let c = th.text;
+    cv.round_stroke(body, (s / 8).max(2), c, 255);
+    cv.fill(Rect::new(body.right(), body.y + bh / 3, (s / 10).max(2), bh / 3 + 1), c);
+    let inner = body.inset((s / 10).max(2));
+    let fill = inner.w * percent.min(100) as i32 / 100;
+    let col = if percent <= 15 && !plugged { th.bad } else if plugged { th.ok } else { c };
+    cv.round_rect(Rect::new(inner.x, inner.y, fill.max(1), inner.h), 1, col, 255);
+    if plugged {
+        let (x, y, w, h) = (body.x as f32, body.y as f32, body.w as f32, body.h as f32);
+        let lw = (s as f32 / 12.0).max(1.4);
+        cv.line(x + w * 0.58, y + h * 0.08, x + w * 0.38, y + h * 0.55, lw, th.surface);
+        cv.line(x + w * 0.38, y + h * 0.55, x + w * 0.62, y + h * 0.45, lw, th.surface);
+        cv.line(x + w * 0.62, y + h * 0.45, x + w * 0.42, y + h * 0.92, lw, th.surface);
+    }
+}
+
+/// "2026-12-07 18:30" (seconds optional) -> (year, month, day, hour, minute, second).
+fn parse_datetime(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
+    let s = s.trim().replace('T', " ");
+    let (date, time) = s.split_once(' ')?;
+    let d: Vec<&str> = date.split(['-', '/', '.']).collect();
+    let t: Vec<&str> = time.trim().split(':').collect();
+    if d.len() != 3 || t.len() < 2 {
+        return None;
+    }
+    let (y, mo, da) = (d[0].parse::<i64>().ok()?, d[1].parse::<u32>().ok()?, d[2].parse::<u32>().ok()?);
+    let (h, mi) = (t[0].parse::<u32>().ok()?, t[1].parse::<u32>().ok()?);
+    let se = t.get(2).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let ok = (1980..=2099).contains(&y) && (1..=12).contains(&mo) && (1..=31).contains(&da) && h < 24 && mi < 60 && se < 60;
+    ok.then_some((y, mo, da, h, mi, se))
 }
 
 pub fn format_date(t: &rtc::DateTime) -> String {

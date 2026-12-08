@@ -10,6 +10,8 @@
 pub mod ahci;
 pub mod display;
 pub mod e1000;
+pub mod hid;
+pub mod i2c_hid;
 pub mod iwlwifi;
 pub mod nvme;
 pub mod pci;
@@ -41,6 +43,8 @@ pub enum Kind {
     Filesystem,
     Format,
     Security,
+    /// ACPI, battery, power.
+    Power,
 }
 
 impl Kind {
@@ -56,6 +60,7 @@ impl Kind {
             Kind::Filesystem => "Filesystem",
             Kind::Format => "Format",
             Kind::Security => "Security",
+            Kind::Power => "Power",
         }
     }
 }
@@ -121,10 +126,12 @@ fn builtin_drivers() -> Vec<Box<dyn Driver>> {
     alloc::vec![
         Box::new(serial_uart::SerialUart),
         Box::new(pci::PciBus::default()),
+        Box::new(crate::acpi::AcpiDriver::default()),
         Box::new(display::GopDisplay),
         Box::new(rtc::CmosRtc),
         Box::new(ps2::Ps2Keyboard::default()),
         Box::new(ps2::Ps2Mouse::default()),
+        Box::new(i2c_hid::I2cHid::default()),
         Box::new(vmmouse::VmMouse::default()),
         Box::new(ahci::Ahci::default()),
         Box::new(nvme::Nvme::default()),

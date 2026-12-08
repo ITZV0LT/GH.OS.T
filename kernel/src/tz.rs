@@ -161,19 +161,25 @@ pub fn zone() -> &'static Zone {
     &ZONES[(settings::get("timezone").max(0) as usize).min(ZONES.len() - 1)]
 }
 
-/// Minutes to add to the hardware clock to get local time.
+/// Minutes to add to UTC to get local time (the time zone, with daylight saving).
 pub fn display_offset() -> i64 {
-    if settings::on("rtc_local") {
-        return 0;
-    }
     offset_at(zone(), rtc::epoch_now()) as i64
 }
 
-/// "UTC-04:00 (daylight time)" style description of the current offset.
-pub fn current_label() -> String {
-    if settings::on("rtc_local") {
-        return format!("{}; hardware clock in local time", short(zone().name));
+/// Change a setting from the UI. Changing the time zone (or how the hardware clock keeps time)
+/// keeps the real time the same and rewrites the hardware clock, like Windows.
+pub fn set_setting(key: &str, v: i32) {
+    if key == "timezone" || key == "rtc_local" {
+        let utc = rtc::epoch_now();
+        settings::set(key, v);
+        rtc::set_utc(utc);
+    } else {
+        settings::set(key, v);
     }
+}
+
+/// "UTC-04:00, daylight saving" style description of the current offset.
+pub fn current_label() -> String {
     let z = zone();
     let off = offset_at(z, rtc::epoch_now());
     let sign = if off < 0 { '-' } else { '+' };

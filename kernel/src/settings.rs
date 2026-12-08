@@ -59,7 +59,7 @@ pub const CATEGORIES: &[(Cat, &str, crate::gfx::icons::Icon)] = {
         (Cat::Notifications, "Notifications", Bell),
         (Cat::Input, "Mouse & Keyboard", Mouse),
         (Cat::Storage, "Storage & Auto-mount", Disk),
-        (Cat::Files, "Files & Explorer", Folder),
+        (Cat::Files, "Files", Folder),
         (Cat::Archives, "Archives", Archive),
         (Cat::Network, "Network & Internet", Wifi),
         (Cat::Watchdog, "Watchdog & Security", Shield),
@@ -101,7 +101,7 @@ use Kind::{Choice as C, Toggle as T};
 
 pub static DEFS: &[Def] = &[
     // ---------------------------------------------------------------- System
-    d!("startup_app", System, "Startup", "Open at startup", "App launched automatically after boot.", C(&["Nothing", "File Explorer", "Terminal", "Task Manager", "Settings"]), 0, true),
+    d!("startup_app", System, "Startup", "Open at startup", "App launched automatically after boot.", C(&["Nothing", "Files", "Terminal", "Task Manager", "Settings"]), 0, true),
     d!("boot_welcome", System, "Startup", "Welcome notification", "Show a greeting when the desktop is ready.", T, ON, true),
     d!("boot_splash", System, "Startup", "Boot splash", "Show the GH.OS.T logo while starting.", T, ON, true),
     d!("multitask_snap", System, "Multitasking", "Snap windows", "Drag a window to a screen edge to tile it.", T, ON, true),
@@ -159,7 +159,7 @@ pub static DEFS: &[Def] = &[
     d!("scroll_invert", Input, "Mouse", "Reverse scrolling", "", T, OFF, true),
     d!("scroll_lines", Input, "Mouse", "Scroll amount", "Lines per wheel notch.", sl(1, 10, 1, " lines"), 3, true),
     d!("double_click", Input, "Mouse", "Double-click speed", "", sl(200, 800, 50, " ms"), 450, true),
-    d!("touchpad", Input, "Touchpad", "Touchpad gestures", "Synaptics and ELAN touchpads. Off = basic mouse mode (after a restart).", T, ON, true),
+    d!("touchpad", Input, "Touchpad", "Touchpad gestures", "I2C precision touchpads and Synaptics / ELAN PS/2 touchpads. Off = basic mouse mode (after a restart).", T, ON, true),
     d!("touchpad_speed", Input, "Touchpad", "Touchpad speed", "", sl(1, 20, 1, ""), 10, true),
     d!("touchpad_tap", Input, "Touchpad", "Tap to click", "Tap twice and drag to move things.", T, ON, true),
     d!("touchpad_tap2", Input, "Touchpad", "Tap with two fingers to right-click", "", T, ON, true),
@@ -236,7 +236,7 @@ pub static DEFS: &[Def] = &[
     d!("wd_log_days", Watchdog, "Logs", "Keep event log", "", sl(1, 365, 1, " days"), 30, true),
     // ---------------------------------------------------------------- Privacy
     d!("recent_files", Privacy, "History", "Remember recent files", "", T, ON, true),
-    d!("term_history_keep", Privacy, "History", "Keep terminal history", "", T, ON, true),
+    d!("term_history_keep", Privacy, "History", "Keep terminal history", "", T, OFF, true),
     d!("telemetry", Privacy, "Data", "Telemetry", "GH.OS.T never sends data anywhere. This cannot be turned on.", C(&["Off (always)"]), 0, true),
     d!("crash_logs", Privacy, "Data", "Save crash logs locally", "", T, ON, false),
     d!("lock_screen", Privacy, "Lock", "Lock screen on wake", "", T, OFF, false),
@@ -245,7 +245,7 @@ pub static DEFS: &[Def] = &[
     d!("rtc_local", DateTime, "Time zone", "Hardware clock uses local time", "On for PCs that also run Windows.", T, ON, true),
     d!("date_format", DateTime, "Format", "Date format", "", C(&["2026-11-27", "27/11/2026", "11/27/2026", "Nov 27, 2026"]), 0, true),
     d!("show_weekday", DateTime, "Format", "Show weekday", "", T, OFF, true),
-    d!("ntp", DateTime, "Sync", "Sync time from the internet", "", T, ON, false),
+    d!("ntp", DateTime, "Time", "Set time automatically", "Syncs the clock with an internet time server whenever you're online.", T, ON, true),
     // ---------------------------------------------------------------- Accessibility
     d!("high_contrast", Accessibility, "Vision", "High contrast", "Pure black surfaces, white text, solid borders.", T, OFF, true),
     d!("focus_ring", Accessibility, "Vision", "Strong focus outline", "Thick outline around the active window.", T, OFF, true),

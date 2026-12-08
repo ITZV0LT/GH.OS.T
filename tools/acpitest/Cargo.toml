@@ -1,0 +1,9 @@
+[package]
+name = "acpitest"
+version = "0.1.0"
+edition = "2024"
+description = "Runs GH.OS.T's ACPI code (libs/acpi + kernel/src/acpi/devices.rs) against a real DSDT on the host."
+
+[dependencies]
+acpi = { path = "../../libs/acpi" }
+log = "0.4"

@@ -10,6 +10,7 @@ extern crate alloc;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+mod acpi;
 mod apps;
 mod arch;
 mod bootmedia;
@@ -20,6 +21,7 @@ mod formats;
 mod fs;
 mod gfx;
 mod heap;
+mod hwreport;
 mod input;
 mod interrupts;
 mod net;
@@ -32,6 +34,7 @@ mod setup;
 mod storage;
 mod syslog;
 mod time;
+mod timesync;
 mod tz;
 mod update;
 mod ui;
@@ -135,6 +138,14 @@ fn main() -> Status {
     let firmware = uefi::system::firmware_vendor().to_string();
     let uefi_rev = alloc::format!("{}", uefi::system::uefi_revision());
 
+    // ACPI tables (for touchpads and the battery), found through the UEFI configuration table
+    uefi::system::with_config_table(|t| {
+        let e = t.iter().find(|e| e.guid == uefi::table::cfg::ConfigTableEntry::ACPI2_GUID).or_else(|| t.iter().find(|e| e.guid == uefi::table::cfg::ConfigTableEntry::ACPI_GUID));
+        if let Some(e) = e {
+            acpi::set_rsdp(e.address as usize);
+        }
+    });
+
     // Leave the firmware behind. From here on we own the machine.
     let mmap = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
     arch::cli();
@@ -205,6 +216,9 @@ fn main() -> Status {
             registry.stop(i, true);
         }
     }
+    // ACPI needs the boot drive mounted (it leaves a marker there while it starts)
+    let acpi_running = registry.find("acpi").is_some_and(|i| matches!(registry.entries[i].state, drivers::State::Running));
+    let acpi_note = if !safe && acpi_running { acpi::boot(&mut vfs) } else { None };
     setup::write_driver_manifests(&mut vfs, &registry);
 
     let sys = apps::Sys {
@@ -239,6 +253,9 @@ fn main() -> Status {
         4 => desktop.open(apps::AppId::Settings, None),
         _ => {}
     }
+    if let Some(note) = acpi_note {
+        desktop.sys.notify("ACPI was skipped", &note, apps::Level::Warning);
+    }
     if persistent && settings::on("notif_storage") {
         desktop.sys.notify("Saving to your USB stick", "Your home folder and settings are stored in \\GHOST on the boot drive.", apps::Level::Success);
     }
@@ -248,7 +265,7 @@ fn main() -> Status {
     if settings::on("boot_welcome") && mode != bootmedia::Mode::Install {
         desktop.sys.notify(
             "Welcome to GH.OS.T",
-            "Press the ghost button or the Super key for Home. Try Downloads in File Explorer to see Watchdog in action.",
+            "Press the ghost button or the Super key for Home. Try Downloads in Files to see Watchdog in action.",
             apps::Level::Info,
         );
     }

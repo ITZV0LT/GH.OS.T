@@ -16,6 +16,8 @@ use alloc::vec::Vec;
 const T_SEARCH: u32 = 1;
 const T_RESET: u32 = 2;
 const T_CHECK: u32 = 3;
+const T_SYNC: u32 = 4;
+const T_SETTIME: u32 = 5;
 const T_CAT: u32 = 10;
 const T_DRV: u32 = 300;
 const T_SET: u32 = 1000;
@@ -168,7 +170,7 @@ impl SettingsApp {
                     None => rows.push(("Ethernet".into(), "No supported adapter found".into())),
                 }
                 Self::info_card(cv, th, x, y, w, "Ethernet", &rows);
-                let wifi: Vec<(String, String)> = crate::drivers::wifi::adapters().into_iter().map(|a| (a.name.clone(), a.status())).collect();
+                let wifi: Vec<(String, String)> = crate::drivers::wifi::adapters().into_iter().map(|a| (a.name.clone(), format!("{} (PCI ID {:04X}:{:04X})", a.status(), a.dev.vendor, a.dev.device))).collect();
                 let wifi = if wifi.is_empty() { alloc::vec![("Wi-Fi".into(), "No wireless adapter found".into())] } else { wifi };
                 Self::info_card(cv, th, x, y, w, "Wi-Fi", &wifi);
             }
@@ -204,6 +206,23 @@ impl SettingsApp {
                     rows.push((format!("Mounted at {}", m.point), format!("{} ({}, {})", m.label, m.fs.fs_type(), if m.fs.read_only() { "ro" } else { "rw" })));
                 }
                 Self::info_card(cv, th, x, y, w, "Controllers and volumes", &rows);
+            }
+            Cat::DateTime => {
+                let t = crate::ui::local_time();
+                let rows = alloc::vec![
+                    ("Date".into(), crate::ui::format_date(&t)),
+                    ("Time".into(), format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)),
+                    ("Time zone".into(), format!("{} ({})", crate::tz::short(crate::tz::zone().name), crate::tz::current_label())),
+                    ("Internet time".into(), crate::timesync::status()),
+                ];
+                Self::info_card(cv, th, x, y, w, "Date and time", &rows);
+                let b1 = Rect::new(x, *y, 210, 36);
+                self.hits.add(b1, T_SETTIME);
+                widgets::button(cv, th, b1, "Set date and time...", true, self.hover == Some(T_SETTIME));
+                let b2 = Rect::new(x + 222, *y, 130, 36);
+                self.hits.add(b2, T_SYNC);
+                widgets::button(cv, th, b2, "Sync now", false, self.hover == Some(T_SYNC));
+                *y += 54;
             }
             Cat::Watchdog => {
                 let st = crate::watchdog::STATS.lock();
@@ -440,6 +459,20 @@ impl App for SettingsApp {
                 self.search_focus = tag == T_SEARCH;
                 match tag {
                     T_CHECK => sys.actions.push(Action::CheckUpdates(true)),
+                    T_SYNC => match crate::timesync::sync() {
+                        Ok(d) => sys.notify("Clock synced", &if d.abs() <= 1 { "Your clock was already right.".to_string() } else { format!("Your clock was off by {} s.", d.abs()) }, crate::apps::Level::Success),
+                        Err(e) => sys.notify("Couldn't sync the clock", &e, crate::apps::Level::Warning),
+                    },
+                    T_SETTIME => {
+                        let t = crate::ui::local_time();
+                        sys.actions.push(Action::Ask {
+                            title: "Set the date and time".into(),
+                            body: "Type the date and time (year-month-day hour:minute):".into(),
+                            initial: format!("{}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute),
+                            ok: "Set".into(),
+                            then: crate::apps::AskThen::SetTime,
+                        });
+                    }
                     T_RESET => sys.actions.push(Action::Prompt {
                         title: "Reset all settings?".into(),
                         body: "Every setting returns to its default value.".into(),
@@ -461,7 +494,7 @@ impl App for SettingsApp {
                         let d = &DEFS[i];
                         let v = settings::get(d.key);
                         match (part, &d.kind) {
-                            (0, Kind::Toggle) => settings::set(d.key, (v == 0) as i32),
+                            (0, Kind::Toggle) => crate::tz::set_setting(d.key, (v == 0) as i32),
                             (0, Kind::Choice(opts)) => {
                                 // Dropdown with every option; the current one is checked.
                                 let items = opts
@@ -471,8 +504,8 @@ impl App for SettingsApp {
                                     .collect();
                                 sys.actions.push(Action::ContextMenu(items));
                             }
-                            (1, Kind::Choice(_)) => settings::set(d.key, v - 1),
-                            (2, Kind::Choice(_)) => settings::set(d.key, if right { v - 1 } else { v + 1 }),
+                            (1, Kind::Choice(_)) => crate::tz::set_setting(d.key, v - 1),
+                            (2, Kind::Choice(_)) => crate::tz::set_setting(d.key, if right { v - 1 } else { v + 1 }),
                             (3, Kind::Slider { .. }) => {
                                 let track = Rect::new(rect.x + 8, rect.y, rect.w - 16, rect.h);
                                 self.set_slider(i, track, x);

@@ -19,8 +19,13 @@ pub enum Driver {
 
 pub type Shared = Arc<Mutex<Driver>>;
 
+/// FAT and exFAT store local time; GH.OS.T works in UTC.
+fn local_to_utc(t: u64) -> u64 {
+    if t == 0 { 0 } else { (t as i64 - crate::tz::display_offset() * 60).max(0) as u64 }
+}
+
 fn fat_clock() -> (u32, u32, u32, u32, u32, u32) {
-    let t = crate::drivers::rtc::now(0);
+    let t = crate::drivers::rtc::now(crate::tz::display_offset());
     (t.year as u32, t.month, t.day, t.hour, t.minute, t.second)
 }
 
@@ -106,8 +111,8 @@ impl FileSystem for DiskMount {
         let p = self.p(path);
         let mut d = self.fs.lock();
         let out: Vec<DirEntry> = match &mut *d {
-            Driver::Fat(f) => f.list(&p).map_err(err)?.into_iter().map(|e| DirEntry { name: e.name, is_dir: e.is_dir, size: e.size as u64, modified: e.mtime }).collect(),
-            Driver::ExFat(x) => x.list(&p).map_err(err)?.into_iter().map(|e| DirEntry { name: e.name, is_dir: e.is_dir, size: e.size, modified: e.mtime }).collect(),
+            Driver::Fat(f) => f.list(&p).map_err(err)?.into_iter().map(|e| DirEntry { name: e.name, is_dir: e.is_dir, size: e.size as u64, modified: local_to_utc(e.mtime) }).collect(),
+            Driver::ExFat(x) => x.list(&p).map_err(err)?.into_iter().map(|e| DirEntry { name: e.name, is_dir: e.is_dir, size: e.size, modified: local_to_utc(e.mtime) }).collect(),
             Driver::Ext(x) => x.list(&p).map_err(err)?.into_iter().map(|e| DirEntry { name: e.name, is_dir: e.is_dir, size: e.size, modified: e.mtime }).collect(),
         };
         Ok(out)
@@ -117,8 +122,8 @@ impl FileSystem for DiskMount {
         let name = super::file_name(&p).to_string();
         let mut d = self.fs.lock();
         let (is_dir, size, modified) = match &mut *d {
-            Driver::Fat(f) => f.stat(&p).map(|e| (e.is_dir, e.size as u64, e.mtime)),
-            Driver::ExFat(x) => x.stat(&p).map(|e| (e.is_dir, e.size, e.mtime)),
+            Driver::Fat(f) => f.stat(&p).map(|e| (e.is_dir, e.size as u64, local_to_utc(e.mtime))),
+            Driver::ExFat(x) => x.stat(&p).map(|e| (e.is_dir, e.size, local_to_utc(e.mtime))),
             Driver::Ext(x) => x.stat(&p).map(|e| (e.is_dir, e.size, e.mtime)),
         }
         .map_err(err)?;

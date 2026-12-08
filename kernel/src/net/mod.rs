@@ -358,3 +358,34 @@ pub fn resolve(host: &str, timeout_ms: u64) -> Result<Ipv4Address, String> {
     });
     r.unwrap_or_else(|| Err("DNS lookup timed out".into()))
 }
+
+/// Send one UDP datagram to `addr:port` and wait (up to `timeout_ms`) for the first reply.
+pub fn udp_exchange(addr: Ipv4Address, port: u16, payload: &[u8], timeout_ms: u64) -> Result<Vec<u8>, String> {
+    use smoltcp::socket::udp;
+    let (h, id) = {
+        let mut nets = NETS.lock();
+        let i = primary(&nets).ok_or("no network adapter")?;
+        let n = &mut nets[i];
+        let rx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 4], alloc::vec![0u8; 2048]);
+        let tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 4], alloc::vec![0u8; 2048]);
+        let mut s = udp::Socket::new(rx, tx);
+        let mut b = [0u8; 2];
+        rng::fill(&mut b);
+        let local = 49152 + (u16::from_le_bytes(b) % 16000);
+        s.bind(local).map_err(|e| alloc::format!("UDP bind: {e:?}"))?;
+        s.send_slice(payload, (IpAddress::Ipv4(addr), port)).map_err(|e| alloc::format!("UDP send: {e:?}"))?;
+        (n.sockets.add(s), n.driver)
+    };
+    let r = wait_on(Some(id), timeout_ms, |n| {
+        let mut buf = [0u8; 2048];
+        match n.sockets.get_mut::<udp::Socket>(h).recv_slice(&mut buf) {
+            Ok((len, _)) => Some(buf[..len].to_vec()),
+            Err(_) => None,
+        }
+    });
+    let mut nets = NETS.lock();
+    if let Some(n) = nets.iter_mut().find(|n| n.driver == id) {
+        n.sockets.remove(h);
+    }
+    r.ok_or_else(|| String::from("no reply"))
+}

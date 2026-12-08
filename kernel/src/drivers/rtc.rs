@@ -1,4 +1,9 @@
 //! CMOS real-time clock. Read once at start; the wall clock then advances with the TSC.
+//!
+//! GH.OS.T keeps time in UTC, like Windows. The hardware clock holds either local time (the
+//! default, "Hardware clock uses local time", which is what Windows does on the same PC) or UTC;
+//! the time zone converts between the two and decides what's displayed. Setting the time by hand,
+//! syncing it from the internet, or changing the time zone rewrites the hardware clock.
 
 use super::{Driver, Kind, Manifest};
 use crate::arch::{inb, outb};
@@ -6,14 +11,99 @@ use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicI64, Ordering};
 
-/// Seconds since 1970-01-01 (as read from the RTC) at uptime 0.
-static BOOT_EPOCH: AtomicI64 = AtomicI64::new(0);
+/// The hardware clock's reading (seconds since 1970, in the clock's own zone) at uptime 0.
+static BOOT_RAW: AtomicI64 = AtomicI64::new(0);
 
 fn cmos(reg: u8) -> u8 {
     unsafe {
         outb(0x70, reg);
         inb(0x71)
     }
+}
+
+fn cmos_write(reg: u8, v: u8) {
+    unsafe {
+        outb(0x70, reg);
+        outb(0x71, v);
+    }
+}
+
+/// The hardware clock's reading at an uptime timestamp (ms).
+fn raw_at(uptime_ms: u64) -> i64 {
+    BOOT_RAW.load(Ordering::Relaxed) + (uptime_ms / 1000) as i64
+}
+
+/// How many seconds the hardware clock is ahead of UTC (its zone offset when it keeps local time).
+fn rtc_ahead(raw: i64) -> i64 {
+    if !crate::settings::on("rtc_local") {
+        return 0;
+    }
+    let z = crate::tz::zone();
+    let guess = raw - z.offset as i64 * 60;
+    crate::tz::offset_at(z, guess) as i64 * 60
+}
+
+/// UTC (seconds since 1970) at an uptime timestamp (ms).
+pub fn utc_at(uptime_ms: u64) -> i64 {
+    let raw = raw_at(uptime_ms);
+    raw - rtc_ahead(raw)
+}
+
+/// Write a reading into the hardware clock (keeping its BCD / 12-hour format).
+fn write_raw(t: i64) {
+    let d = at_epoch(t);
+    let b = cmos(0x0B);
+    let binary = b & 0x04 != 0;
+    let enc = |v: u32| -> u8 { if binary { v as u8 } else { (((v / 10) << 4) | (v % 10)) as u8 } };
+    let hour = if b & 0x02 != 0 {
+        enc(d.hour)
+    } else {
+        let h12 = if d.hour % 12 == 0 { 12 } else { d.hour % 12 };
+        enc(h12) | if d.hour >= 12 { 0x80 } else { 0 }
+    };
+    // only touch the century byte if it really holds the century
+    let cent_raw = cmos(0x32);
+    let cent_val = if binary { cent_raw } else { (cent_raw & 0x0F) + (cent_raw >> 4) * 10 };
+    let has_century = (19..=21).contains(&cent_val);
+    for _ in 0..10_000 {
+        if cmos(0x0A) & 0x80 == 0 {
+            break;
+        }
+    }
+    cmos_write(0x0B, b | 0x80); // hold updates while writing
+    cmos_write(0x00, enc(d.second));
+    cmos_write(0x02, enc(d.minute));
+    cmos_write(0x04, hour);
+    cmos_write(0x06, enc(d.weekday + 1));
+    cmos_write(0x07, enc(d.day));
+    cmos_write(0x08, enc(d.month));
+    cmos_write(0x09, enc((d.year % 100) as u32));
+    if has_century {
+        cmos_write(0x32, enc((d.year / 100) as u32));
+    }
+    cmos_write(0x0B, b & !0x80);
+}
+
+/// Set the clock to `utc` (seconds since 1970). Writes the hardware clock in its own zone.
+pub fn set_utc(utc: i64) {
+    let raw = if crate::settings::on("rtc_local") { utc + crate::tz::offset_at(crate::tz::zone(), utc) as i64 * 60 } else { utc };
+    write_raw(raw);
+    BOOT_RAW.store(raw - (crate::time::uptime_ms() / 1000) as i64, Ordering::Relaxed);
+    crate::klog!("rtc: clock set to {} UTC", fmt_utc(utc));
+}
+
+/// "2026-12-07 23:41:05" for logs.
+pub fn fmt_utc(t: i64) -> String {
+    let d = at_epoch(t);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", d.year, d.month, d.day, d.hour, d.minute, d.second)
+}
+
+/// Seconds since 1970 for a local calendar date and time (in the current time zone).
+pub fn local_to_utc(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
+    let local = days_from_civil(year, month as i64, day as i64) * 86400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64;
+    let z = crate::tz::zone();
+    let guess = local - z.offset as i64 * 60;
+    local - crate::tz::offset_at(z, guess) as i64 * 60
 }
 
 fn read_raw() -> [u8; 7] {
@@ -92,9 +182,9 @@ pub struct DateTime {
     pub weekday: u32,
 }
 
-/// Seconds since 1970 per the hardware clock.
+/// Seconds since 1970, UTC.
 pub fn epoch_now() -> i64 {
-    BOOT_EPOCH.load(Ordering::Relaxed) + (crate::time::uptime_ms() / 1000) as i64
+    utc_at(crate::time::uptime_ms())
 }
 
 /// Calendar time of an epoch timestamp, shifted by `offset_min` minutes.
@@ -102,17 +192,17 @@ pub fn from_epoch(t: i64, offset_min: i64) -> DateTime {
     at_epoch(t + offset_min * 60)
 }
 
-/// Current wall-clock time, shifted by `offset_min` minutes.
+/// Current UTC time, shifted by `offset_min` minutes (pass tz::display_offset() for local time).
 pub fn now(offset_min: i64) -> DateTime {
     at(crate::time::uptime_ms(), offset_min)
 }
 
-/// Wall-clock time corresponding to an uptime timestamp (ms).
+/// Time at an uptime timestamp (ms): UTC shifted by `offset_min` minutes.
 pub fn at(uptime_ms: u64, offset_min: i64) -> DateTime {
-    at_epoch(BOOT_EPOCH.load(Ordering::Relaxed) + (uptime_ms / 1000) as i64 + offset_min * 60)
+    at_epoch(utc_at(uptime_ms) + offset_min * 60)
 }
 
-fn at_epoch(t: i64) -> DateTime {
+pub fn at_epoch(t: i64) -> DateTime {
     let days = t.div_euclid(86400);
     let secs = t.rem_euclid(86400);
     let (year, month, day) = civil_from_days(days);
@@ -146,12 +236,12 @@ impl Driver for CmosRtc {
         &MANIFEST
     }
     fn start(&mut self) -> Result<(), String> {
-        let epoch = read_epoch() - (crate::time::uptime_ms() / 1000) as i64;
-        BOOT_EPOCH.store(epoch, Ordering::Relaxed);
+        let raw = read_epoch() - (crate::time::uptime_ms() / 1000) as i64;
+        BOOT_RAW.store(raw, Ordering::Relaxed);
         Ok(())
     }
     fn details(&self) -> String {
-        let t = now(0);
-        format!("{:04}-{:02}-{:02} {:02}:{:02} (hardware)", t.year, t.month, t.day, t.hour, t.minute)
+        let t = at_epoch(raw_at(crate::time::uptime_ms()));
+        format!("{:04}-{:02}-{:02} {:02}:{:02} (hardware clock)", t.year, t.month, t.day, t.hour, t.minute)
     }
 }

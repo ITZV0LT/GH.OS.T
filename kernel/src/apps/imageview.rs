@@ -118,7 +118,7 @@ impl App for ImageViewer {
                 }
             }
         } else {
-            let msg = self.error.clone().unwrap_or_else(|| "Open an image from File Explorer.".into());
+            let msg = self.error.clone().unwrap_or_else(|| "Open an image from Files.".into());
             font::draw_center(cv, area.x, area.w, area.y + area.h / 2 - 20, &msg, th.dim, Style::Bold);
             let sup: Vec<&str> = image::DECODERS.iter().map(|d| d.1).collect();
             font::draw_center(cv, area.x, area.w, area.y + area.h / 2 + 10, &format!("Supported: {}", sup.join(", ")), th.faint, Style::Body);

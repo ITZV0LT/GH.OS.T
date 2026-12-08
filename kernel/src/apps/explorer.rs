@@ -1,4 +1,4 @@
-//! File Explorer: tabs, Quick access, eight view modes, sorting and grouping, multi-select with
+//! Files (the file explorer): tabs, Quick access, eight view modes, sorting and grouping, multi-select with
 //! rubber-band selection, drag and drop, thumbnails, preview / details panes and Properties.
 
 use super::{Action, App, AppCmd, AppId, AskThen, Clip, Level, Mouse, Sys, fileops};
@@ -1315,7 +1315,7 @@ impl App for Explorer {
     }
     fn title(&self) -> String {
         let p = &self.t().path;
-        if p == "/" { "This PC - File Explorer".into() } else { format!("{} - File Explorer", fs::file_name(p)) }
+        if p == "/" { "This PC - Files".into() } else { format!("{} - Files", fs::file_name(p)) }
     }
     fn default_size(&self) -> (i32, i32) {
         (1180, 720)

@@ -172,7 +172,7 @@ impl App for ArchiveManager {
             let mut y = r.y + 24;
             icons::draw(cv, Icon::Archive, Rect::new(x, y, 48, 48), th.accent);
             font::draw_fit(cv, x + 64, y + 4, "Archive Manager", th.text, Style::Title, w - 64);
-            font::draw_fit(cv, x + 64, y + 30, "Open an archive from File Explorer to browse or extract it.", th.dim, Style::Body, w - 64);
+            font::draw_fit(cv, x + 64, y + 30, "Open an archive from Files to browse or extract it.", th.dim, Style::Body, w - 64);
             y += 80;
             if let Some(e) = &self.error {
                 y += font::draw_wrapped(cv, x, y, e, th.warn, Style::Bold, w) + 14;
