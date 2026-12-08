@@ -23,6 +23,7 @@ pub mod rtl8188ee;
 pub mod rtw88;
 pub mod serial_uart;
 pub mod touchpad;
+pub mod virtio;
 pub mod vmmouse;
 pub mod wifi;
 pub mod xhci;
@@ -140,9 +141,11 @@ fn builtin_drivers() -> Vec<Box<dyn Driver>> {
         Box::new(vmmouse::VmMouse::default()),
         Box::new(ahci::Ahci::default()),
         Box::new(nvme::Nvme::default()),
+        Box::new(virtio::VirtioBlk::default()),
         Box::new(xhci::Xhci::default()),
         Box::new(hda::HdAudio::default()),
         Box::new(e1000::E1000::default()),
+        Box::new(virtio::VirtioNet::default()),
         Box::new(wifisim::WifiSim::default()),
         Box::new(iwlwifi::IwlWifi::default()),
         Box::new(rtw88::Rtw88::default()),

@@ -17,6 +17,7 @@ pub enum Bus {
     Sata,
     Nvme,
     Usb,
+    Virtio,
 }
 
 impl Bus {
@@ -25,6 +26,7 @@ impl Bus {
             Bus::Sata => "SATA",
             Bus::Nvme => "NVMe",
             Bus::Usb => "USB",
+            Bus::Virtio => "Virtio",
         }
     }
 }
