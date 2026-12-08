@@ -20,6 +20,7 @@ const T_SYNC: u32 = 4;
 const T_SETTIME: u32 = 5;
 const T_ISO: u32 = 6;
 const T_USB: u32 = 7;
+const T_TEST_SOUND: u32 = 8;
 const T_CAT: u32 = 10;
 const T_DRV: u32 = 300;
 const T_SET: u32 = 1000;
@@ -249,6 +250,24 @@ impl SettingsApp {
                 Self::info_card(cv, th, x, y, w, "Watchdog", &rows);
             }
             Cat::Drivers => self.draw_drivers(cv, th, x, y, w, sys),
+            Cat::Sound => {
+                let dev = crate::audio::device();
+                let rows = match &dev {
+                    Some(d) => alloc::vec![
+                        ("Sound card".into(), d.name.clone()),
+                        ("Playing through".into(), d.output.to_string()),
+                        ("Microphone".into(), if d.has_input { format!("available (level {}%)", crate::audio::mic_level()) } else { "none found".to_string() }),
+                    ],
+                    None => alloc::vec![("Sound card".into(), "No sound card was found (see Settings > Drivers)".to_string())],
+                };
+                Self::info_card(cv, th, x, y, w, "Sound", &rows);
+                if dev.is_some() {
+                    let b = Rect::new(x, *y, 190, 36);
+                    self.hits.add(b, T_TEST_SOUND);
+                    widgets::button(cv, th, b, "Play test sound", true, self.hover == Some(T_TEST_SOUND));
+                    *y += 50;
+                }
+            }
             Cat::Media => {
                 let chosen = crate::bootmaker::chosen();
                 let size = crate::bootmedia::payload().map(|p| crate::fs::human_size(p.len() as u64)).unwrap_or_else(|| "not available".into());
@@ -506,6 +525,9 @@ impl App for SettingsApp {
                         Ok(d) => sys.notify("Clock synced", &if d.abs() <= 1 { "Your clock was already right.".to_string() } else { format!("Your clock was off by {} s.", d.abs()) }, crate::apps::Level::Success),
                         Err(e) => sys.notify("Couldn't sync the clock", &e, crate::apps::Level::Warning),
                     },
+                    T_TEST_SOUND => {
+                        crate::audio::play(&crate::audio::sounds::clip(crate::audio::sounds::Sys::Startup));
+                    }
                     T_ISO => sys.actions.push(Action::Ask {
                         title: "Save a bootable ISO".into(),
                         body: "Save the ISO file as:".into(),

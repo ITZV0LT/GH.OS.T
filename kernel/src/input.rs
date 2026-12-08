@@ -21,6 +21,9 @@ pub enum Key {
     Super,
     /// The Super (Windows) key was released.
     SuperUp,
+    VolumeUp,
+    VolumeDown,
+    Mute,
     Other,
 }
 

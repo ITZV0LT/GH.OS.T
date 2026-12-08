@@ -49,6 +49,10 @@ pub enum Icon {
     Grid,
     Plus,
     Panes,
+    Speaker,
+    Mute,
+    Music,
+    Mic,
     More,
 }
 
@@ -404,6 +408,38 @@ fn render(cv: &mut Canvas, icon: Icon, r: Rect, c: Color) {
         Icon::Panes => {
             cv.round_stroke(rect(0.08, 0.14, 0.84, 0.72), (s * 0.06) as i32, c, 255);
             ln(cv, p(0.62, 0.14), p(0.62, 0.86));
+        }
+        Icon::Speaker | Icon::Mute => {
+            // body: a box and a cone
+            let pts = [p(0.1, 0.38), p(0.28, 0.38), p(0.5, 0.18), p(0.5, 0.82), p(0.28, 0.62), p(0.1, 0.62)];
+            for i in 0..pts.len() {
+                ln(cv, pts[i], pts[(i + 1) % pts.len()]);
+            }
+            if icon == Icon::Speaker {
+                let (cx, cy) = p(0.5, 0.5);
+                arc(cv, cx, cy, s * 0.17, -0.75, 0.75, lw, c);
+                arc(cv, cx, cy, s * 0.32, -0.85, 0.85, lw, c);
+            } else {
+                ln(cv, p(0.64, 0.36), p(0.9, 0.64));
+                ln(cv, p(0.9, 0.36), p(0.64, 0.64));
+            }
+        }
+        Icon::Music => {
+            let (h1x, h1y) = p(0.3, 0.76);
+            let (h2x, h2y) = p(0.74, 0.68);
+            cv.circle(h1x, h1y, s * 0.11, c, 255);
+            cv.circle(h2x, h2y, s * 0.11, c, 255);
+            ln(cv, p(0.39, 0.76), p(0.39, 0.2));
+            ln(cv, p(0.83, 0.68), p(0.83, 0.12));
+            ln(cv, p(0.39, 0.2), p(0.83, 0.12));
+            ln(cv, p(0.39, 0.3), p(0.83, 0.22));
+        }
+        Icon::Mic => {
+            cv.round_stroke(rect(0.36, 0.1, 0.28, 0.46), (s * 0.14) as i32, c, 255);
+            let (cx, cy) = p(0.5, 0.42);
+            arc(cv, cx, cy, s * 0.24, 0.0, 3.14, lw, c);
+            ln(cv, p(0.5, 0.66), p(0.5, 0.86));
+            ln(cv, p(0.34, 0.88), p(0.66, 0.88));
         }
         Icon::More => {
             for u in [0.22, 0.5, 0.78] {

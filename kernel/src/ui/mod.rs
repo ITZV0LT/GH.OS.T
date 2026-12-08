@@ -36,6 +36,8 @@ const DESKTOP_CONF: &str = "/system/config/desktop.conf";
 const T_HOME: u32 = 1;
 const T_TRAY_NET: u32 = 10;
 const T_NET_SETTINGS: u32 = 51;
+const T_VOL_MUTE: u32 = 52;
+const T_VOL_TRACK: u32 = 53;
 const T_WIFI_SCAN: u32 = 52;
 /// Wi-Fi network rows in the network flyout.
 const T_WIFI_ROW: u32 = 3000;
@@ -567,6 +569,7 @@ impl Desktop {
         match a {
             Action::Open(id, arg) => self.open(id, arg),
             Action::Notify { title, body, level } => {
+                crate::audio::sounds::play(if level == Level::Warning { crate::audio::sounds::Sys::Error } else { crate::audio::sounds::Sys::Notify });
                 // Everything goes to the notification center, even when banners are suppressed.
                 self.history.push_front(center::HistoryItem { title: title.clone(), body: body.clone(), level, ms: crate::time::uptime_ms() });
                 self.history.truncate(50);
@@ -1424,6 +1427,17 @@ impl Desktop {
                     self.open(AppId::Settings, Some("cat:Network & Internet".into()));
                     return;
                 }
+                Some((T_VOL_MUTE, _)) => {
+                    let m = !settings::on("sound_mute");
+                    settings::set("sound_mute", m as i32);
+                    save_settings(&mut self.sys);
+                    return;
+                }
+                Some((T_VOL_TRACK, tr)) => {
+                    let v = ((x - tr.x) * 100 / tr.w.max(1)).clamp(0, 100);
+                    self.set_volume(v);
+                    return;
+                }
                 Some((T_WIFI_SCAN, _)) => {
                     crate::wifi::scan();
                     return;
@@ -1608,8 +1622,24 @@ impl Desktop {
         }
     }
 
+    /// Set the master volume (0..=100), unmute, and tick so the new level can be heard.
+    fn set_volume(&mut self, v: i32) {
+        let v = v.clamp(0, 100);
+        settings::set("sound_volume", v);
+        settings::set("sound_mute", 0);
+        save_settings(&mut self.sys);
+        crate::audio::sounds::play(crate::audio::sounds::Sys::Volume);
+        self.dirty = true;
+    }
+
     fn on_wheel(&mut self, lines: i32) {
         let (x, y) = (self.mx, self.my);
+        // the wheel over the quick settings button (or its volume slider) changes the volume
+        if crate::audio::device().is_some() && matches!(self.hits.at(x, y), Some((T_TRAY_NET | T_VOL_TRACK | T_VOL_MUTE, _))) {
+            let v = settings::get("sound_volume") - lines.signum() * 2;
+            self.set_volume(v);
+            return;
+        }
         if let Some(m) = &mut self.menu {
             if m.contains(x, y) {
                 if m.wheel(x, y, lines) {
@@ -1631,6 +1661,17 @@ impl Desktop {
         if k.key == Key::F(3) {
             self.debug = !self.debug;
             return;
+        }
+        match k.key {
+            Key::VolumeUp => return self.set_volume(settings::get("sound_volume") + 4),
+            Key::VolumeDown => return self.set_volume(settings::get("sound_volume") - 4),
+            Key::Mute => {
+                let m = !settings::on("sound_mute");
+                settings::set("sound_mute", m as i32);
+                save_settings(&mut self.sys);
+                return;
+            }
+            _ => {}
         }
         if let Some(m) = &mut self.menu {
             match m.key(k.key) {
@@ -2536,7 +2577,8 @@ impl Desktop {
             let net_color = if ns.online() { th.text } else { th.faint };
             let net_icon = if ns.wireless || (!ns.online() && crate::wifi::status().adapter.is_some()) { Icon::Wifi } else { Icon::Network };
             let cell = item * 3 / 4;
-            let n = settings::on("tray_network") as i32 + battery.is_some() as i32;
+            let sound = crate::audio::device().is_some();
+            let n = settings::on("tray_network") as i32 + sound as i32 + battery.is_some() as i32;
             let w = cell * n + 12;
             rx -= w;
             let r = Rect::new(rx, y, w, item);
@@ -2548,6 +2590,11 @@ impl Desktop {
             let isz = item / 2;
             if settings::on("tray_network") {
                 icons::draw(&mut self.back, net_icon, Rect::new(cx + (cell - isz) / 2, y + (item - isz) / 2, isz, isz), net_color);
+                cx += cell;
+            }
+            if sound {
+                let muted = settings::on("sound_mute") || settings::get("sound_volume") == 0;
+                icons::draw(&mut self.back, if muted { Icon::Mute } else { Icon::Speaker }, Rect::new(cx + (cell - isz) / 2, y + (item - isz) / 2, isz, isz), th.text);
                 cx += cell;
             }
             if let Some(b) = battery {
@@ -2732,7 +2779,8 @@ impl Desktop {
         let unsupported: Vec<(String, String)> = if ws.adapter.is_none() { crate::drivers::wifi::adapters().into_iter().map(|a| (format!("{} ({:04X}:{:04X})", a.name, a.dev.vendor, a.dev.device), a.status())).collect() } else { Vec::new() };
         let wifi_rows = if ws.adapter.is_some() { nets.len().max(1) as i32 } else { 0 };
         let battery = crate::acpi::battery();
-        let h = 138 + if battery.is_some() { 84 } else { 0 } + wired.len() as i32 * 64 + if ws.adapter.is_some() { 44 + wifi_rows * 48 } else { 0 } + unsupported.len() as i32 * 64 + if wired.is_empty() && ws.adapter.is_none() && unsupported.is_empty() { 30 } else { 0 };
+        let sound = crate::audio::device();
+        let h = 138 + if battery.is_some() { 84 } else { 0 } + if sound.is_some() { 84 } else { 0 } + wired.len() as i32 * 64 + if ws.adapter.is_some() { 44 + wifi_rows * 48 } else { 0 } + unsupported.len() as i32 * 64 + if wired.is_empty() && ws.adapter.is_none() && unsupported.is_empty() { 30 } else { 0 };
         let r = self.flyout_rect(400, h);
         widgets::panel(&mut self.back, th, r);
         self.hits.add(r, T_FLYOUT);
@@ -2812,9 +2860,33 @@ impl Desktop {
         if wired.is_empty() && ws.adapter.is_none() && unsupported.is_empty() {
             font::draw(&mut self.back, r.x + 20, y, "No network adapters were found.", th.dim, Style::Body);
         }
+        let mut card_y = r.bottom() - 48;
+        if let Some(dev) = &sound {
+            card_y -= 80;
+            let card = Rect::new(r.x + 12, card_y, r.w - 24, 70);
+            self.back.round_rect(card, 8, th.surface2, 255);
+            let muted = settings::on("sound_mute");
+            let vol = settings::get("sound_volume").clamp(0, 100);
+            let ib = Rect::new(card.x + 8, card.y + 8, 40, 40);
+            self.hits.add(ib, T_VOL_MUTE);
+            if self.hover == Some(T_VOL_MUTE) {
+                self.back.round_rect(ib, 6, th.hover, 255);
+            }
+            icons::draw(&mut self.back, if muted || vol == 0 { Icon::Mute } else { Icon::Speaker }, ib.inset(8), if muted { th.dim } else { th.text });
+            let track = Rect::new(card.x + 60, card.y + 22, card.w - 130, 12);
+            self.hits.add(track.inset(-6), T_VOL_TRACK);
+            let bar = Rect::new(track.x, track.y + 4, track.w, 4);
+            self.back.round_rect(bar, 2, th.hover, 255);
+            let fill = bar.w * vol / 100;
+            self.back.round_rect(Rect::new(bar.x, bar.y, fill.max(4), bar.h), 2, if muted { th.dim } else { th.accent }, 255);
+            self.back.circle((bar.x + fill) as f32, (bar.y + 2) as f32, 7.0, if muted { th.dim } else { th.accent }, 255);
+            font::draw(&mut self.back, card.right() - 58, card.y + 16, &if muted { "Muted".to_string() } else { format!("{vol}%") }, th.text, Style::Body);
+            font::draw_fit(&mut self.back, card.x + 60, card.y + 44, &format!("{} - {}", dev.output, dev.name), th.faint, Style::Small, card.w - 72);
+        }
         if let Some(bat) = battery {
             let plugged = crate::acpi::ac_online() == Some(true) || bat.charging;
-            let card = Rect::new(r.x + 12, r.bottom() - 48 - 80, r.w - 24, 70);
+            card_y -= 80;
+            let card = Rect::new(r.x + 12, card_y, r.w - 24, 70);
             self.back.round_rect(card, 8, th.surface2, 255);
             battery_glyph(&mut self.back, Rect::new(card.x + 12, card.y + 12, 34, 34), bat.percent, plugged, th);
             font::draw(&mut self.back, card.x + 56, card.y + 10, &format!("{}%", bat.percent), th.text, Style::Title);

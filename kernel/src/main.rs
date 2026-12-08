@@ -11,6 +11,7 @@ extern crate alloc;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod acpi;
+mod audio;
 mod bootmaker;
 mod apps;
 mod arch;
@@ -272,6 +273,7 @@ fn main() -> Status {
         );
     }
     klog!("desktop ready");
+    audio::sounds::play(audio::sounds::Sys::Startup);
 
     let mut events = Vec::with_capacity(64);
     // Loop timing, logged to the serial port once a second while the F3 screen is open.

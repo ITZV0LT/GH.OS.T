@@ -10,6 +10,7 @@
 pub mod ahci;
 pub mod display;
 pub mod e1000;
+pub mod hda;
 pub mod hid;
 pub mod i2c_hid;
 pub mod iwlwifi;
@@ -47,6 +48,7 @@ pub enum Kind {
     Security,
     /// ACPI, battery, power.
     Power,
+    Audio,
 }
 
 impl Kind {
@@ -63,6 +65,7 @@ impl Kind {
             Kind::Format => "Format",
             Kind::Security => "Security",
             Kind::Power => "Power",
+            Kind::Audio => "Audio",
         }
     }
 }
@@ -138,6 +141,7 @@ fn builtin_drivers() -> Vec<Box<dyn Driver>> {
         Box::new(ahci::Ahci::default()),
         Box::new(nvme::Nvme::default()),
         Box::new(xhci::Xhci::default()),
+        Box::new(hda::HdAudio::default()),
         Box::new(e1000::E1000::default()),
         Box::new(wifisim::WifiSim::default()),
         Box::new(iwlwifi::IwlWifi::default()),

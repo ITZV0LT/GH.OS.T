@@ -207,6 +207,14 @@ struct UsbDev {
 }
 
 static GEN: AtomicU64 = AtomicU64::new(1);
+/// Set after the first enumeration at boot: from then on plugging and unplugging makes a sound.
+static PLUG_SOUNDS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn plug_sound(inn: bool) {
+    if PLUG_SOUNDS.load(Ordering::Relaxed) {
+        crate::audio::sounds::play(if inn { crate::audio::sounds::Sys::PlugIn } else { crate::audio::sounds::Sys::PlugOut });
+    }
+}
 
 struct Hc {
     pci: Device,
@@ -885,11 +893,13 @@ impl Hc {
             let connected = status & 1 != 0;
             let present = self.devs.iter().any(|d| d.loc.parent == hub && d.loc.hub_port == port);
             if connected && !present {
-                if let Err(e) = self.hub_attach(hc_index, hub, hl, ss, speed, port) {
-                    crate::klog!("usb: hub port {}.{port}: {e}", hl.root);
+                match self.hub_attach(hc_index, hub, hl, ss, speed, port) {
+                    Ok(()) => plug_sound(true),
+                    Err(e) => crate::klog!("usb: hub port {}.{port}: {e}", hl.root),
                 }
             } else if !connected && present {
                 self.detach_where(|d| d.loc.parent == hub && d.loc.hub_port == port);
+                plug_sound(false);
             }
         }
     }
@@ -1024,11 +1034,13 @@ impl Hc {
                 w32(self.port(p), (sc & !PORT_RW1C) | PORT_CSC);
             }
             if sc & PORT_CCS != 0 && !present {
-                if let Err(e) = self.attach(hc_index, p) {
-                    crate::klog!("usb: port {p}: {e}");
+                match self.attach(hc_index, p) {
+                    Ok(()) => plug_sound(true),
+                    Err(e) => crate::klog!("usb: port {p}: {e}"),
                 }
             } else if sc & PORT_CCS == 0 && present {
                 self.detach_where(|d| d.loc.parent == 0 && d.loc.root == p);
+                plug_sound(false);
             }
         }
         let hubs: Vec<u8> = self.devs.iter().filter(|d| matches!(d.kind, DevKind::Hub { .. })).map(|d| d.slot).collect();
@@ -1612,6 +1624,7 @@ impl Driver for Xhci {
         }
         let n: usize = hcs.iter().map(|h| h.devs.len()).sum();
         self.summary = format!("{} controller(s), {n} device(s)", hcs.len());
+        PLUG_SOUNDS.store(true, Ordering::Relaxed);
         Ok(())
     }
     fn stop(&mut self) {

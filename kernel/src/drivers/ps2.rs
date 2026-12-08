@@ -243,6 +243,9 @@ fn ext_key(code: u8) -> Option<Key> {
         0x5B | 0x5C => Key::Super,
         0x1C => Key::Enter,
         0x35 => Key::Char('/'),
+        0x30 => Key::VolumeUp,
+        0x2E => Key::VolumeDown,
+        0x20 => Key::Mute,
         _ => return None,
     })
 }
