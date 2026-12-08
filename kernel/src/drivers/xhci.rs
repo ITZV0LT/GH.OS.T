@@ -4,9 +4,9 @@
 //!
 //! Written from the xHCI 1.2, USB 2.0/3.2, USB Mass Storage Bulk-Only 1.0 and HID 1.11
 //! specifications. Everything is polled: one command ring, one event ring and one transfer ring
-//! per endpoint, with commands and transfers waiting for their completion events. Devices on
-//! root ports are supported; devices behind USB hubs are not yet. Plugging and unplugging is
-//! noticed by checking the ports a few times a second.
+//! per endpoint, with commands and transfers waiting for their completion events. Devices can
+//! sit on root ports or behind (chains of) USB 2 and USB 3 hubs. Plugging and unplugging is
+//! noticed by checking root ports and hub ports a few times a second.
 
 use super::pci::Device;
 use super::ps2::Set1;
@@ -165,15 +165,39 @@ struct Msd {
     lun: u8,
 }
 
+/// Where a device sits: its root port, the route string through hubs (4 bits per tier), how
+/// many hubs are above it, its parent hub (slot 0 = root port) and the high-speed hub whose
+/// transaction translator carries its low/full-speed traffic.
+#[derive(Clone, Copy, Default)]
+struct Loc {
+    root: usize,
+    route: u32,
+    depth: u8,
+    parent: u8,
+    hub_port: u8,
+    tt_slot: u8,
+    tt_port: u8,
+}
+
+impl Loc {
+    fn describe(&self) -> String {
+        if self.parent == 0 { format!("port {}", self.root) } else { format!("hub port {}.{}", self.root, self.route_text()) }
+    }
+    fn route_text(&self) -> String {
+        (0..self.depth).map(|t| format!("{}", (self.route >> (4 * t)) & 0xF)).collect::<Vec<_>>().join(".")
+    }
+}
+
 enum DevKind {
     Storage { disk: Option<u32> },
+    Hub { ports: u8, ss: bool, speed: u8 },
     Keyboard { dci: u8, last: [u8; 8], set1: Set1, repeat: Option<(u8, u64)> },
     Mouse { dci: u8, len: u32, layout: Option<crate::drivers::hid::MouseLayout>, ids: bool },
     Other,
 }
 
 struct UsbDev {
-    port: usize,
+    loc: Loc,
     slot: u8,
     generation: u64,
     name: String,
@@ -561,6 +585,12 @@ impl Hc {
             busy_wait_us(10_000);
         }
         let speed = ((r32(reg) >> 10) & 0xF) as u8;
+        self.enumerate(hc_index, Loc { root: p, ..Loc::default() }, speed)
+    }
+
+    /// Address and configure a device at `loc` and start its driver.
+    fn enumerate(&mut self, hc_index: usize, loc: Loc, speed: u8) -> Result<(), String> {
+        let at = loc.describe();
         let slot = self.command(0, TRB_ENABLE_SLOT << 10)?.slot;
         if slot == 0 || slot as usize >= self.slot_mem.len() {
             return Err("no free USB slot".into());
@@ -588,14 +618,17 @@ impl Hc {
         };
         let ep0 = self.mem(slot).ep0.base as u64;
         put32(input + 4, 0b11);
-        put32(input + ctx, (speed as u32) << 20 | 1 << 27);
-        put32(input + ctx + 4, (p as u32) << 16);
+        let slot_dw0 = loc.route | (speed as u32) << 20;
+        let slot_dw2 = loc.tt_slot as u32 | (loc.tt_port as u32) << 8;
+        put32(input + ctx, slot_dw0 | 1 << 27);
+        put32(input + ctx + 4, (loc.root as u32) << 16);
+        put32(input + ctx + 8, slot_dw2);
         put32(input + 2 * ctx + 4, 3 << 1 | 4 << 3 | mps0 << 16);
         put32(input + 2 * ctx + 8, ep0 as u32 | 1);
         put32(input + 2 * ctx + 12, (ep0 >> 32) as u32);
         put32(input + 2 * ctx + 16, 8);
         let generation = GEN.fetch_add(1, Ordering::Relaxed);
-        self.devs.push(UsbDev { port: p, slot, generation, name: format!("USB device on port {p}"), kind: DevKind::Other });
+        self.devs.push(UsbDev { loc, slot, generation, name: format!("USB device on {at}"), kind: DevKind::Other });
         self.command(input as u64, (TRB_ADDRESS << 10) | (slot as u32) << 24)?;
         busy_wait_us(2000);
         let d8 = self.control(slot, 0x80, 6, 0x0100, 0, 8, None)?;
@@ -612,13 +645,27 @@ impl Hc {
         let cfg = self.control(slot, 0x80, 6, 0x0200, 0, total, None)?;
         let parsed = parse_config(&cfg);
         let Some(chosen) = parsed.into_iter().next() else {
-            crate::klog!("usb: {vid:04x}:{pid:04x} on port {p}: nothing GH.OS.T drives (class {:02x})", dd[4]);
+            crate::klog!("usb: {vid:04x}:{pid:04x} on {at}: nothing GH.OS.T drives (class {:02x})", dd[4]);
             if let Some(d) = self.devs.last_mut() {
                 d.name = format!("USB device {vid:04x}:{pid:04x}");
             }
             return Ok(());
         };
         self.control(slot, 0x00, 9, cfg[5] as u16, 0, 0, None)?;
+        // hubs: the slot context says how many ports they have and how fast their translator is
+        let (mut hub_dw0, mut hub_dw1, mut hub_dw2, mut hub_ports) = (0u32, 0u32, 0u32, 0u8);
+        if chosen.class == Class::Hub {
+            let ss = speed >= 4;
+            let hd = self.control(slot, 0xA0, 6, if ss { 0x2A00 } else { 0x2900 }, 0, 12, None)?;
+            hub_ports = hd.get(2).copied().unwrap_or(0).min(15);
+            let chars = u16::from_le_bytes([hd.get(3).copied().unwrap_or(0), hd.get(4).copied().unwrap_or(0)]);
+            hub_dw0 = 1 << 26 | if dd[6] == 2 { 1 << 25 } else { 0 };
+            hub_dw1 = (hub_ports as u32) << 24;
+            hub_dw2 = if speed == SPEED_HS { ((chars >> 5) & 3) as u32 } else { 0 } << 16;
+            if ss {
+                let _ = self.control(slot, 0x20, 12, loc.depth as u16, 0, 0, None); // SET_HUB_DEPTH
+            }
+        }
         // configure the interface's endpoints
         let mut max_dci = 1u8;
         put32(input, 0);
@@ -652,8 +699,9 @@ impl Hc {
             put32(e + 16, if typ == 7 || typ == 3 { 8 | (ep.mps as u32) << 16 } else { 3072 });
         }
         put32(input + 4, add);
-        put32(input + ctx, (speed as u32) << 20 | (max_dci as u32) << 27);
-        put32(input + ctx + 4, (p as u32) << 16);
+        put32(input + ctx, slot_dw0 | hub_dw0 | (max_dci as u32) << 27);
+        put32(input + ctx + 4, (loc.root as u32) << 16 | hub_dw1);
+        put32(input + ctx + 8, slot_dw2 | hub_dw2);
         self.command(input as u64, (TRB_CONFIG_EP << 10) | (slot as u32) << 24)?;
         let iface = chosen.number as u16;
         let kind = match chosen.class {
@@ -663,7 +711,7 @@ impl Hc {
                 let m = Msd { slot, bulk_in: i.dci(), bulk_out: o.dci(), ep_in: i.addr, ep_out: o.addr, lun: 0 };
                 let disk = self.open_disk(hc_index, generation, &m, vid, pid);
                 if let Err(e) = &disk {
-                    crate::klog!("usb: drive {vid:04x}:{pid:04x} on port {p}: {e}");
+                    crate::klog!("usb: drive {vid:04x}:{pid:04x} on {at}: {e}");
                 }
                 DevKind::Storage { disk: disk.ok() }
             }
@@ -673,7 +721,7 @@ impl Hc {
                 let dci = chosen.eps.iter().find(|e| e.attr & 3 == 3 && e.addr & 0x80 != 0).ok_or("no interrupt endpoint")?.dci();
                 let small = self.mem(slot).small;
                 self.bulk_queue(slot, dci, small + 3072, 8);
-                crate::klog!("usb: keyboard {vid:04x}:{pid:04x} on port {p}");
+                crate::klog!("usb: keyboard {vid:04x}:{pid:04x} on {at}");
                 DevKind::Keyboard { dci, last: [0; 8], set1: Set1::default(), repeat: None }
             }
             Class::Mouse => {
@@ -688,15 +736,102 @@ impl Hc {
                 let _ = self.control(slot, 0x21, 0x0A, 0, iface, 0, None);
                 let small = self.mem(slot).small;
                 self.bulk_queue(slot, dci, small + 3072, len);
-                crate::klog!("usb: mouse {vid:04x}:{pid:04x} on port {p}");
+                crate::klog!("usb: mouse {vid:04x}:{pid:04x} on {at}");
                 DevKind::Mouse { dci, len, ids: desc.uses_ids && layout.is_some(), layout }
             }
+            Class::Hub => {
+                let ss = speed >= 4;
+                for port in 1..=hub_ports as u16 {
+                    let _ = self.control(slot, 0x23, 3, 8, port, 0, None); // PORT_POWER
+                }
+                busy_wait_us(150_000);
+                crate::klog!("usb: {}hub {vid:04x}:{pid:04x} with {hub_ports} ports on {at}", if ss { "USB 3 " } else { "" });
+                DevKind::Hub { ports: hub_ports, ss, speed }
+            }
         };
+        let is_hub = matches!(kind, DevKind::Hub { .. });
         if let Some(d) = self.devs.iter_mut().find(|d| d.slot == slot && d.generation == generation) {
             d.kind = kind;
             d.name = format!("USB {} {vid:04x}:{pid:04x}", chosen.class.label());
         }
+        if is_hub {
+            self.scan_hub(hc_index, slot);
+        }
         Ok(())
+    }
+
+    /// Look at a hub's ports: bring up new devices, drop unplugged ones.
+    fn scan_hub(&mut self, hc_index: usize, hub: u8) {
+        let Some(h) = self.devs.iter().find(|d| d.slot == hub) else { return };
+        let DevKind::Hub { ports, ss, speed } = h.kind else { return };
+        let hl = h.loc;
+        for port in 1..=ports {
+            let Ok(st) = self.control(hub, 0xA3, 0, 0, port as u16, 4, None) else { continue };
+            let status = u16::from_le_bytes([st[0], st[1]]);
+            let change = u16::from_le_bytes([st[2], st[3]]);
+            // acknowledge every change bit we saw (connection, enable, reset, link state...)
+            for (bit, feature) in [(0, 16u16), (1, 17), (4, 20), (5, 29), (6, 25), (7, 26)] {
+                if change & (1 << bit) != 0 {
+                    let _ = self.control(hub, 0x23, 1, feature, port as u16, 0, None);
+                }
+            }
+            let connected = status & 1 != 0;
+            let present = self.devs.iter().any(|d| d.loc.parent == hub && d.loc.hub_port == port);
+            if connected && !present {
+                if let Err(e) = self.hub_attach(hc_index, hub, hl, ss, speed, port) {
+                    crate::klog!("usb: hub port {}.{port}: {e}", hl.root);
+                }
+            } else if !connected && present {
+                self.detach_where(|d| d.loc.parent == hub && d.loc.hub_port == port);
+            }
+        }
+    }
+
+    fn hub_attach(&mut self, hc_index: usize, hub: u8, hl: Loc, ss: bool, hub_speed: u8, port: u8) -> Result<(), String> {
+        let _ = self.control(hub, 0x23, 3, 4, port as u16, 0, None)?; // PORT_RESET
+        let mut status = 0u16;
+        let mut done = false;
+        for _ in 0..50 {
+            busy_wait_us(10_000);
+            let st = self.control(hub, 0xA3, 0, 0, port as u16, 4, None)?;
+            status = u16::from_le_bytes([st[0], st[1]]);
+            let change = u16::from_le_bytes([st[2], st[3]]);
+            if change & (1 << 4) != 0 || (status & (1 << 4) == 0 && status & 2 != 0) {
+                done = true;
+                break;
+            }
+        }
+        let _ = self.control(hub, 0x23, 1, 20, port as u16, 0, None); // C_PORT_RESET
+        if !done || status & 2 == 0 {
+            return Err("port didn't enable after reset".into());
+        }
+        busy_wait_us(10_000);
+        let speed = if ss {
+            4
+        } else if status & (1 << 9) != 0 {
+            SPEED_LS
+        } else if status & (1 << 10) != 0 {
+            SPEED_HS
+        } else {
+            SPEED_FS
+        };
+        let mut loc = Loc {
+            root: hl.root,
+            route: hl.route | ((port.min(15) as u32) << (4 * hl.depth as u32)),
+            depth: hl.depth + 1,
+            parent: hub,
+            hub_port: port,
+            tt_slot: hl.tt_slot,
+            tt_port: hl.tt_port,
+        };
+        if hub_speed == SPEED_HS && (speed == SPEED_LS || speed == SPEED_FS) {
+            loc.tt_slot = hub;
+            loc.tt_port = port;
+        }
+        if loc.depth > 5 {
+            return Err("too many hubs in a row".into());
+        }
+        self.enumerate(hc_index, loc, speed)
     }
 
     /// Queue a transfer without waiting (HID reports).
@@ -749,8 +884,17 @@ impl Hc {
         Ok(storage::register(Box::new(disk)))
     }
 
-    fn detach(&mut self, p: usize) {
-        while let Some(i) = self.devs.iter().position(|d| d.port == p) {
+    /// Remove matching devices and everything behind them (hubs take their children along).
+    fn detach_where(&mut self, f: impl Fn(&UsbDev) -> bool) {
+        let mut gone: Vec<u8> = self.devs.iter().filter(|d| f(d)).map(|d| d.slot).collect();
+        loop {
+            let more: Vec<u8> = self.devs.iter().filter(|d| gone.contains(&d.loc.parent) && !gone.contains(&d.slot)).map(|d| d.slot).collect();
+            if more.is_empty() {
+                break;
+            }
+            gone.extend(more);
+        }
+        while let Some(i) = self.devs.iter().position(|d| gone.contains(&d.slot)) {
             let d = self.devs.remove(i);
             if let DevKind::Storage { disk: Some(id) } = d.kind {
                 storage::unregister(id);
@@ -766,7 +910,7 @@ impl Hc {
     fn scan_ports(&mut self, hc_index: usize) {
         for p in 1..=self.ports {
             let sc = r32(self.port(p));
-            let present = self.devs.iter().any(|d| d.port == p);
+            let present = self.devs.iter().any(|d| d.loc.parent == 0 && d.loc.root == p);
             if sc & PORT_CSC != 0 {
                 w32(self.port(p), (sc & !PORT_RW1C) | PORT_CSC);
             }
@@ -775,7 +919,13 @@ impl Hc {
                     crate::klog!("usb: port {p}: {e}");
                 }
             } else if sc & PORT_CCS == 0 && present {
-                self.detach(p);
+                self.detach_where(|d| d.loc.parent == 0 && d.loc.root == p);
+            }
+        }
+        let hubs: Vec<u8> = self.devs.iter().filter(|d| matches!(d.kind, DevKind::Hub { .. })).map(|d| d.slot).collect();
+        for h in hubs {
+            if self.devs.iter().any(|d| d.slot == h) {
+                self.scan_hub(hc_index, h);
             }
         }
     }
@@ -861,6 +1011,7 @@ enum Class {
     Storage,
     Keyboard,
     Mouse,
+    Hub,
 }
 
 impl Class {
@@ -869,6 +1020,7 @@ impl Class {
             Class::Storage => "drive",
             Class::Keyboard => "keyboard",
             Class::Mouse => "mouse",
+            Class::Hub => "hub",
         }
     }
 }
@@ -913,6 +1065,7 @@ fn parse_config(c: &[u8]) -> Vec<Iface> {
                     (8, 1..=6, 0x50) => Some(Class::Storage),
                     (3, 1, 1) => Some(Class::Keyboard),
                     (3, _, 2) => Some(Class::Mouse),
+                    (9, _, _) => Some(Class::Hub),
                     _ => None,
                 };
                 cur = class.map(|class| Iface { number: d[2], class, eps: Vec::new(), report_len: 0 });
@@ -938,6 +1091,7 @@ fn parse_config(c: &[u8]) -> Vec<Iface> {
         Class::Storage => 0,
         Class::Keyboard => 1,
         Class::Mouse => 2,
+        Class::Hub => 3,
     });
     out
 }
