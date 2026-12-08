@@ -73,7 +73,7 @@ pub fn installer_logs(sys: &mut Sys, name: &str, data: &[u8]) {
     }
     let mut stick = STICK.lock();
     if stick.is_none() {
-        for v in volumes::volumes().into_iter().filter(|v| v.bus == Bus::Usb && v.can_write && v.fs_type.is_some_and(|f| f.starts_with("FAT"))) {
+        for v in volumes::volumes().into_iter().filter(|v| matches!(v.bus, Bus::Usb | Bus::Sd) && v.can_write && v.fs_type.is_some_and(|f| f.starts_with("FAT"))) {
             let was_mounted = v.mount.is_some();
             let Ok(m) = volumes::mount(&mut sys.vfs, &v.id, true) else { continue };
             if sys.vfs.read(&format!("{m}/GHOST/media.cfg")).is_ok() {

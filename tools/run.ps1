@@ -11,6 +11,7 @@
 #   -WifiSim             add the simulated Wi-Fi card (start the access point first, in WSL:
 #                        sudo sh tools/wifisim/sim.sh start wpa2   -- see tools/wifisim)
 #   -NoBuild -Headless -NoAccel -Memory 2G
+#   -Extra '-device','sdhci-pci'   extra QEMU arguments (test hardware)
 #
 # The mouse works without clicking in: GH.OS.T uses QEMU's absolute pointer (no capture needed).
 # Known QEMU limitation: with Windows Hypervisor acceleration, "Restart" inside GH.OS.T can freeze
@@ -22,7 +23,7 @@ param(
     [string]$Target = '', [ValidateSet('nvme', 'sata')][string]$TargetBus = 'nvme',
     [ValidateSet('gtk', 'sdl')][string]$Display = 'gtk',
     [ValidateSet('e1000', 'none')][string]$Net = 'e1000', [switch]$WifiSim,
-    [string]$Memory = '1G', [int]$MonitorPort = 4444
+    [string]$Memory = '1G', [int]$MonitorPort = 4444, [string[]]$Extra = @()
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -80,5 +81,6 @@ if (-not $NoAccel) { $qargs += @('-accel', 'whpx,kernel-irqchip=off', '-accel', 
 if ($Headless) { $qargs += @('-display', 'none') }
 elseif ($Display -eq 'sdl') { $qargs += @('-display', 'sdl,show-cursor=on') }
 else { $qargs += @('-display', 'gtk,zoom-to-fit=on,show-cursor=on') }
+$qargs += $Extra
 Write-Host "Starting QEMU ($Media) - serial log: build\serial.log, monitor: 127.0.0.1:$MonitorPort" -ForegroundColor Cyan
 & $qemu @qargs

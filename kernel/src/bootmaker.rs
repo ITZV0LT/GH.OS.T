@@ -96,7 +96,7 @@ pub fn usb_drives() -> Vec<(u32, String)> {
         .into_iter()
         .filter_map(|(id, d)| {
             let info = d.lock().info.clone();
-            (info.bus == Bus::Usb && info.bytes() >= 64 * 1024 * 1024).then(|| (id, format!("{} ({})", info.model.trim(), crate::fs::human_size(info.bytes()))))
+            (matches!(info.bus, Bus::Usb | Bus::Sd) && info.removable && !info.write_protected && info.bytes() >= 64 * 1024 * 1024).then(|| (id, format!("{} ({})", info.model.trim(), crate::fs::human_size(info.bytes()))))
         })
         .collect()
 }
@@ -105,8 +105,11 @@ pub fn usb_drives() -> Vec<(u32, String)> {
 pub fn write_usb(sys: &mut Sys, disk_id: u32) -> Result<String, String> {
     let disk = storage::disk(disk_id).ok_or("That USB drive is gone.")?;
     let info = disk.lock().info.clone();
-    if info.bus != Bus::Usb {
-        return Err("Only USB drives can be written here.".into());
+    if !matches!(info.bus, Bus::Usb | Bus::Sd) || !info.removable {
+        return Err("Only USB drives and SD cards can be written here.".into());
+    }
+    if info.write_protected {
+        return Err("That drive is write-protected.".into());
     }
     if crate::storage::volumes::volumes().iter().any(|v| v.disk_id == disk_id && v.is_boot) {
         return Err("That's the drive GH.OS.T is running from.".into());

@@ -18,6 +18,8 @@ pub enum Bus {
     Nvme,
     Usb,
     Virtio,
+    /// SD card or eMMC.
+    Sd,
 }
 
 impl Bus {
@@ -27,6 +29,7 @@ impl Bus {
             Bus::Nvme => "NVMe",
             Bus::Usb => "USB",
             Bus::Virtio => "Virtio",
+            Bus::Sd => "SD",
         }
     }
 }

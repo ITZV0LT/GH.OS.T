@@ -86,7 +86,7 @@ impl App for DiskManager {
         }
         for (d, vols) in &disks {
             let icon = match d.bus {
-                Bus::Usb => Icon::Usb,
+                Bus::Usb | Bus::Sd => Icon::Usb,
                 _ => Icon::Disk,
             };
             icons::draw(cv, icon, Rect::new(x, y, 30, 30), th.accent);
