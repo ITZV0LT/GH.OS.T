@@ -8,6 +8,8 @@ pub mod explorer;
 pub mod fileops;
 pub mod imageview;
 pub mod installer;
+pub mod music;
+pub mod recorder;
 pub mod run;
 pub mod settings_app;
 pub mod taskmgr;
@@ -40,6 +42,8 @@ pub enum AppId {
     Installer,
     /// The Run dialog (Win+R).
     Run,
+    Music,
+    Recorder,
 }
 
 pub const ALL_APPS: &[AppId] = &[
@@ -53,6 +57,8 @@ pub const ALL_APPS: &[AppId] = &[
     AppId::ArchiveManager,
     AppId::Editor,
     AppId::ImageViewer,
+    AppId::Music,
+    AppId::Recorder,
 ];
 
 impl AppId {
@@ -71,6 +77,8 @@ impl AppId {
             AppId::ImageViewer => "images",
             AppId::Installer => "installer",
             AppId::Run => "run",
+            AppId::Music => "music",
+            AppId::Recorder => "recorder",
         }
     }
     pub fn from_key(k: &str) -> Option<AppId> {
@@ -90,6 +98,8 @@ impl AppId {
             AppId::ImageViewer => "Image Viewer",
             AppId::Installer => "Install GH.OS.T",
             AppId::Run => "Run",
+            AppId::Music => "Music",
+            AppId::Recorder => "Sound Recorder",
         }
     }
     pub fn icon(self) -> Icon {
@@ -106,6 +116,8 @@ impl AppId {
             AppId::ImageViewer => Icon::Image,
             AppId::Installer => Icon::Disk,
             AppId::Run => Icon::Forward,
+            AppId::Music => Icon::Music,
+            AppId::Recorder => Icon::Mic,
         }
     }
     pub fn keywords(self) -> &'static str {
@@ -122,6 +134,8 @@ impl AppId {
             AppId::ImageViewer => "photos pictures images",
             AppId::Installer => "install setup installer disk",
             AppId::Run => "run command open program",
+            AppId::Music => "music songs mp3 flac audio player",
+            AppId::Recorder => "sound recorder microphone voice memo record",
         }
     }
 }
@@ -146,6 +160,8 @@ pub fn create(id: AppId, arg: Option<String>, sys: &mut Sys) -> Box<dyn App> {
         AppId::ImageViewer => Box::new(imageview::ImageViewer::new(arg, sys)),
         AppId::Installer => Box::new(installer::Installer::new(sys)),
         AppId::Run => Box::new(run::Run::new()),
+        AppId::Music => Box::new(music::Music::new(arg, sys)),
+        AppId::Recorder => Box::new(recorder::Recorder::new(sys)),
     }
 }
 
@@ -233,6 +249,8 @@ pub enum AppCmd {
     NewFolder,
     NewFile,
     NewTab(String),
+    /// Music: add this file (or folder) to the playlist and play it.
+    Enqueue(String),
 }
 
 static TEXT_CLIP: spin::Mutex<String> = spin::Mutex::new(String::new());
@@ -350,6 +368,7 @@ impl Sys {
         let t = crate::fs::magic::identify_named(path, &data);
         let app = match t.category {
             Category::Image if imageview::supported(&data) => AppId::ImageViewer,
+            Category::Audio if music::is_audio(path) => AppId::Music,
             Category::Archive if archive::supported(&data) => AppId::ArchiveManager,
             Category::Executable => {
                 return self.notify(

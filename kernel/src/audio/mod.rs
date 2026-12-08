@@ -31,6 +31,7 @@ struct Source {
     gain: i32,
     /// A stream whose writer has finished: drop it once drained.
     closed: bool,
+    paused: bool,
 }
 
 /// What the sound card driver reports about itself.
@@ -86,7 +87,7 @@ pub fn play_gain(clip: &Clip, gain: i32) -> u32 {
     }
     let id = m.next_id;
     m.next_id += 1;
-    m.sources.push(Source { id, data: Data::Clip(clip.clone()), pos: 0, gain, closed: true });
+    m.sources.push(Source { id, data: Data::Clip(clip.clone()), pos: 0, gain, closed: true, paused: false });
     id
 }
 
@@ -106,7 +107,7 @@ pub fn stream_open() -> u32 {
     }
     let id = m.next_id;
     m.next_id += 1;
-    m.sources.push(Source { id, data: Data::Stream(VecDeque::new()), pos: 0, gain: 256, closed: false });
+    m.sources.push(Source { id, data: Data::Stream(VecDeque::new()), pos: 0, gain: 256, closed: false, paused: false });
     id
 }
 
@@ -132,10 +133,10 @@ pub fn stream_close(id: u32) {
     }
 }
 
-/// Per-source volume, 0..=256.
-pub fn set_gain(id: u32, gain: i32) {
+/// Hold a stream where it is (true) or let it play on (false).
+pub fn stream_pause(id: u32, paused: bool) {
     if let Some(s) = MIXER.lock().sources.iter_mut().find(|s| s.id == id) {
-        s.gain = gain.clamp(0, 256);
+        s.paused = paused;
     }
 }
 
@@ -153,7 +154,7 @@ pub fn mix(out: &mut [i16]) {
     let vol = master();
     let mut m = MIXER.lock();
     let mut acc: Vec<i32> = alloc::vec![0; out.len()];
-    for s in m.sources.iter_mut() {
+    for s in m.sources.iter_mut().filter(|s| !s.paused) {
         let g = s.gain;
         match &mut s.data {
             Data::Clip(c) => {
@@ -184,11 +185,6 @@ pub fn mix(out: &mut [i16]) {
     m.level = (m.level * 7 + peak) / 8;
 }
 
-/// Output level 0..=100 (for meters).
-pub fn level() -> i32 {
-    MIXER.lock().level * 100 / 32767
-}
-
 // ---------------------------------------------------------------- recording
 
 /// Start keeping microphone input (interleaved stereo, 48 kHz).
@@ -199,15 +195,6 @@ pub fn capture_start() {
 /// Stop recording and take everything recorded.
 pub fn capture_stop() -> Vec<i16> {
     MIXER.lock().capture.take().map(|q| q.into_iter().collect()).unwrap_or_default()
-}
-
-/// Take what was recorded so far, keep recording.
-pub fn capture_take() -> Vec<i16> {
-    MIXER.lock().capture.as_mut().map(|q| q.drain(..).collect()).unwrap_or_default()
-}
-
-pub fn capturing() -> bool {
-    MIXER.lock().capture.is_some()
 }
 
 /// Microphone level 0..=100 (for the meter in Settings and the recorder).
@@ -238,45 +225,6 @@ pub fn push_capture(samples: &[i16]) {
 }
 
 // ---------------------------------------------------------------- conversion
-
-/// Convert interleaved PCM at any rate / channel count to 48 kHz stereo (linear interpolation,
-/// 16.16 fixed point).
-pub fn to_output(input: &[i16], rate: u32, channels: usize) -> Vec<i16> {
-    let ch = channels.max(1);
-    let frames = input.len() / ch;
-    if frames == 0 || rate == 0 {
-        return Vec::new();
-    }
-    let frame = |i: usize| -> (i32, i32) {
-        let i = i.min(frames - 1) * ch;
-        let l = input[i] as i32;
-        let r = if ch >= 2 { input[i + 1] as i32 } else { l };
-        (l, r)
-    };
-    if rate == RATE {
-        let mut out = Vec::with_capacity(frames * 2);
-        for i in 0..frames {
-            let (l, r) = frame(i);
-            out.push(l as i16);
-            out.push(r as i16);
-        }
-        return out;
-    }
-    let step = ((rate as u64) << 16) / RATE as u64;
-    let n = (frames as u64 * RATE as u64 / rate as u64) as usize;
-    let mut out = Vec::with_capacity(n * 2);
-    let mut pos: u64 = 0;
-    for _ in 0..n {
-        let i = (pos >> 16) as usize;
-        let f = (pos & 0xFFFF) as i32;
-        let (l0, r0) = frame(i);
-        let (l1, r1) = frame(i + 1);
-        out.push((l0 + ((l1 - l0) * f >> 16)) as i16);
-        out.push((r0 + ((r1 - r0) * f >> 16)) as i16);
-        pos += step;
-    }
-    out
-}
 
 /// A streaming resampler for decoders that produce audio in pieces.
 pub struct Resampler {

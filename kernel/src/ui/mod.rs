@@ -36,8 +36,8 @@ const DESKTOP_CONF: &str = "/system/config/desktop.conf";
 const T_HOME: u32 = 1;
 const T_TRAY_NET: u32 = 10;
 const T_NET_SETTINGS: u32 = 51;
-const T_VOL_MUTE: u32 = 52;
-const T_VOL_TRACK: u32 = 53;
+const T_VOL_MUTE: u32 = 56;
+const T_VOL_TRACK: u32 = 57;
 const T_WIFI_SCAN: u32 = 52;
 /// Wi-Fi network rows in the network flyout.
 const T_WIFI_ROW: u32 = 3000;
@@ -244,7 +244,7 @@ pub struct Desktop {
 }
 
 fn single_instance(id: AppId) -> bool {
-    matches!(id, AppId::Settings | AppId::TaskManager | AppId::Watchdog | AppId::DiskManager | AppId::Installer | AppId::Run)
+    matches!(id, AppId::Settings | AppId::TaskManager | AppId::Watchdog | AppId::DiskManager | AppId::Installer | AppId::Run | AppId::Music)
 }
 
 impl Desktop {
@@ -421,7 +421,10 @@ impl Desktop {
         self.desk_focus = false;
         if single_instance(id) {
             if let Some(i) = self.windows.iter().position(|w| w.app.id() == id) {
-                if arg.is_some() {
+                if let (AppId::Music, Some(p)) = (id, &arg) {
+                    // the player keeps playing: the file joins its playlist
+                    self.windows[i].app.command(apps::AppCmd::Enqueue(p.clone()), &mut self.sys);
+                } else if arg.is_some() {
                     let app = apps::create(id, arg, &mut self.sys);
                     self.windows[i].app = app;
                 }

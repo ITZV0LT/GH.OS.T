@@ -694,6 +694,7 @@ impl Explorer {
                 self.cur = self.tabs.len() - 1;
                 self.reload(sys);
             }
+            AppCmd::Enqueue(_) => {}
         }
     }
 
