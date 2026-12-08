@@ -1,9 +1,10 @@
 //! USB through xHCI host controllers: flash drives, card readers and external disks (USB mass
-//! storage, bulk-only transport with SCSI commands), plus keyboards and mice (HID), which stop
-//! getting the firmware's help once GH.OS.T owns the controller.
+//! storage, bulk-only transport with SCSI commands), keyboards and mice (HID), which stop
+//! getting the firmware's help once GH.OS.T owns the controller, and wired networking over USB:
+//! phone tethering and USB Ethernet adapters (CDC-ECM, CDC-NCM and Microsoft RNDIS).
 //!
-//! Written from the xHCI 1.2, USB 2.0/3.2, USB Mass Storage Bulk-Only 1.0 and HID 1.11
-//! specifications. Everything is polled: one command ring, one event ring and one transfer ring
+//! Written from the xHCI 1.2, USB 2.0/3.2, USB Mass Storage Bulk-Only 1.0, HID 1.11, USB CDC
+//! ECM 1.2 / NCM 1.0 and Microsoft RNDIS 1.0 specifications. Everything is polled: one command ring, one event ring and one transfer ring
 //! per endpoint, with commands and transfers waiting for their completion events. Devices can
 //! sit on root ports or behind (chains of) USB 2 and USB 3 hubs. Plugging and unplugging is
 //! noticed by checking root ports and hub ports a few times a second.
@@ -191,6 +192,7 @@ impl Loc {
 enum DevKind {
     Storage { disk: Option<u32> },
     Hub { ports: u8, ss: bool, speed: u8 },
+    Net,
     Keyboard { dci: u8, last: [u8; 8], set1: Set1, repeat: Option<(u8, u64)> },
     Mouse { dci: u8, len: u32, layout: Option<crate::drivers::hid::MouseLayout>, ids: bool },
     Other,
@@ -400,7 +402,7 @@ impl Hc {
                 if want(&e) {
                     return Ok(e);
                 }
-                if e.typ == EV_TRANSFER && self.pending.len() < 64 {
+                if e.typ == EV_TRANSFER && self.pending.len() < 256 {
                     self.pending.push_back(e);
                 }
             }
@@ -640,11 +642,24 @@ impl Hc {
         }
         let dd = self.control(slot, 0x80, 6, 0x0100, 0, 18, None)?;
         let (vid, pid) = (u16::from_le_bytes([dd[8], dd[9]]), u16::from_le_bytes([dd[10], dd[11]]));
-        let c9 = self.control(slot, 0x80, 6, 0x0200, 0, 9, None)?;
-        let total = u16::from_le_bytes([c9[2], c9[3]]).min(1024);
-        let cfg = self.control(slot, 0x80, 6, 0x0200, 0, total, None)?;
-        let parsed = parse_config(&cfg);
-        let Some(chosen) = parsed.into_iter().next() else {
+        // look at every configuration: USB Ethernet adapters often offer the standard CDC
+        // interface only in their second one
+        let mut best: Option<(Iface, Vec<u8>)> = None;
+        for index in 0..dd[17].clamp(1, 4) as u16 {
+            let Ok(c9) = self.control(slot, 0x80, 6, 0x0200 | index, 0, 9, None) else { continue };
+            let total = u16::from_le_bytes([c9[2], c9[3]]).clamp(9, 1024);
+            let Ok(cfg) = self.control(slot, 0x80, 6, 0x0200 | index, 0, total, None) else { continue };
+            if let Some(f) = parse_config(&cfg).into_iter().next() {
+                if best.as_ref().is_none_or(|b| f.class.rank() < b.0.class.rank()) {
+                    best = Some((f, cfg));
+                }
+            }
+        }
+        let (chosen, cfg) = match best {
+            Some(b) => (Some(b.0), b.1),
+            None => (None, Vec::new()),
+        };
+        let Some(chosen) = chosen else {
             crate::klog!("usb: {vid:04x}:{pid:04x} on {at}: nothing GH.OS.T drives (class {:02x})", dd[4]);
             if let Some(d) = self.devs.last_mut() {
                 d.name = format!("USB device {vid:04x}:{pid:04x}");
@@ -748,6 +763,29 @@ impl Hc {
                 crate::klog!("usb: {}hub {vid:04x}:{pid:04x} with {hub_ports} ports on {at}", if ss { "USB 3 " } else { "" });
                 DevKind::Hub { ports: hub_ports, ss, speed }
             }
+            Class::Ecm | Class::Ncm | Class::Rndis => {
+                let i = chosen.eps.iter().find(|e| e.attr & 3 == 2 && e.addr & 0x80 != 0).ok_or("no bulk IN endpoint")?;
+                let o = chosen.eps.iter().find(|e| e.attr & 3 == 2 && e.addr & 0x80 == 0).ok_or("no bulk OUT endpoint")?;
+                let (bin, bout, mps) = (i.dci(), o.dci(), o.mps.max(64) as usize);
+                let r = self.net_setup(slot, &chosen, bin);
+                match r {
+                    Ok(mac) => {
+                        let what = match chosen.class {
+                            Class::Rndis => "phone (RNDIS)",
+                            Class::Ncm => "USB Ethernet (NCM)",
+                            _ => "USB Ethernet (ECM)",
+                        };
+                        crate::klog!("usb: {what} {vid:04x}:{pid:04x} on {at}, {}", crate::net::fmt_mac(mac));
+                        let nic = UsbNic { hc: hc_index, slot, generation, kind: chosen.class, bulk_in: bin, bulk_out: bout, mps, mac, queue: VecDeque::new(), seq: 0 };
+                        crate::net::attach(NET_ID, alloc::format!("{what} {vid:04x}:{pid:04x}"), false, Box::new(nic));
+                        DevKind::Net
+                    }
+                    Err(e) => {
+                        crate::klog!("usb: network adapter {vid:04x}:{pid:04x} on {at}: {e}");
+                        DevKind::Other
+                    }
+                }
+            }
         };
         let is_hub = matches!(kind, DevKind::Hub { .. });
         if let Some(d) = self.devs.iter_mut().find(|d| d.slot == slot && d.generation == generation) {
@@ -758,6 +796,75 @@ impl Hc {
             self.scan_hub(hc_index, slot);
         }
         Ok(())
+    }
+
+    /// Get a USB network function talking; returns its MAC address. RX starts here.
+    fn net_setup(&mut self, slot: u8, f: &Iface, bulk_in: u8) -> Result<[u8; 6], String> {
+        let comm = f.number as u16;
+        let mut mac = [0u8; 6];
+        match f.class {
+            Class::Ecm | Class::Ncm => {
+                // the data interface's endpoints live in an alternate setting
+                if f.data_alt != 0 {
+                    self.control(slot, 0x01, 11, f.data_alt as u16, f.data_iface as u16, 0, None)?;
+                }
+                if f.mac_str != 0 {
+                    let d = self.control(slot, 0x80, 6, 0x0300 | f.mac_str as u16, 0x0409, 64, None)?;
+                    let hex: Vec<u8> = d.get(2..).unwrap_or(&[]).chunks(2).map(|c| c[0]).take(12).collect();
+                    for (k, m) in mac.iter_mut().enumerate() {
+                        let pair = core::str::from_utf8(hex.get(k * 2..k * 2 + 2).unwrap_or(b"00")).unwrap_or("00");
+                        *m = u8::from_str_radix(pair, 16).unwrap_or(0);
+                    }
+                }
+                if f.class == Class::Ncm {
+                    // 16-bit NTBs of at most 16 KiB
+                    let _ = self.control(slot, 0x21, 0x86, 0, comm, 4, Some(&16384u32.to_le_bytes()));
+                }
+                // directed, broadcast and all multicast frames
+                let _ = self.control(slot, 0x21, 0x43, 0x0E, comm, 0, None);
+            }
+            Class::Rndis => {
+                let init = rndis_msg(2, 1, &[1, 0, 0x4000], &[]);
+                self.rndis(slot, comm, &init)?;
+                // a query carries an (empty) 48-byte input buffer, as Linux sends it: some
+                // devices refuse a query whose buffer offset points past the message
+                let q = rndis_msg(4, 2, &[0x0101_0101, 48, 20, 0], &[0; 48]);
+                let r = self.rndis(slot, comm, &q)?;
+                let len = u32::from_le_bytes(r[16..20].try_into().unwrap()) as usize;
+                let off = 8 + u32::from_le_bytes(r[20..24].try_into().unwrap()) as usize;
+                if len >= 6 && off + 6 <= r.len() {
+                    mac.copy_from_slice(&r[off..off + 6]);
+                }
+                let set = rndis_msg(5, 3, &[0x0001_010E, 4, 20, 0], &0x0000_000Fu32.to_le_bytes());
+                self.rndis(slot, comm, &set)?;
+            }
+            _ => return Err("not a network function".into()),
+        }
+        if mac == [0; 6] {
+            let r = crate::net::rng::u64().to_le_bytes();
+            mac = [0x02, r[0], r[1], r[2], r[3], r[4]];
+        }
+        let buf = self.mem(slot).buf;
+        self.bulk_queue(slot, bulk_in, buf, NET_RX as u32);
+        Ok(mac)
+    }
+
+    /// One RNDIS control message and its reply.
+    fn rndis(&mut self, slot: u8, iface: u16, msg: &[u8]) -> Result<Vec<u8>, String> {
+        self.control(slot, 0x21, 0, 0, iface, msg.len() as u16, Some(msg))?;
+        for _ in 0..50 {
+            busy_wait_us(2000);
+            if let Ok(r) = self.control(slot, 0xA1, 1, 0, iface, 1024, None) {
+                if r.len() >= 16 && u32::from_le_bytes(r[0..4].try_into().unwrap()) & 0x8000_0000 != 0 {
+                    let status = u32::from_le_bytes(r[12..16].try_into().unwrap());
+                    if status != 0 {
+                        return Err(format!("RNDIS request refused ({status:#x})"));
+                    }
+                    return Ok(r);
+                }
+            }
+        }
+        Err("no RNDIS reply".into())
     }
 
     /// Look at a hub's ports: bring up new devices, drop unplugged ones.
@@ -896,8 +1003,10 @@ impl Hc {
         }
         while let Some(i) = self.devs.iter().position(|d| gone.contains(&d.slot)) {
             let d = self.devs.remove(i);
-            if let DevKind::Storage { disk: Some(id) } = d.kind {
-                storage::unregister(id);
+            match d.kind {
+                DevKind::Storage { disk: Some(id) } => storage::unregister(id),
+                DevKind::Net => crate::net::detach(NET_ID),
+                _ => {}
             }
             crate::klog!("usb: {} unplugged", d.name);
             let _ = self.command(0, (TRB_DISABLE_SLOT << 10) | (d.slot as u32) << 24);
@@ -933,7 +1042,7 @@ impl Hc {
     /// HID: handle finished reports and queue the next ones; key repeat.
     fn poll_hid(&mut self, out: &mut Vec<InputEvent>) {
         while let Some(e) = self.next_event() {
-            if e.typ == EV_TRANSFER && self.pending.len() < 64 {
+            if e.typ == EV_TRANSFER && self.pending.len() < 256 {
                 self.pending.push_back(e);
             }
         }
@@ -1012,15 +1121,31 @@ enum Class {
     Keyboard,
     Mouse,
     Hub,
+    Ecm,
+    Ncm,
+    Rndis,
 }
 
 impl Class {
+    /// Which interface wins when a device (or its configurations) offer several.
+    fn rank(self) -> u8 {
+        match self {
+            Class::Storage => 0,
+            Class::Ncm => 1,
+            Class::Ecm => 2,
+            Class::Rndis => 3,
+            Class::Keyboard => 4,
+            Class::Mouse => 5,
+            Class::Hub => 6,
+        }
+    }
     fn label(self) -> &'static str {
         match self {
             Class::Storage => "drive",
             Class::Keyboard => "keyboard",
             Class::Mouse => "mouse",
             Class::Hub => "hub",
+            Class::Ecm | Class::Ncm | Class::Rndis => "network adapter",
         }
     }
 }
@@ -1043,12 +1168,19 @@ struct Iface {
     class: Class,
     eps: Vec<Ep>,
     report_len: u16,
+    /// CDC: the data interface and the alternate setting that has the bulk endpoints.
+    data_iface: u8,
+    data_alt: u8,
+    /// CDC-ECM/NCM: string descriptor holding the MAC address.
+    mac_str: u8,
 }
 
 /// Interfaces GH.OS.T can drive, best first (a drive before a keyboard before a mouse).
 fn parse_config(c: &[u8]) -> Vec<Iface> {
     let mut out: Vec<Iface> = Vec::new();
     let mut cur: Option<Iface> = None;
+    // CDC data interface being read: (index in `out` of its network function, iface, alt)
+    let mut data: Option<(usize, u8, u8)> = None;
     let mut i = 0;
     while i + 2 <= c.len() {
         let len = c[i] as usize;
@@ -1061,23 +1193,51 @@ fn parse_config(c: &[u8]) -> Vec<Iface> {
                 if let Some(f) = cur.take() {
                     out.push(f);
                 }
+                if d[5] == 0x0A {
+                    // CDC data interface: belongs to the network function just before it
+                    let net = out.iter().rposition(|f| matches!(f.class, Class::Ecm | Class::Ncm | Class::Rndis));
+                    data = net.map(|n| (n, d[2], d[3]));
+                    i += len;
+                    continue;
+                }
+                data = None;
                 let class = match (d[5], d[6], d[7]) {
                     (8, 1..=6, 0x50) => Some(Class::Storage),
                     (3, 1, 1) => Some(Class::Keyboard),
                     (3, _, 2) => Some(Class::Mouse),
                     (9, _, _) => Some(Class::Hub),
+                    (2, 6, _) => Some(Class::Ecm),
+                    (2, 0x0D, _) => Some(Class::Ncm),
+                    (2, 2, 0xFF) | (0xE0, 1, 3) | (0xEF, 4, 1) => Some(Class::Rndis),
                     _ => None,
                 };
-                cur = class.map(|class| Iface { number: d[2], class, eps: Vec::new(), report_len: 0 });
+                cur = class.map(|class| Iface { number: d[2], class, eps: Vec::new(), report_len: 0, data_iface: d[2], data_alt: 0, mac_str: 0 });
             }
             0x21 if len >= 9 => {
                 if let Some(f) = cur.as_mut() {
                     f.report_len = u16::from_le_bytes([d[7], d[8]]);
                 }
             }
-            5 if len >= 7 => {
+            0x24 if len >= 4 && d[2] == 0x0F => {
+                // CDC Ethernet networking functional descriptor
                 if let Some(f) = cur.as_mut() {
-                    f.eps.push(Ep { addr: d[2], attr: d[3], mps: u16::from_le_bytes([d[4], d[5]]) & 0x7FF, interval: d[6] });
+                    f.mac_str = d[3];
+                }
+            }
+            5 if len >= 7 => {
+                let ep = Ep { addr: d[2], attr: d[3], mps: u16::from_le_bytes([d[4], d[5]]) & 0x7FF, interval: d[6] };
+                if let Some(f) = cur.as_mut() {
+                    f.eps.push(ep);
+                } else if let Some((n, iface, alt)) = data {
+                    if ep.attr & 3 == 2 {
+                        let f = &mut out[n];
+                        if f.data_alt != alt || f.data_iface != iface {
+                            f.eps.retain(|e| e.attr & 3 != 2);
+                        }
+                        f.data_iface = iface;
+                        f.data_alt = alt;
+                        f.eps.push(ep);
+                    }
                 }
             }
             _ => {}
@@ -1087,12 +1247,9 @@ fn parse_config(c: &[u8]) -> Vec<Iface> {
     if let Some(f) = cur.take() {
         out.push(f);
     }
-    out.sort_by_key(|f| match f.class {
-        Class::Storage => 0,
-        Class::Keyboard => 1,
-        Class::Mouse => 2,
-        Class::Hub => 3,
-    });
+    // a network function is only usable with its bulk endpoints
+    out.retain(|f| !matches!(f.class, Class::Ecm | Class::Ncm | Class::Rndis) || f.eps.iter().filter(|e| e.attr & 3 == 2).count() >= 2);
+    out.sort_by_key(|f| f.class.rank());
     out
 }
 
@@ -1235,6 +1392,188 @@ impl BlockDevice for UsbDisk {
     }
 }
 
+// ---------------------------------------------------------------- networking
+const NET_ID: &str = "usb-net";
+/// Receive area at the start of the slot's bounce buffer; frames to send go in the second half.
+const NET_RX: usize = 16384;
+const NET_TX: usize = 32768;
+
+/// An RNDIS message: type, total length, request id, 32-bit fields, then a payload.
+fn rndis_msg(typ: u32, id: u32, fields: &[u32], payload: &[u8]) -> Vec<u8> {
+    let len = 12 + fields.len() * 4 + payload.len();
+    let mut m = Vec::with_capacity(len);
+    m.extend_from_slice(&typ.to_le_bytes());
+    m.extend_from_slice(&(len as u32).to_le_bytes());
+    m.extend_from_slice(&id.to_le_bytes());
+    for f in fields {
+        m.extend_from_slice(&f.to_le_bytes());
+    }
+    m.extend_from_slice(payload);
+    m
+}
+
+fn le16(b: &[u8], o: usize) -> usize {
+    b.get(o..o + 2).map(|x| u16::from_le_bytes([x[0], x[1]]) as usize).unwrap_or(0)
+}
+fn le32(b: &[u8], o: usize) -> usize {
+    b.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize).unwrap_or(0)
+}
+
+struct UsbNic {
+    hc: usize,
+    slot: u8,
+    generation: u64,
+    kind: Class,
+    bulk_in: u8,
+    bulk_out: u8,
+    mps: usize,
+    mac: [u8; 6],
+    queue: VecDeque<Vec<u8>>,
+    seq: u16,
+}
+
+impl UsbNic {
+    /// Split one received transfer into Ethernet frames.
+    fn unpack(&mut self, b: &[u8]) {
+        match self.kind {
+            Class::Ecm => {
+                if b.len() >= 14 {
+                    self.queue.push_back(b.to_vec());
+                }
+            }
+            Class::Rndis => {
+                let mut o = 0;
+                while o + 44 <= b.len() && le32(b, o) == 1 {
+                    let msg_len = le32(b, o + 4);
+                    let (off, len) = (o + 8 + le32(b, o + 8), le32(b, o + 12));
+                    if off + len <= b.len() && len >= 14 {
+                        self.queue.push_back(b[off..off + len].to_vec());
+                    }
+                    if msg_len == 0 {
+                        break;
+                    }
+                    o += msg_len;
+                }
+            }
+            _ => {
+                // NCM: NTH16, then a chain of NDP16 tables listing (index, length) pairs
+                if b.len() < 12 || &b[0..4] != b"NCMH" {
+                    return;
+                }
+                let mut ndp = le16(b, 10);
+                let mut guard = 0;
+                while ndp != 0 && ndp + 8 <= b.len() && guard < 16 {
+                    guard += 1;
+                    let mut e = ndp + 8;
+                    while e + 4 <= b.len() {
+                        let (idx, len) = (le16(b, e), le16(b, e + 2));
+                        if idx == 0 || len == 0 {
+                            break;
+                        }
+                        if idx + len <= b.len() && len >= 14 {
+                            self.queue.push_back(b[idx..idx + len].to_vec());
+                        }
+                        e += 4;
+                    }
+                    ndp = le16(b, ndp + 6);
+                }
+            }
+        }
+    }
+}
+
+impl crate::net::Nic for UsbNic {
+    fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+    fn link_up(&self) -> bool {
+        true
+    }
+    fn send(&mut self, frame: &[u8]) -> bool {
+        let Some(mut hcs) = HCS.try_lock() else { return false };
+        let Some(hc) = hcs.get_mut(self.hc) else { return false };
+        if !hc.devs.iter().any(|d| d.slot == self.slot && d.generation == self.generation) || frame.len() > 9000 {
+            return false;
+        }
+        let mut pkt = Vec::with_capacity(frame.len() + 48);
+        match self.kind {
+            Class::Rndis => {
+                // packet message: the data starts 36 bytes after the offset field (byte 44)
+                pkt.extend_from_slice(&1u32.to_le_bytes());
+                pkt.extend_from_slice(&0u32.to_le_bytes());
+                pkt.extend_from_slice(&36u32.to_le_bytes());
+                pkt.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+                pkt.extend_from_slice(&[0; 28]);
+                pkt.extend_from_slice(frame);
+            }
+            Class::Ncm => {
+                self.seq = self.seq.wrapping_add(1);
+                let block = 32 + frame.len();
+                pkt.extend_from_slice(b"NCMH");
+                pkt.extend_from_slice(&12u16.to_le_bytes());
+                pkt.extend_from_slice(&self.seq.to_le_bytes());
+                pkt.extend_from_slice(&(block as u16).to_le_bytes());
+                pkt.extend_from_slice(&12u16.to_le_bytes());
+                pkt.extend_from_slice(b"NCM0");
+                pkt.extend_from_slice(&16u16.to_le_bytes());
+                pkt.extend_from_slice(&0u16.to_le_bytes());
+                pkt.extend_from_slice(&32u16.to_le_bytes());
+                pkt.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+                pkt.extend_from_slice(&[0; 4]);
+                pkt.extend_from_slice(frame);
+            }
+            _ => pkt.extend_from_slice(frame),
+        }
+        // a transfer that's a whole number of packets would need a zero-length packet to end
+        // it; one byte of padding does the same job. RNDIS and NCM count the padding in their
+        // message length, so the device doesn't take it for the start of the next message.
+        if pkt.len() % self.mps == 0 {
+            pkt.push(0);
+        }
+        let total = pkt.len();
+        match self.kind {
+            Class::Rndis => pkt[4..8].copy_from_slice(&(total as u32).to_le_bytes()),
+            Class::Ncm => pkt[8..10].copy_from_slice(&(total as u16).to_le_bytes()),
+            _ => {}
+        }
+        let tx = hc.mem(self.slot).buf + NET_TX;
+        unsafe { core::ptr::copy_nonoverlapping(pkt.as_ptr(), tx as *mut u8, pkt.len()) };
+        matches!(hc.bulk(self.slot, self.bulk_out, tx, pkt.len() as u32, 1000), Ok((CC_SUCCESS | CC_SHORT, _)))
+    }
+    fn recv(&mut self, f: &mut dyn FnMut(&[u8])) -> bool {
+        if self.queue.is_empty() {
+            let Some(mut hcs) = HCS.try_lock() else { return false };
+            let Some(hc) = hcs.get_mut(self.hc) else { return false };
+            if !hc.devs.iter().any(|d| d.slot == self.slot && d.generation == self.generation) {
+                return false;
+            }
+            while let Some(e) = hc.next_event() {
+                if e.typ == EV_TRANSFER && hc.pending.len() < 256 {
+                    hc.pending.push_back(e);
+                }
+            }
+            let Some(pos) = hc.pending.iter().position(|e| e.slot == self.slot && e.ep == self.bulk_in) else { return false };
+            let ev = hc.pending.remove(pos).unwrap();
+            let buf = hc.mem(self.slot).buf;
+            let got = if ev.code == CC_SUCCESS || ev.code == CC_SHORT { (NET_RX as u32).saturating_sub(ev.residual) as usize } else { 0 };
+            let data = unsafe { core::slice::from_raw_parts(buf as *const u8, got) }.to_vec();
+            if ev.code == CC_STALL {
+                hc.recover(self.slot, self.bulk_in, 0);
+            }
+            hc.bulk_queue(self.slot, self.bulk_in, buf, NET_RX as u32);
+            drop(hcs);
+            self.unpack(&data);
+        }
+        match self.queue.pop_front() {
+            Some(frame) => {
+                f(&frame);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 // ---------------------------------------------------------------- driver
 #[derive(Default)]
 pub struct Xhci {
@@ -1279,8 +1618,10 @@ impl Driver for Xhci {
         let mut hcs = HCS.lock();
         for hc in hcs.iter_mut() {
             for d in hc.devs.drain(..) {
-                if let DevKind::Storage { disk: Some(id) } = d.kind {
-                    storage::unregister(id);
+                match d.kind {
+                    DevKind::Storage { disk: Some(id) } => storage::unregister(id),
+                    DevKind::Net => crate::net::detach(NET_ID),
+                    _ => {}
                 }
             }
             w32(hc.op, r32(hc.op) & !1);
