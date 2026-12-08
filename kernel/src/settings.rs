@@ -45,6 +45,7 @@ pub enum Cat {
     Power,
     Terminal,
     Developer,
+    Media,
     Update,
     About,
 }
@@ -70,6 +71,7 @@ pub const CATEGORIES: &[(Cat, &str, crate::gfx::icons::Icon)] = {
         (Cat::Power, "Power", Power),
         (Cat::Terminal, "Terminal", Terminal),
         (Cat::Developer, "Developer", Code),
+        (Cat::Media, "Create bootable media", Usb),
         (Cat::Update, "Update", Restart),
         (Cat::About, "About", Info),
     ]
@@ -278,6 +280,10 @@ pub static DEFS: &[Def] = &[
     d!("dev_redraw", Developer, "Debugging", "Flash redrawn regions", "", T, OFF, true),
     d!("dev_driver_notify", Developer, "Drivers", "Allow disabling essential drivers", "Without confirmation.", T, OFF, true),
     d!("dev_modules", Developer, "Drivers", "Allow unsigned driver modules", "", T, OFF, false),
+    d!("media_settings", Media, "Carry over to the new media", "Include my settings", "Theme, wallpaper, date and time, taskbar and every other option in Settings.", T, OFF, true),
+    d!("media_wifi", Media, "Carry over to the new media", "Include saved Wi-Fi networks", "Network names and passwords. Anyone with the ISO can read them.", T, OFF, true),
+    d!("media_account", Media, "Carry over to the new media", "Include my user account", "Your user name and password (as a salted hash), so setup skips the account step.", T, OFF, true),
+    d!("media_drivers", Media, "Carry over to the new media", "Include driver choices", "Drivers you switched off stay off.", T, OFF, true),
 ];
 
 pub struct Store {

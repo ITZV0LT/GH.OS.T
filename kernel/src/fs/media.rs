@@ -1,7 +1,13 @@
-//! Installer media: a hybrid ISO (El Torito UEFI boot for DVD/VMs + MBR ESP for USB sticks)
-//! and a raw USB image. Everything is written by this tool; no external ISO software needed.
+//! Installer media: a hybrid ISO (El Torito UEFI boot for DVD/VMs + MBR ESP for USB sticks).
+//! Built by tools/ghostimg on the host (which compiles this file too) and by Settings >
+//! Create bootable media inside GH.OS.T, which adds the user's chosen presets under
+//! \GHOST\preset. No external ISO software needed.
 
-use crate::fat::{self, ByteIo, FatFs};
+use super::fat::{self, ByteIo, FatFs};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// In-memory volume used to build the FAT boot image.
 pub struct MemIo(pub Vec<u8>);
@@ -31,9 +37,14 @@ The boot menu offers: Live (try without installing), Install GH.OS.T, Safe mode.
 Installation works completely offline.\r\n\r\n\
 USB stick: write ghost.iso or ghost-usb.img with Rufus (DD mode), balenaEtcher or dd.\r\n";
 
-/// Build the FAT16 EFI boot image (\EFI\BOOT\BOOTX64.EFI + \GHOST\media.cfg).
-pub fn efiboot_image(efi: &[u8], clock: fat::Clock) -> Result<Vec<u8>, String> {
-    let mib = (efi.len() / (1024 * 1024) + 6).max(8);
+/// Folder in the boot image holding presets (settings.conf, wifi.conf, account.conf,
+/// drivers.conf) that a live session or installation from this media starts with.
+pub const PRESET_DIR: &str = "/GHOST/preset";
+
+/// Build the FAT16 EFI boot image (\EFI\BOOT\BOOTX64.EFI + \GHOST\media.cfg + presets).
+pub fn efiboot_image(efi: &[u8], presets: &[(&str, &[u8])], clock: fat::Clock) -> Result<Vec<u8>, String> {
+    let extra: usize = presets.iter().map(|p| p.1.len()).sum();
+    let mib = ((efi.len() + extra) / (1024 * 1024) + 6).max(8);
     let mut io = MemIo(vec![0u8; mib * 1024 * 1024]);
     fat::format_fat16(&mut io, "GHOSTBOOT", 0x6057_1501)?;
     let mut fs = FatFs::open(io, false, clock)?;
@@ -42,6 +53,12 @@ pub fn efiboot_image(efi: &[u8], clock: fat::Clock) -> Result<Vec<u8>, String> {
     }
     fs.write("/EFI/BOOT/BOOTX64.EFI", efi)?;
     fs.write("/GHOST/media.cfg", MEDIA_CFG.as_bytes())?;
+    if !presets.is_empty() {
+        fs.mkdir(PRESET_DIR)?;
+        for (name, data) in presets {
+            fs.write(&format!("{PRESET_DIR}/{name}"), data)?;
+        }
+    }
     Ok(fs.into_inner().0)
 }
 
@@ -82,9 +99,9 @@ fn pad_str(buf: &mut [u8], s: &str) {
 }
 
 /// Build a hybrid ISO. Returns the image bytes.
-pub fn build_iso(efi: &[u8], clock: fat::Clock, volume_id: &str) -> Result<Vec<u8>, String> {
+pub fn build_iso(efi: &[u8], presets: &[(&str, &[u8])], clock: fat::Clock, volume_id: &str) -> Result<Vec<u8>, String> {
     const B: usize = 2048;
-    let boot = efiboot_image(efi, clock)?;
+    let boot = efiboot_image(efi, presets, clock)?;
     let (y, mo, d, h, mi, s) = clock();
     let date = [(y - 1900) as u8, mo as u8, d as u8, h as u8, mi as u8, s as u8, 0];
     let readme = README.as_bytes();

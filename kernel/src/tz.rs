@@ -25,6 +25,7 @@ pub struct Zone {
     pub offset: i32,
     pub dst: Dst,
     /// Search terms (cities / countries).
+    #[allow(dead_code)]
     pub keywords: &'static str,
 }
 
@@ -166,10 +167,12 @@ pub fn display_offset() -> i64 {
     offset_at(zone(), rtc::epoch_now()) as i64
 }
 
-/// Change a setting from the UI. Changing the time zone (or how the hardware clock keeps time)
-/// keeps the real time the same and rewrites the hardware clock, like Windows.
+/// Change a setting from the UI. Once the real time is known (synced from the internet or set by
+/// hand), changing the time zone or how the hardware clock keeps time keeps that time and
+/// rewrites the hardware clock, like Windows. Before that, the hardware clock is all there is:
+/// the change just says how to read it (so picking your zone doesn't shift a clock that was right).
 pub fn set_setting(key: &str, v: i32) {
-    if key == "timezone" || key == "rtc_local" {
+    if (key == "timezone" || key == "rtc_local") && rtc::trusted() {
         let utc = rtc::epoch_now();
         settings::set(key, v);
         rtc::set_utc(utc);
@@ -190,14 +193,4 @@ pub fn current_label() -> String {
 /// Zone name without the "(UTC+xx:xx) " prefix.
 pub fn short(name: &str) -> &str {
     name.split_once(") ").map(|(_, n)| n).unwrap_or(name)
-}
-
-/// Case-insensitive search over names and keywords.
-pub fn matches(i: usize, q: &str) -> bool {
-    if q.is_empty() {
-        return true;
-    }
-    let q = q.to_lowercase();
-    let z = &ZONES[i];
-    z.name.to_lowercase().contains(&q) || z.keywords.contains(&q)
 }

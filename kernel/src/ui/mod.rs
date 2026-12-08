@@ -203,6 +203,7 @@ pub struct Desktop {
     lock_wall: Option<Canvas>,
     time_sync_ms: u64,
     battery_seen: Option<(u8, bool, Option<bool>)>,
+    rtc_check: u32,
     /// Uptime when the hardware report was last written (0 = not yet).
     hw_report_ms: u64,
     sub_x: f32,
@@ -294,6 +295,7 @@ impl Desktop {
             lock_wall: None,
             time_sync_ms: 0,
             battery_seen: None,
+            rtc_check: 0,
             hw_report_ms: 0,
             sub_x: 0.0,
             sub_y: 0.0,
@@ -591,6 +593,18 @@ impl Desktop {
             Action::Shutdown => self.power(true),
             Action::Reboot => self.power(false),
             Action::CheckUpdates(manual) => self.check_updates(manual),
+            Action::WriteMedia(disk) => {
+                let name = crate::bootmaker::usb_drives().into_iter().find(|d| d.0 == disk).map(|d| d.1).unwrap_or_else(|| "the drive".into());
+                self.sys.actions.push(Action::Prompt {
+                    title: format!("Erase {name}?"),
+                    body: "Everything on this drive will be replaced by GH.OS.T. This can't be undone.".into(),
+                    buttons: alloc::vec![("Erase and write".into(), Action::WriteMediaNow(disk)), ("Cancel".into(), Action::Nothing)],
+                });
+            }
+            Action::WriteMediaNow(disk) => match crate::bootmaker::write_usb(&mut self.sys, disk) {
+                Ok(msg) => self.sys.notify("Bootable USB drive ready", &msg, Level::Success),
+                Err(e) => self.sys.notify("Couldn't write the USB drive", &e, Level::Warning),
+            },
             Action::WifiConnect { ssid, password } => crate::wifi::connect(&ssid, &password, ""),
             Action::WifiDisconnect => crate::wifi::disconnect(),
             Action::WifiForget(ssid) => crate::wifi::forget(&ssid),
@@ -792,6 +806,10 @@ impl Desktop {
                 crate::wifi::connect(&ssid, text, "");
                 self.flyout = Flyout::Network;
             }
+            AskThen::SaveIso => match crate::bootmaker::save(&mut self.sys, text) {
+                Ok(msg) => self.sys.notify("Bootable ISO saved", &msg, Level::Success),
+                Err(e) => self.sys.notify("Couldn't create the ISO", &e, Level::Warning),
+            },
             AskThen::SetTime => match parse_datetime(text) {
                 Some((y, mo, d, h, mi, s)) => {
                     let utc = rtc::local_to_utc(y, mo, d, h, mi, s);
@@ -2008,6 +2026,10 @@ impl Desktop {
             if now - self.time_sync_ms >= 1000 {
                 self.time_sync_ms = now;
                 crate::timesync::tick();
+                self.rtc_check += 1;
+                if self.rtc_check % 60 == 0 {
+                    crate::drivers::rtc::resync();
+                }
                 let b = crate::acpi::battery().map(|b| (b.percent, b.charging, crate::acpi::ac_online()));
                 if b != self.battery_seen {
                     self.battery_seen = b;
@@ -3012,7 +3034,7 @@ fn battery_glyph(cv: &mut Canvas, r: Rect, percent: u8, plugged: bool, th: &Them
 }
 
 /// "2026-12-07 18:30" (seconds optional) -> (year, month, day, hour, minute, second).
-fn parse_datetime(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
+pub fn parse_datetime(s: &str) -> Option<(i64, u32, u32, u32, u32, u32)> {
     let s = s.trim().replace('T', " ");
     let (date, time) = s.split_once(' ')?;
     let d: Vec<&str> = date.split(['-', '/', '.']).collect();

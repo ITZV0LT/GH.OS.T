@@ -18,6 +18,7 @@ pub mod pci;
 pub mod ps2;
 pub mod rtc;
 pub mod rtl8168;
+pub mod rtl8188ee;
 pub mod rtw88;
 pub mod serial_uart;
 pub mod touchpad;
@@ -139,6 +140,7 @@ fn builtin_drivers() -> Vec<Box<dyn Driver>> {
         Box::new(wifisim::WifiSim::default()),
         Box::new(iwlwifi::IwlWifi::default()),
         Box::new(rtw88::Rtw88::default()),
+        Box::new(rtl8188ee::Rtl8188ee::default()),
         Box::new(rtl8168::Rtl8168::default()),
         Box::new(wifi::Wifi::default()),
     ]

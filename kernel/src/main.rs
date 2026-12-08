@@ -11,6 +11,7 @@ extern crate alloc;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod acpi;
+mod bootmaker;
 mod apps;
 mod arch;
 mod bootmedia;
@@ -191,6 +192,7 @@ fn main() -> Status {
     let (new_volumes, _) = storage::volumes::rescan();
     let persistent = setup::mount_persistence(&mut vfs);
     setup::seed(&mut vfs, persistent);
+    bootmedia::apply_presets(&mut vfs);
     match vfs.read_string("/system/config/settings.conf") {
         Ok(text) if !safe => settings::load(&text),
         Ok(_) => {}

@@ -13,7 +13,7 @@ static MANIFEST: Manifest = Manifest {
     name: "Wi-Fi adapters",
     version: "0.1.0",
     kind: Kind::Network,
-    description: "Detects Intel, Realtek, MediaTek, Qualcomm and Broadcom Wi-Fi cards. Intel AX200 and Realtek RTL8821CE connect through their built-in drivers.",
+    description: "Detects Intel, Realtek, MediaTek, Qualcomm and Broadcom Wi-Fi cards. Intel AX200, Realtek RTL8821CE and RTL8188EE connect through their built-in drivers.",
     essential: false,
 };
 
@@ -21,6 +21,7 @@ static MANIFEST: Manifest = Manifest {
 const KNOWN: &[(u16, u16, &str, &str)] = &[
     (0x8086, 0x2723, "Intel Wi-Fi 6 AX200", "iwlwifi-cc-a0-77.ucode"),
     (0x10EC, 0xB821, "Realtek RTL8821CE", "rtw8821c_fw.bin"),
+    (0x10EC, 0x8179, "Realtek RTL8188EE", "rtl8188efw.bin"),
     (0x10EC, 0xD723, "Realtek RTL8723DE", "rtw8723d_fw.bin"),
     (0x10EC, 0x8852, "Realtek RTL8852AE", "rtw8852a_fw.bin"),
     (0x10EC, 0xA85A, "Realtek RTL8852AE", "rtw8852a_fw.bin"),
@@ -60,6 +61,7 @@ pub struct Adapter {
 const DRIVERS: &[(&str, u16, &[u16])] = &[
     ("iwlwifi", 0x8086, &[0x2723]),
     ("rtw88", 0x10EC, &[0xC821, 0xB821, 0xC820, 0xC82A, 0xC82B]),
+    ("rtl8188ee", 0x10EC, &[0x8179]),
 ];
 
 impl Adapter {

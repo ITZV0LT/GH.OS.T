@@ -33,11 +33,31 @@ pub struct Probe {
 }
 
 static PAYLOAD: spin::Once<Vec<u8>> = spin::Once::new();
+static PRESETS: spin::Once<Vec<(&'static str, Vec<u8>)>> = spin::Once::new();
 static MODE: spin::Once<(Media, Mode)> = spin::Once::new();
 
 /// The GH.OS.T binary we booted from (what the installer copies to the target disk).
 pub fn payload() -> Option<&'static [u8]> {
     PAYLOAD.get().map(|v| v.as_slice())
+}
+
+/// Files baked into custom installation media by Settings > Create bootable media
+/// (settings.conf, wifi.conf, account.conf, drivers.conf from \GHOST\preset).
+pub fn presets() -> &'static [(&'static str, Vec<u8>)] {
+    PRESETS.get().map(|v| v.as_slice()).unwrap_or(&[])
+}
+
+/// Give a session from custom media its presets: they become this session's configuration
+/// (the media itself is read-only, so the files only live in memory) and the installer
+/// carries them to the new system.
+pub fn apply_presets(vfs: &mut crate::fs::Vfs) {
+    for (name, data) in presets() {
+        let path = alloc::format!("/system/config/{name}");
+        if vfs.read(&path).is_err() {
+            let _ = vfs.write(&path, data);
+            crate::klog!("boot media: preset {name} applied");
+        }
+    }
 }
 
 pub fn media() -> Media {
@@ -77,6 +97,21 @@ pub fn probe() -> Probe {
         PAYLOAD.call_once(|| bin);
     }
     if p.media == Media::Installer {
+        let mut found = Vec::new();
+        for (name, path) in [
+            ("settings.conf", uefi::cstr16!("GHOST\\preset\\settings.conf")),
+            ("wifi.conf", uefi::cstr16!("GHOST\\preset\\wifi.conf")),
+            ("account.conf", uefi::cstr16!("GHOST\\preset\\account.conf")),
+            ("drivers.conf", uefi::cstr16!("GHOST\\preset\\drivers.conf")),
+        ] {
+            if let Ok(d) = fs.read(path) {
+                found.push((name, d));
+            }
+        }
+        if !found.is_empty() {
+            crate::klog!("boot media: custom media with presets {:?}", found.iter().map(|f| f.0).collect::<Vec<_>>());
+            PRESETS.call_once(|| found);
+        }
         return p; // read-only by design; never write to the installer
     }
     let path = uefi::cstr16!("GHOST\\boot.id");

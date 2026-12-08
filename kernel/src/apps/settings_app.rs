@@ -18,6 +18,8 @@ const T_RESET: u32 = 2;
 const T_CHECK: u32 = 3;
 const T_SYNC: u32 = 4;
 const T_SETTIME: u32 = 5;
+const T_ISO: u32 = 6;
+const T_USB: u32 = 7;
 const T_CAT: u32 = 10;
 const T_DRV: u32 = 300;
 const T_SET: u32 = 1000;
@@ -170,7 +172,18 @@ impl SettingsApp {
                     None => rows.push(("Ethernet".into(), "No supported adapter found".into())),
                 }
                 Self::info_card(cv, th, x, y, w, "Ethernet", &rows);
-                let wifi: Vec<(String, String)> = crate::drivers::wifi::adapters().into_iter().map(|a| (a.name.clone(), format!("{} (PCI ID {:04X}:{:04X})", a.status(), a.dev.vendor, a.dev.device))).collect();
+                // one row per fact: an adapter's name can be long, and the label column is narrow
+                let wifi: Vec<(String, String)> = crate::drivers::wifi::adapters()
+                    .into_iter()
+                    .flat_map(|a| {
+                        [
+                            ("Adapter".into(), a.name.clone()),
+                            ("PCI ID".into(), format!("{:04X}:{:04X}", a.dev.vendor, a.dev.device)),
+                            ("Driver".into(), a.driver.unwrap_or("none built in").into()),
+                            ("Status".into(), a.status()),
+                        ]
+                    })
+                    .collect();
                 let wifi = if wifi.is_empty() { alloc::vec![("Wi-Fi".into(), "No wireless adapter found".into())] } else { wifi };
                 Self::info_card(cv, th, x, y, w, "Wi-Fi", &wifi);
             }
@@ -236,6 +249,36 @@ impl SettingsApp {
                 Self::info_card(cv, th, x, y, w, "Watchdog", &rows);
             }
             Cat::Drivers => self.draw_drivers(cv, th, x, y, w, sys),
+            Cat::Media => {
+                let chosen = crate::bootmaker::chosen();
+                let size = crate::bootmedia::payload().map(|p| crate::fs::human_size(p.len() as u64)).unwrap_or_else(|| "not available".into());
+                let usb = crate::bootmaker::usb_drives();
+                let rows = alloc::vec![
+                    ("System".into(), format!("GH.OS.T {} ({size})", crate::VERSION)),
+                    ("Carries over".into(), if chosen.is_empty() { "nothing: a standard installation ISO".to_string() } else { chosen.join(", ") }),
+                    ("USB drives".into(), if usb.is_empty() { "none plugged in".to_string() } else { usb.iter().map(|u| u.1.clone()).collect::<Vec<_>>().join(", ") }),
+                    ("Last result".into(), crate::bootmaker::last().unwrap_or_else(|| "-".into())),
+                ];
+                Self::info_card(cv, th, x, y, w, "Bootable media", &rows);
+                let b1 = Rect::new(x, *y, 190, 36);
+                self.hits.add(b1, T_ISO);
+                widgets::button(cv, th, b1, "Save ISO file...", true, self.hover == Some(T_ISO));
+                let b2 = Rect::new(x + 202, *y, 220, 36);
+                if !usb.is_empty() {
+                    self.hits.add(b2, T_USB);
+                }
+                widgets::button(cv, th, b2, "Write to USB drive...", false, !usb.is_empty() && self.hover == Some(T_USB));
+                *y += 50;
+                *y += font::draw_wrapped(
+                    cv,
+                    x,
+                    *y,
+                    "The media boots any UEFI PC with Secure Boot off, from a DVD or a USB stick (write the ISO with Rufus in DD mode or balenaEtcher, or here), and opens the usual Live / Install menu with what you carry over already applied.",
+                    th.faint,
+                    Style::Body,
+                    w,
+                ) + 14;
+            }
             _ => {}
         }
     }
@@ -463,6 +506,23 @@ impl App for SettingsApp {
                         Ok(d) => sys.notify("Clock synced", &if d.abs() <= 1 { "Your clock was already right.".to_string() } else { format!("Your clock was off by {} s.", d.abs()) }, crate::apps::Level::Success),
                         Err(e) => sys.notify("Couldn't sync the clock", &e, crate::apps::Level::Warning),
                     },
+                    T_ISO => sys.actions.push(Action::Ask {
+                        title: "Save a bootable ISO".into(),
+                        body: "Save the ISO file as:".into(),
+                        initial: crate::bootmaker::default_path(),
+                        ok: "Create".into(),
+                        then: crate::apps::AskThen::SaveIso,
+                    }),
+                    T_USB => {
+                        let drives = crate::bootmaker::usb_drives();
+                        let mut buttons: Vec<(String, Action)> = drives.iter().map(|(id, name)| (name.clone(), Action::WriteMedia(*id))).collect();
+                        buttons.push(("Cancel".into(), Action::Nothing));
+                        sys.actions.push(Action::Prompt {
+                            title: "Write GH.OS.T to a USB drive".into(),
+                            body: "Pick the drive. Everything on it will be replaced by GH.OS.T.".into(),
+                            buttons,
+                        });
+                    }
                     T_SETTIME => {
                         let t = crate::ui::local_time();
                         sys.actions.push(Action::Ask {

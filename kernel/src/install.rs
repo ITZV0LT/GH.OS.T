@@ -344,6 +344,9 @@ pub struct Plan {
     pub password: String,
     pub settings_conf: String,
     pub drivers_conf: String,
+    /// account.conf to install as is (an account that came with custom media).
+    pub account_conf: Option<String>,
+    pub wifi_conf: Option<String>,
 }
 
 pub struct Job {
@@ -460,7 +463,11 @@ impl Job {
                 }
                 fs.write("/GHOST/config/settings.conf", self.plan.settings_conf.as_bytes())?;
                 fs.write("/GHOST/config/drivers.conf", self.plan.drivers_conf.as_bytes())?;
-                fs.write("/GHOST/config/account.conf", account_conf(&self.plan.user, &self.plan.password).as_bytes())?;
+                let account = self.plan.account_conf.clone().unwrap_or_else(|| account_conf(&self.plan.user, &self.plan.password));
+                fs.write("/GHOST/config/account.conf", account.as_bytes())?;
+                if let Some(w) = &self.plan.wifi_conf {
+                    fs.write("/GHOST/config/wifi.conf", w.as_bytes())?;
+                }
                 for (path, data) in crate::setup::installed_home() {
                     fs.write(&format!("/GHOST/home/{path}"), &data)?;
                 }

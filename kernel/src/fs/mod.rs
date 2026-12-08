@@ -8,6 +8,7 @@ pub mod exfat;
 pub mod ext4;
 pub mod fat;
 pub mod magic;
+pub mod media;
 pub mod ramfs;
 
 use alloc::boxed::Box;

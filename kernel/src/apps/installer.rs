@@ -16,7 +16,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-const PAGES: &[&str] = &["Welcome", "Region & time", "Account", "Look & feel", "Drivers & security", "Disk", "Summary", "Install"];
+const PAGES: &[&str] = &["Welcome", "Date & time", "Account", "Look & feel", "Drivers & security", "Disk", "Summary", "Install"];
 const P_WELCOME: usize = 0;
 const P_REGION: usize = 1;
 const P_ACCOUNT: usize = 2;
@@ -30,8 +30,6 @@ const T_BACK: u32 = 1;
 const T_NEXT: u32 = 2;
 const T_FIELD: u32 = 100;
 const T_PART: u32 = 1000;
-const T_TZ: u32 = 5000;
-const TZ_ROW: i32 = 34;
 
 #[derive(Clone, Copy, PartialEq)]
 enum FieldKind {
@@ -40,7 +38,6 @@ enum FieldKind {
     Driver(usize),
     Disk(usize),
     Check(usize),
-    TzList,
 }
 
 #[derive(Clone)]
@@ -58,12 +55,12 @@ pub struct Installer {
     fields: Vec<(Rect, FieldKind)>,
     hits: Hits,
     hover: Option<u32>,
-    /// 0 = user name, 1 = password, 2 = confirm
-    /// 0 = user name, 1 = password, 2 = confirm, 3 = time zone search
+    /// 0 = user name, 1 = password, 2 = confirm, 3 = date and time
     text: [String; 4],
-    tz_scroll: i32,
-    tz_rect: Rect,
-    tz_reveal: bool,
+    /// The date and time field was typed in (otherwise it follows the clock).
+    time_edited: bool,
+    /// account.conf that came with custom media (Settings > Create bootable media).
+    preset_account: Option<String>,
     drivers_on: Vec<bool>,
     disk_options: Vec<DiskOption>,
     disk_sel: Option<usize>,
@@ -77,16 +74,17 @@ pub struct Installer {
 
 impl Installer {
     pub fn new(sys: &mut Sys) -> Self {
+        let preset_account = crate::bootmedia::presets().iter().any(|p| p.0 == "account.conf").then(|| sys.vfs.read_string("/system/config/account.conf").ok()).flatten();
+        let preset_name = preset_account.as_deref().and_then(|a| a.lines().find_map(|l| l.strip_prefix("name="))).map(|n| n.trim().to_string());
         Installer {
             page: 0,
             focus: 0,
             fields: Vec::new(),
             hits: Hits::default(),
             hover: None,
-            text: [String::from("ghost"), String::new(), String::new(), String::new()],
-            tz_scroll: 0,
-            tz_rect: Rect::default(),
-            tz_reveal: true,
+            text: [preset_name.unwrap_or_else(|| String::from("ghost")), String::new(), String::new(), String::new()],
+            time_edited: false,
+            preset_account,
             drivers_on: sys.drivers.entries.iter().map(|e| e.state != State::Disabled).collect(),
             disk_options: Vec::new(),
             disk_sel: None,
@@ -141,6 +139,9 @@ impl Installer {
                 Some("Use letters, numbers, '-', '_' or '.' in the user name.".into())
             }
             P_ACCOUNT if self.text[1] != self.text[2] => Some("The passwords don't match.".into()),
+            P_REGION if self.time_edited && crate::ui::parse_datetime(&self.text[3]).is_none() => {
+                Some("Type the date and time like 2026-12-08 14:30 (24-hour clock).".into())
+            }
             P_DISK if self.disk_sel.is_none() => Some("Choose where to install GH.OS.T.".into()),
             P_SUMMARY if self.disk_sel.is_some_and(|s| self.disk_options[s].erase) && !self.checks[0] => {
                 Some("Tick the box to confirm that the disk will be erased.".into())
@@ -165,6 +166,9 @@ impl Installer {
         }
         if self.page == P_SUMMARY {
             self.start(sys);
+        }
+        if self.page == P_REGION && self.time_edited {
+            self.apply_time();
         }
         self.go(self.page + 1);
     }
@@ -191,6 +195,12 @@ impl Installer {
             password: self.text[1].clone(),
             settings_conf: settings::serialize(),
             drivers_conf: disabled.join("\n"),
+            // an account that came with the media keeps its password unless a new one was typed
+            account_conf: self.preset_account.as_ref().filter(|_| self.text[1].is_empty()).map(|a| {
+                let name = self.text[0].trim();
+                a.lines().map(|l| if l.starts_with("name=") { format!("name={name}") } else { l.to_string() }).collect::<Vec<_>>().join("\n") + "\n"
+            }),
+            wifi_conf: sys.vfs.read_string("/system/config/wifi.conf").ok(),
         };
         crate::klog!("install: starting on disk{}", opt.disk_id);
         self.job = Some(Job::new(plan));
@@ -202,11 +212,12 @@ impl Installer {
             FieldKind::Setting(key) => {
                 let Some(d) = settings::def(key) else { return };
                 let v = settings::get(key);
-                match d.kind {
-                    Kind::Toggle => settings::set(key, (v == 0) as i32),
-                    Kind::Choice(_) => settings::set(key, v + if delta < 0 { -1 } else { 1 }),
-                    Kind::Slider { step, .. } => settings::set(key, v + delta.signum() * step),
-                }
+                let nv = match d.kind {
+                    Kind::Toggle => (v == 0) as i32,
+                    Kind::Choice(_) => v + if delta < 0 { -1 } else { 1 },
+                    Kind::Slider { step, .. } => v + delta.signum() * step,
+                };
+                crate::tz::set_setting(key, nv);
             }
             FieldKind::Driver(k) => {
                 if let Some(b) = self.drivers_on.get_mut(k) {
@@ -216,128 +227,37 @@ impl Installer {
             FieldKind::Disk(k) => self.disk_sel = Some(k),
             FieldKind::Check(k) => self.checks[k] = !self.checks[k],
             FieldKind::Text(_) => {}
-            FieldKind::TzList => self.tz_step(if delta < 0 { -1 } else { 1 }),
         }
     }
 
-    fn tz_filtered(&self) -> Vec<usize> {
-        (0..crate::tz::ZONES.len()).filter(|&i| crate::tz::matches(i, self.text[3].trim())).collect()
+    /// Set the clock to the typed local date and time (in the chosen time zone).
+    fn apply_time(&mut self) {
+        let Some((y, mo, d, h, mi, se)) = crate::ui::parse_datetime(&self.text[3]) else { return };
+        crate::drivers::rtc::set_utc(crate::drivers::rtc::local_to_utc(y, mo, d, h, mi, se));
+        // a typed time stays put: internet time would replace it using a zone that may be wrong
+        settings::set("ntp", 0);
+        self.time_edited = false;
     }
 
-    /// Move the time zone selection within the filtered list.
-    fn tz_step(&mut self, delta: i32) {
-        let list = self.tz_filtered();
-        if list.is_empty() {
-            return;
-        }
-        let cur = settings::get("timezone") as usize;
-        let pos = list.iter().position(|&i| i == cur);
-        let next = match pos {
-            Some(p) => (p as i32 + delta).clamp(0, list.len() as i32 - 1) as usize,
-            None => 0,
-        };
-        settings::set("timezone", list[next] as i32);
-        self.tz_reveal = true;
-    }
-
-    /// After the search changes: keep the selection if it still matches, else pick the first match.
-    fn tz_search_changed(&mut self) {
-        let list = self.tz_filtered();
-        let cur = settings::get("timezone") as usize;
-        if !list.contains(&cur) {
-            if let Some(&first) = list.first() {
-                settings::set("timezone", first as i32);
-            }
-        }
-        self.tz_scroll = 0;
-        self.tz_reveal = true;
-    }
-
-    fn draw_tz(&mut self, cv: &mut Canvas, th: &Theme, sys: &Sys, x: i32, y: &mut i32, w: i32) {
-        use crate::tz;
-        font::draw(cv, x, *y, "Time zone", th.accent, Style::Bold);
+    fn draw_clock(&mut self, cv: &mut Canvas, th: &Theme, sys: &Sys, x: i32, y: &mut i32, w: i32) {
+        font::draw(cv, x, *y, "Date and time", th.accent, Style::Bold);
         *y += 26;
-        // search box
+        if !self.time_edited {
+            let t = crate::ui::local_time();
+            self.text[3] = format!("{}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute);
+        }
         let idx = self.fields.len();
-        let sr = Rect::new(x, *y, w, 38);
-        self.fields.push((sr, FieldKind::Text(3)));
-        self.hits.add(sr, T_FIELD + idx as u32);
-        widgets::text_field(cv, th, sr, &self.text[3], "Search by city, country or offset (e.g. Chicago, Germany, +05:30)", idx == self.focus, sys.blink);
-        icons::draw(cv, Icon::Search, Rect::new(sr.right() - 30, sr.y + 10, 18, 18), th.dim);
-        *y += 46;
-        // list
-        let idx = self.fields.len();
-        let lr = Rect::new(x, *y, w, TZ_ROW * 7 + 8);
-        self.tz_rect = lr;
-        self.fields.push((lr, FieldKind::TzList));
-        self.hits.add(lr, T_FIELD + idx as u32);
-        cv.round_rect(lr, th.radius.min(8), th.bg, 255);
-        cv.round_stroke(lr, th.radius.min(8), if idx == self.focus { th.accent } else { th.border }, 255);
-        let list = self.tz_filtered();
-        let cur = settings::get("timezone") as usize;
-        let content = list.len() as i32 * TZ_ROW;
-        let view = lr.h - 8;
-        if self.tz_reveal {
-            if let Some(p) = list.iter().position(|&i| i == cur) {
-                let ry = p as i32 * TZ_ROW;
-                if ry < self.tz_scroll {
-                    self.tz_scroll = ry;
-                } else if ry + TZ_ROW > self.tz_scroll + view {
-                    self.tz_scroll = ry + TZ_ROW - view;
-                }
-            }
-            self.tz_reveal = false;
-        }
-        self.tz_scroll = self.tz_scroll.clamp(0, (content - view).max(0));
-        let old = cv.set_clip(lr.inset(4).intersect(&cv.clip()));
-        let now = crate::drivers::rtc::epoch_now();
-        let utc_now = if settings::on("rtc_local") { now - tz::offset_at(tz::zone(), now) as i64 * 60 } else { now };
-        if list.is_empty() {
-            font::draw(cv, lr.x + 16, lr.y + 14, "No time zone matches that search.", th.faint, Style::Body);
-        }
-        for (k, &i) in list.iter().enumerate() {
-            let row = Rect::new(lr.x + 4, lr.y + 4 + k as i32 * TZ_ROW - self.tz_scroll, lr.w - 8, TZ_ROW - 2);
-            if row.bottom() < lr.y || row.y > lr.bottom() {
-                continue;
-            }
-            self.hits.add(row.intersect(&lr), T_TZ + i as u32);
-            let sel = i == cur;
-            if sel {
-                cv.round_rect(row, 6, th.accent_soft(), 255);
-                cv.round_rect(Rect::new(row.x, row.y + 8, 3, row.h - 16), 1, th.accent, 255);
-            } else if self.hover == Some(T_TZ + i as u32) {
-                cv.round_rect(row, 6, th.hover, 255);
-            }
-            let z = &tz::ZONES[i];
-            let ty = row.y + (row.h - 16) / 2;
-            font::draw_fit(cv, row.x + 14, ty, z.name, if sel { th.text } else { th.dim }, if sel { Style::Bold } else { Style::Body }, row.w - 170);
-            let off = tz::offset_at(z, utc_now);
-            let t = crate::drivers::rtc::from_epoch(utc_now, off as i64);
-            let clock = format!("{:02}:{:02}", t.hour, t.minute);
-            font::draw(cv, row.right() - 60, ty, &clock, if sel { th.accent } else { th.faint }, Style::Body);
-            if off != z.offset {
-                widgets::pill(cv, row.right() - 120, row.y + 6, "DST", th.text, th.hover);
-            }
-        }
-        cv.set_clip(old);
-        widgets::scrollbar(cv, th, lr.inset(3), self.tz_scroll, content);
-        *y += lr.h + 12;
-        // offset band: UTC-12 .. UTC+14, the selected zone's hour highlighted
-        let z = tz::zone();
-        let off = tz::offset_at(z, utc_now);
-        let cells = 27;
-        let cw = w / cells;
-        for c in 0..cells {
-            let hour = c - 12;
-            let cell = Rect::new(x + c * cw, *y, cw - 2, 18);
-            let on = off.div_euclid(60) == hour;
-            cv.round_rect(cell, 3, if on { th.accent } else { blend(th.surface2, th.border, 120) }, 255);
-            if hour % 6 == 0 {
-                let lbl = if hour == 0 { String::from("UTC") } else { format!("{hour:+}") };
-                font::draw_center(cv, cell.x - 20, cell.w + 40, *y + 22, &lbl, th.faint, Style::Body);
-            }
-        }
+        let r = Rect::new(x, *y, w.min(360), 40);
+        self.fields.push((r, FieldKind::Text(3)));
+        self.hits.add(r, T_FIELD + idx as u32);
+        widgets::text_field(cv, th, r, &self.text[3], "2026-12-08 14:30", idx == self.focus, sys.blink);
         *y += 50;
+        let hint = if self.time_edited {
+            "This time is set when you press Next. Year-month-day, then hour:minute on a 24-hour clock."
+        } else {
+            "If this is wrong, type the correct date and time (year-month-day hour:minute, 24-hour clock)."
+        };
+        *y += font::draw_wrapped(cv, x, *y, hint, th.faint, Style::Body, w) + 18;
     }
 
     // ------------------------------------------------------------------ drawing helpers
@@ -469,7 +389,7 @@ impl App for Installer {
         let mut y = r.y + 40;
         let title = match self.page {
             P_WELCOME => "Welcome to GH.OS.T",
-            P_REGION => "Region & time",
+            P_REGION => "Date & time",
             P_ACCOUNT => "Your account",
             P_LOOK => "Look & feel",
             P_DRIVERS => "Drivers & security",
@@ -486,7 +406,7 @@ impl App for Installer {
                     "This wizard sets up GH.OS.T on this computer. Nothing is changed until the very last step,",
                     "and you can go back at any time before then.",
                     "",
-                    "You'll choose your region, an account, the look, drivers and Watchdog protection,",
+                    "You'll set the date and time, an account, the look, drivers and Watchdog protection,",
                     "and then where to install: a whole disk, or free space next to another system.",
                     "",
                     "Keyboard: Tab moves between options, arrows change them, Space toggles, Enter continues.",
@@ -507,19 +427,27 @@ impl App for Installer {
                 font::draw_fit(cv, x, y, &info, th.faint, Style::Body, w);
             }
             P_REGION => {
-                self.draw_tz(cv, th, sys, x, &mut y, w);
-                for k in ["rtc_local", "date_format", "tray_24h"] {
+                self.draw_clock(cv, th, sys, x, &mut y, w);
+                for k in ["date_format", "tray_24h", "rtc_local", "timezone"] {
                     self.setting_row(cv, th, x, &mut y, w, k);
                 }
-                let t = crate::ui::local_time();
-                let now = format!("Clock preview: {} {:02}:{:02}  ({})", crate::ui::format_date(&t), t.hour, t.minute, crate::tz::current_label());
-                font::draw(cv, x, y + 6, &now, th.accent, Style::Body);
+                font::draw_wrapped(
+                    cv,
+                    x,
+                    y + 4,
+                    "The time zone is optional: it's only needed for daylight saving changes and for setting the time from the internet later.",
+                    th.faint,
+                    Style::Body,
+                    w,
+                );
             }
             P_ACCOUNT => {
                 self.text_row(cv, th, sys, x, &mut y, w, "User name", 0, false);
                 self.text_row(cv, th, sys, x, &mut y, w, "Password (leave empty for no password)", 1, true);
                 self.text_row(cv, th, sys, x, &mut y, w, "Confirm password", 2, true);
-                let msg = if self.text[1].is_empty() {
+                let msg = if self.text[1].is_empty() && self.preset_account.is_some() {
+                    "This account came with the installation media: its password is kept. Type a new password to replace it."
+                } else if self.text[1].is_empty() {
                     "No password: GH.OS.T will start straight to the desktop."
                 } else {
                     "GH.OS.T will show a lock screen at startup. The password is stored only as a salted hash."
@@ -592,7 +520,10 @@ impl App for Installer {
                 let rows = [
                     ("Install to", opt.as_ref().map(|o| o.title.clone()).unwrap_or_default()),
                     ("Account", format!("{}{}", self.text[0], if self.text[1].is_empty() { "  (no password)" } else { "  (password protected)" })),
-                    ("Time zone", format!("{}  ({})", crate::tz::short(crate::tz::zone().name), crate::tz::current_label())),
+                    ("Date & time", {
+                        let t = crate::ui::local_time();
+                        format!("{} {:02}:{:02}  ({})", crate::ui::format_date(&t), t.hour, t.minute, crate::tz::current_label())
+                    }),
                     ("Look", format!("{}, {}", settings::ACCENTS[settings::get("accent") as usize % settings::ACCENTS.len()].0, crate::gfx::wallpaper::NAMES[settings::get("wallpaper") as usize % crate::gfx::wallpaper::NAMES.len()])),
                     ("Drivers", format!("{enabled} of {} enabled", self.drivers_on.len())),
                     ("Watchdog", if settings::on("wd_enabled") { settings::value_label(settings::def("wd_sensitivity").unwrap(), settings::get("wd_sensitivity")) } else { "off".to_string() }),
@@ -685,13 +616,6 @@ impl App for Installer {
                 self.hover = h;
                 c
             }
-            Mouse::Wheel { x, y, lines } => {
-                if self.page == P_REGION && self.tz_rect.contains(x, y) {
-                    self.tz_scroll -= lines * TZ_ROW;
-                    return true;
-                }
-                false
-            }
             Mouse::Down { x, y, .. } => {
                 match self.hits.at(x, y).map(|(t, _)| t) {
                     Some(T_NEXT) => self.key(KeyEvent { key: Key::Enter, mods: Default::default() }, sys),
@@ -700,11 +624,6 @@ impl App for Installer {
                         self.job = None;
                         self.failed = None;
                         self.go(p);
-                        true
-                    }
-                    Some(t) if t >= T_TZ => {
-                        settings::set("timezone", (t - T_TZ) as i32);
-                        self.focus = self.fields.iter().position(|f| f.1 == FieldKind::TzList).unwrap_or(self.focus);
                         true
                     }
                     Some(t) if t >= T_PART => {
@@ -731,38 +650,6 @@ impl App for Installer {
     fn key(&mut self, k: KeyEvent, sys: &mut Sys) -> bool {
         let n = self.fields.len().max(1);
         let focused = self.fields.get(self.focus).map(|f| f.1);
-        // Time zone list: arrows move the selection; typing searches.
-        if matches!(focused, Some(FieldKind::TzList) | Some(FieldKind::Text(3))) {
-            match k.key {
-                Key::Up if focused == Some(FieldKind::TzList) => {
-                    self.tz_step(-1);
-                    return true;
-                }
-                Key::Down if focused == Some(FieldKind::TzList) => {
-                    self.tz_step(1);
-                    return true;
-                }
-                Key::PageUp => {
-                    self.tz_step(-6);
-                    return true;
-                }
-                Key::PageDown => {
-                    self.tz_step(6);
-                    return true;
-                }
-                Key::Char(c) if !c.is_control() && !(c == ' ' && focused == Some(FieldKind::TzList)) => {
-                    self.text[3].push(c);
-                    self.tz_search_changed();
-                    return true;
-                }
-                Key::Backspace => {
-                    self.text[3].pop();
-                    self.tz_search_changed();
-                    return true;
-                }
-                _ => {}
-            }
-        }
         match k.key {
             Key::Tab if k.mods.shift => self.focus = (self.focus + n - 1) % n,
             Key::Tab | Key::Down => self.focus = (self.focus + 1) % n,
@@ -791,6 +678,9 @@ impl App for Installer {
             }
             key => {
                 if let Some(FieldKind::Text(which)) = focused {
+                    if which == 3 {
+                        self.time_edited = true;
+                    }
                     widgets::edit_line(&mut self.text[which], key);
                 } else {
                     return false;

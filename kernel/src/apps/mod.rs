@@ -179,6 +179,9 @@ pub enum Action {
     WifiForget(String),
     /// Look for a GH.OS.T update (true = asked by the user, so report "up to date" too).
     CheckUpdates(bool),
+    /// Settings > Create bootable media: confirm, then write the ISO over this USB disk.
+    WriteMedia(u32),
+    WriteMediaNow(u32),
     /// Download, verify and install the update found by the last check.
     InstallUpdate,
     StopDriver(usize, bool),
@@ -253,6 +256,8 @@ pub enum AskThen {
     NewFile(String),
     /// "YYYY-MM-DD HH:MM" local date and time to set the clock to.
     SetTime,
+    /// Path to save a bootable GH.OS.T ISO at.
+    SaveIso,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -20,6 +20,7 @@ mod exfat;
 #[path = "../../../kernel/src/fs/ext4.rs"]
 #[allow(dead_code)]
 mod ext4;
+#[path = "../../../kernel/src/fs/media.rs"]
 mod media;
 
 use fat::{ByteIo, FatFs};
@@ -316,7 +317,7 @@ fn main() {
         Some("selftest") => selftest(),
         Some("iso") if a.len() == 4 => {
             let efi = std::fs::read(&a[3]).unwrap_or_else(|e| die(&format!("{}: {e}", a[3])));
-            let iso = media::build_iso(&efi, clock, "GHOST_OS").unwrap_or_else(|e| die(&e));
+            let iso = media::build_iso(&efi, &[], clock, "GHOST_OS").unwrap_or_else(|e| die(&e));
             std::fs::write(&a[2], &iso).unwrap_or_else(|e| die(&e.to_string()));
             println!("created {} ({} MiB hybrid ISO: DVD/VM + USB)", a[2], iso.len() >> 20);
         }

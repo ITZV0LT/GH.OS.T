@@ -2,17 +2,21 @@
 //!
 //! GH.OS.T keeps time in UTC, like Windows. The hardware clock holds either local time (the
 //! default, "Hardware clock uses local time", which is what Windows does on the same PC) or UTC;
-//! the time zone converts between the two and decides what's displayed. Setting the time by hand,
-//! syncing it from the internet, or changing the time zone rewrites the hardware clock.
+//! the time zone converts between the two and decides what's displayed. Setting the time by hand
+//! or syncing it from the internet rewrites the hardware clock. The wall clock is re-read from the
+//! hardware clock every minute, so it can't drift even if the CPU clock was measured badly.
 
 use super::{Driver, Kind, Manifest};
 use crate::arch::{inb, outb};
 use alloc::format;
 use alloc::string::String;
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 /// The hardware clock's reading (seconds since 1970, in the clock's own zone) at uptime 0.
 static BOOT_RAW: AtomicI64 = AtomicI64::new(0);
+/// Set once the time came from the internet or was typed in this session: until then the
+/// hardware clock is the only source, and only its local reading is meaningful.
+static TRUSTED: AtomicBool = AtomicBool::new(false);
 
 fn cmos(reg: u8) -> u8 {
     unsafe {
@@ -89,7 +93,24 @@ pub fn set_utc(utc: i64) {
     let raw = if crate::settings::on("rtc_local") { utc + crate::tz::offset_at(crate::tz::zone(), utc) as i64 * 60 } else { utc };
     write_raw(raw);
     BOOT_RAW.store(raw - (crate::time::uptime_ms() / 1000) as i64, Ordering::Relaxed);
+    TRUSTED.store(true, Ordering::Relaxed);
     crate::klog!("rtc: clock set to {} UTC", fmt_utc(utc));
+}
+
+/// Whether the current UTC is known to be right (synced or set by hand this session).
+pub fn trusted() -> bool {
+    TRUSTED.load(Ordering::Relaxed)
+}
+
+/// Re-read the hardware clock and follow it if the wall clock has drifted (a badly measured CPU
+/// clock makes uptime run fast or slow). Called once a minute.
+pub fn resync() {
+    let raw = read_epoch() - (crate::time::uptime_ms() / 1000) as i64;
+    let old = BOOT_RAW.load(Ordering::Relaxed);
+    if (raw - old).abs() >= 2 {
+        BOOT_RAW.store(raw, Ordering::Relaxed);
+        crate::klog!("rtc: wall clock drifted {} s from the hardware clock; corrected", old - raw);
+    }
 }
 
 /// "2026-12-07 23:41:05" for logs.
