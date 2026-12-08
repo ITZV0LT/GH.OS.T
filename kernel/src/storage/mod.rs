@@ -39,6 +39,8 @@ pub struct DiskInfo {
     pub sector_size: u32,
     pub bus: Bus,
     pub removable: bool,
+    /// The medium refuses writes (an SD card with its lock switch on, a locked stick).
+    pub write_protected: bool,
     /// Id of the driver that owns the disk.
     pub driver: &'static str,
 }

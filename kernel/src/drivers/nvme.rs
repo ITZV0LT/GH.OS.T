@@ -283,7 +283,7 @@ fn init_controller(d: &Device) -> Result<Vec<Namespace>, String> {
         out.push(Namespace {
             ctrl: ctrl.clone(),
             nsid,
-            info: DiskInfo { model: name, serial: serial.clone(), sectors, sector_size: ss, bus: Bus::Nvme, removable: false, driver: MANIFEST.id },
+            info: DiskInfo { model: name, serial: serial.clone(), sectors, sector_size: ss, bus: Bus::Nvme, removable: false, write_protected: false, driver: MANIFEST.id },
         });
     }
     let _ = ctrl.lock().regs;

@@ -244,6 +244,7 @@ impl Driver for Ahci {
                     sector_size: 512,
                     bus: Bus::Sata,
                     removable: false,
+                    write_protected: false,
                     driver: MANIFEST.id,
                 };
                 let mut port = Port { base, bufs, info };

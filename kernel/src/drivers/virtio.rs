@@ -408,7 +408,7 @@ impl BlkDisk {
 
 impl BlockDevice for BlkDisk {
     fn info(&self) -> DiskInfo {
-        DiskInfo { model: format!("Virtio disk {}", self.index), serial: self.serial.clone(), sectors: self.sectors, sector_size: 512, bus: Bus::Virtio, removable: false, driver: BLK_MANIFEST.id }
+        DiskInfo { model: format!("Virtio disk {}", self.index), serial: self.serial.clone(), sectors: self.sectors, sector_size: 512, bus: Bus::Virtio, removable: false, write_protected: false, driver: BLK_MANIFEST.id }
     }
     fn read(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> Result<(), String> {
         let mut done = 0usize;

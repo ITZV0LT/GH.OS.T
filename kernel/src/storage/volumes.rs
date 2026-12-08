@@ -146,7 +146,7 @@ pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
                 let mk = move || part_io(disk_id2, &part2).unwrap_or(PartIo { disk: io.disk.clone(), start: 0, len: 0 });
                 if let Ok(mut drv) = Driver::open(mk, true) {
                     v.fs_type = Some(drv.type_name());
-                    v.can_write = drv.can_write();
+                    v.can_write = drv.can_write() && !info.write_protected;
                     v.label = drv.label();
                     if let (Some(bid), Driver::Fat(f)) = (&boot_id, &mut drv) {
                         if let Ok(d) = f.read("/GHOST/boot.id") {
