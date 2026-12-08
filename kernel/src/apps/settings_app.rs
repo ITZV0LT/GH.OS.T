@@ -174,7 +174,7 @@ impl SettingsApp {
                 }
                 Self::info_card(cv, th, x, y, w, "Ethernet", &rows);
                 // one row per fact: an adapter's name can be long, and the label column is narrow
-                let wifi: Vec<(String, String)> = crate::drivers::wifi::adapters()
+                let mut wifi: Vec<(String, String)> = crate::drivers::wifi::adapters()
                     .into_iter()
                     .flat_map(|a| {
                         [
@@ -185,6 +185,17 @@ impl SettingsApp {
                         ]
                     })
                     .collect();
+                if let Some(d) = crate::drivers::rtl8188e::usb_dongle() {
+                    let id = crate::drivers::rtl8188e::USB_ID;
+                    let status = match &d.error {
+                        Some(e) => format!("Didn't start: {e}"),
+                        None => crate::drivers::wifi::running_status(id).unwrap_or_else(|| "Starting".into()),
+                    };
+                    wifi.push(("Adapter".into(), format!("{} (USB)", d.name)));
+                    wifi.push(("USB ID".into(), format!("{:04X}:{:04X}", d.vid, d.pid)));
+                    wifi.push(("Driver".into(), id.into()));
+                    wifi.push(("Status".into(), status));
+                }
                 let wifi = if wifi.is_empty() { alloc::vec![("Wi-Fi".into(), "No wireless adapter found".into())] } else { wifi };
                 Self::info_card(cv, th, x, y, w, "Wi-Fi", &wifi);
             }

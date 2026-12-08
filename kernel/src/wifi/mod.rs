@@ -735,8 +735,23 @@ impl crate::net::Nic for WifiNic {
 static KNOWN_DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PENDING_KNOWN: Mutex<Vec<Profile>> = Mutex::new(Vec::new());
 
-/// Called by a chip driver once the card is up.
+/// Adapters set aside when another took over (a USB dongle plugged into a laptop with built-in
+/// Wi-Fi). When the active one goes away, the most recent comes back.
+static STANDBY: Mutex<Vec<(&'static str, String, Box<dyn WifiHw>)>> = Mutex::new(Vec::new());
+
+/// Called by a chip driver once the card is up. The newest adapter is the one in use; an
+/// adapter already running waits on standby.
 pub fn attach(driver: &'static str, name: String, hw: Box<dyn WifiHw>) {
+    let old = WIFI.lock().take();
+    if let Some(mut old) = old {
+        old.drop_link(true);
+        *PENDING_KNOWN.lock() = core::mem::take(&mut old.known);
+        crate::net::detach(old.driver);
+        crate::klog!("wifi: {name} takes over from {}", old.name);
+        if old.driver != driver {
+            STANDBY.lock().push((old.driver, old.name, old.hw));
+        }
+    }
     let mac = hw.mac();
     let known = core::mem::take(&mut *PENDING_KNOWN.lock());
     crate::klog!("wifi: {name} ready ({})", fmt_mac(&mac));
@@ -770,15 +785,30 @@ pub fn attach(driver: &'static str, name: String, hw: Box<dyn WifiHw>) {
 }
 
 pub fn detach(driver: &str) {
+    STANDBY.lock().retain(|s| s.0 != driver);
     let mut g = WIFI.lock();
     if g.as_ref().is_some_and(|m| m.driver == driver) {
         if let Some(mut m) = g.take() {
             m.drop_link(true);
-            PENDING_KNOWN.lock().extend(m.known);
+            *PENDING_KNOWN.lock() = m.known;
         }
         drop(g);
         crate::net::detach(driver);
+        let back = STANDBY.lock().pop();
+        if let Some((d, name, hw)) = back {
+            crate::klog!("wifi: back to {name}");
+            attach(d, name, hw);
+        }
     }
+}
+
+/// Is this driver's adapter running? Some(true): in use; Some(false): standing by while another
+/// adapter is in use.
+pub fn driver_state(driver: &str) -> Option<bool> {
+    if WIFI.lock().as_ref().is_some_and(|m| m.driver == driver) {
+        return Some(true);
+    }
+    STANDBY.lock().iter().any(|s| s.0 == driver).then_some(false)
 }
 
 /// Drive the Wi-Fi state machine (main loop, and while blocking network calls wait).

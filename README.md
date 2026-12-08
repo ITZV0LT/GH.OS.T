@@ -217,5 +217,5 @@ MIT. See [LICENSE](LICENSE). Third-party crates: `uefi`, `smoltcp`, `rustls`, `r
 Font License, see `tools/fonts`). Wi-Fi firmware is Intel's and Realtek's redistributable firmware
 from linux-firmware (their licences ship next to it); the RTL8821CE tables come from Linux's
 rtw88 driver under its BSD-3-Clause option, and the RTL8188EE driver follows FreeBSD's rtwn(4)
-(ISC licence, notice in `kernel/src/drivers/rtl8188ee.rs`). The ACPI interpreter is rust-osdev's
+(ISC licence, notice in `kernel/src/drivers/rtl8188e.rs`). The ACPI interpreter is rust-osdev's
 `acpi` crate (MIT/Apache-2.0), vendored with changes in `libs/acpi`.

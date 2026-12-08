@@ -20,11 +20,16 @@ pub fn text(sys: &Sys) -> String {
     let _ = writeln!(s);
     let _ = writeln!(s, "Wi-Fi:");
     let wifi = crate::drivers::wifi::adapters();
-    if wifi.is_empty() {
+    let dongle = crate::drivers::rtl8188e::usb_dongle();
+    if wifi.is_empty() && dongle.is_none() {
         let _ = writeln!(s, "  no wireless adapter found");
     }
     for a in wifi {
         let _ = writeln!(s, "  {} - PCI ID {:04X}:{:04X} at {} - {}", a.name, a.dev.vendor, a.dev.device, a.dev.location(), a.status());
+    }
+    if let Some(d) = dongle {
+        let st = d.error.map(|e| format!("didn't start: {e}")).or_else(|| crate::drivers::wifi::running_status(crate::drivers::rtl8188e::USB_ID)).unwrap_or_else(|| "starting".into());
+        let _ = writeln!(s, "  {} - USB ID {:04X}:{:04X} - {st}", d.name, d.vid, d.pid);
     }
     let _ = writeln!(s);
     let _ = writeln!(s, "Touchpad and battery (ACPI):");

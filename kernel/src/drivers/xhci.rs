@@ -1,7 +1,9 @@
 //! USB through xHCI host controllers: flash drives, card readers and external disks (USB mass
 //! storage, bulk-only transport with SCSI commands), keyboards and mice (HID), which stop
 //! getting the firmware's help once GH.OS.T owns the controller, and wired networking over USB:
-//! phone tethering and USB Ethernet adapters (CDC-ECM, CDC-NCM and Microsoft RNDIS).
+//! phone tethering and USB Ethernet adapters (CDC-ECM, CDC-NCM and Microsoft RNDIS). Realtek
+//! RTL8188EU Wi-Fi dongles are found here and handed to their chip driver (drivers/rtl8188e.rs)
+//! through a `UsbLink`.
 //!
 //! Written from the xHCI 1.2, USB 2.0/3.2, USB Mass Storage Bulk-Only 1.0, HID 1.11, USB CDC
 //! ECM 1.2 / NCM 1.0 and Microsoft RNDIS 1.0 specifications. Everything is polled: one command ring, one event ring and one transfer ring
@@ -28,7 +30,7 @@ static MANIFEST: Manifest = Manifest {
     name: "USB (xHCI)",
     version: "0.1.0",
     kind: Kind::Storage,
-    description: "USB 3 and USB 2 ports: flash drives, card readers and external disks, plus USB keyboards and mice.",
+    description: "USB 3 and USB 2 ports: flash drives, card readers and external disks, USB keyboards and mice, hubs, phone tethering, USB Ethernet and Realtek RTL8188EU Wi-Fi dongles.",
     essential: false,
 };
 
@@ -193,6 +195,7 @@ enum DevKind {
     Storage { disk: Option<u32> },
     Hub { ports: u8, ss: bool, speed: u8 },
     Net,
+    Wifi,
     Keyboard { dci: u8, last: [u8; 8], set1: Set1, repeat: Option<(u8, u64)> },
     Mouse { dci: u8, len: u32, layout: Option<crate::drivers::hid::MouseLayout>, ids: bool },
     Other,
@@ -650,6 +653,8 @@ impl Hc {
         }
         let dd = self.control(slot, 0x80, 6, 0x0100, 0, 18, None)?;
         let (vid, pid) = (u16::from_le_bytes([dd[8], dd[9]]), u16::from_le_bytes([dd[10], dd[11]]));
+        // Wi-Fi dongles speak a vendor protocol: only known ones are claimed
+        let wifi = super::rtl8188e::usb_name(vid, pid).is_some();
         // look at every configuration: USB Ethernet adapters often offer the standard CDC
         // interface only in their second one
         let mut best: Option<(Iface, Vec<u8>)> = None;
@@ -657,7 +662,7 @@ impl Hc {
             let Ok(c9) = self.control(slot, 0x80, 6, 0x0200 | index, 0, 9, None) else { continue };
             let total = u16::from_le_bytes([c9[2], c9[3]]).clamp(9, 1024);
             let Ok(cfg) = self.control(slot, 0x80, 6, 0x0200 | index, 0, total, None) else { continue };
-            if let Some(f) = parse_config(&cfg).into_iter().next() {
+            if let Some(f) = parse_config(&cfg, wifi).into_iter().next() {
                 if best.as_ref().is_none_or(|b| f.class.rank() < b.0.class.rank()) {
                     best = Some((f, cfg));
                 }
@@ -770,6 +775,24 @@ impl Hc {
                 busy_wait_us(150_000);
                 crate::klog!("usb: {}hub {vid:04x}:{pid:04x} with {hub_ports} ports on {at}", if ss { "USB 3 " } else { "" });
                 DevKind::Hub { ports: hub_ports, ss, speed }
+            }
+            Class::Wifi => {
+                let i = chosen.eps.iter().find(|e| e.attr & 3 == 2 && e.addr & 0x80 != 0).ok_or("no bulk IN endpoint")?;
+                let outs: Vec<&Ep> = chosen.eps.iter().filter(|e| e.attr & 3 == 2 && e.addr & 0x80 == 0).collect();
+                let Some(first) = outs.first() else { return Err("no bulk OUT endpoint".into()) };
+                let link = UsbLink {
+                    hc: hc_index,
+                    slot,
+                    generation,
+                    bulk_in: (i.dci(), i.addr),
+                    bulk_out: outs.iter().map(|e| (e.dci(), e.addr)).collect(),
+                    mps: first.mps.max(64) as usize,
+                    vid,
+                    pid,
+                };
+                crate::klog!("usb: Wi-Fi adapter {vid:04x}:{pid:04x} on {at}");
+                NEW_WIFI.lock().push(link);
+                DevKind::Wifi
             }
             Class::Ecm | Class::Ncm | Class::Rndis => {
                 let i = chosen.eps.iter().find(|e| e.attr & 3 == 2 && e.addr & 0x80 != 0).ok_or("no bulk IN endpoint")?;
@@ -996,8 +1019,11 @@ impl Hc {
         if !(512..=4096).contains(&bsize) || !bsize.is_power_of_two() {
             return Err(format!("unsupported block size {bsize}"));
         }
-        let disk = UsbDisk { hc: hc_index, generation, m: *m, blocks: last + 1, bsize, model: if model.is_empty() { format!("USB drive {vid:04x}:{pid:04x}") } else { model }, removable: inq[1] & 0x80 != 0 };
-        crate::klog!("usb: drive {} on slot {}: {} x {} B", disk.model, m.slot, disk.blocks, bsize);
+        // MODE SENSE(6), all pages: the write-protect bit is in the header's device byte
+        let write_protected = self.scsi_in(m, &[0x1A, 0, 0x3F, 0, 192, 0], 192).is_ok_and(|h| h.len() >= 4 && h[2] & 0x80 != 0);
+        let disk = UsbDisk { hc: hc_index, generation, m: *m, blocks: last + 1, bsize, model: if model.is_empty() { format!("USB drive {vid:04x}:{pid:04x}") } else { model }, removable: inq[1] & 0x80 != 0, write_protected };
+        let wp = if write_protected { " (write-protected)" } else { "" };
+        crate::klog!("usb: drive {} on slot {}: {} x {} B{wp}", disk.model, m.slot, disk.blocks, bsize);
         Ok(storage::register(Box::new(disk)))
     }
 
@@ -1016,6 +1042,7 @@ impl Hc {
             match d.kind {
                 DevKind::Storage { disk: Some(id) } => storage::unregister(id),
                 DevKind::Net => crate::net::detach(NET_ID),
+                DevKind::Wifi => GONE_WIFI.lock().push(d.generation),
                 _ => {}
             }
             crate::klog!("usb: {} unplugged", d.name);
@@ -1129,6 +1156,7 @@ fn interval_exp(speed: u8, b: u8) -> u32 {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Class {
+    Wifi,
     Storage,
     Keyboard,
     Mouse,
@@ -1142,13 +1170,14 @@ impl Class {
     /// Which interface wins when a device (or its configurations) offer several.
     fn rank(self) -> u8 {
         match self {
-            Class::Storage => 0,
-            Class::Ncm => 1,
-            Class::Ecm => 2,
-            Class::Rndis => 3,
-            Class::Keyboard => 4,
-            Class::Mouse => 5,
-            Class::Hub => 6,
+            Class::Wifi => 0,
+            Class::Storage => 1,
+            Class::Ncm => 2,
+            Class::Ecm => 3,
+            Class::Rndis => 4,
+            Class::Keyboard => 5,
+            Class::Mouse => 6,
+            Class::Hub => 7,
         }
     }
     fn label(self) -> &'static str {
@@ -1157,6 +1186,7 @@ impl Class {
             Class::Keyboard => "keyboard",
             Class::Mouse => "mouse",
             Class::Hub => "hub",
+            Class::Wifi => "Wi-Fi adapter",
             Class::Ecm | Class::Ncm | Class::Rndis => "network adapter",
         }
     }
@@ -1188,7 +1218,8 @@ struct Iface {
 }
 
 /// Interfaces GH.OS.T can drive, best first (a drive before a keyboard before a mouse).
-fn parse_config(c: &[u8]) -> Vec<Iface> {
+/// `wifi`: the device is a known Wi-Fi dongle, whose vendor-specific interface is wanted.
+fn parse_config(c: &[u8], wifi: bool) -> Vec<Iface> {
     let mut out: Vec<Iface> = Vec::new();
     let mut cur: Option<Iface> = None;
     // CDC data interface being read: (index in `out` of its network function, iface, alt)
@@ -1214,6 +1245,7 @@ fn parse_config(c: &[u8]) -> Vec<Iface> {
                 }
                 data = None;
                 let class = match (d[5], d[6], d[7]) {
+                    (0xFF, _, _) if wifi => Some(Class::Wifi),
                     (8, 1..=6, 0x50) => Some(Class::Storage),
                     (3, 1, 1) => Some(Class::Keyboard),
                     (3, _, 2) => Some(Class::Mouse),
@@ -1330,10 +1362,14 @@ struct UsbDisk {
     bsize: u32,
     model: String,
     removable: bool,
+    write_protected: bool,
 }
 
 impl UsbDisk {
     fn rw(&mut self, lba: u64, count: u32, buf: *mut u8, write: bool) -> Result<(), String> {
+        if write && self.write_protected {
+            return Err("the drive is write-protected".into());
+        }
         let mut hcs = HCS.lock();
         let hc = hcs.get_mut(self.hc).ok_or("USB controller gone")?;
         if !hc.devs.iter().any(|d| d.slot == self.m.slot && d.generation == self.generation) {
@@ -1365,12 +1401,19 @@ impl UsbDisk {
             loop {
                 match hc.bot(&self.m, &cdb, bytes as u32, !write) {
                     Ok(_) => break,
-                    Err(e) if tries < 2 => {
+                    Err(e) => {
+                        let (key, _) = hc.sense(&self.m);
+                        if write && key == 7 {
+                            // DATA PROTECT: retrying won't help
+                            self.write_protected = true;
+                            return Err("the drive is write-protected".into());
+                        }
+                        if tries >= 2 {
+                            return Err(e);
+                        }
                         tries += 1;
-                        let _ = hc.sense(&self.m);
                         crate::klog!("usb: {} {} at {at}: {e}, retrying", self.model, if write { "write" } else { "read" });
                     }
-                    Err(e) => return Err(e),
                 }
             }
             if !write {
@@ -1384,7 +1427,7 @@ impl UsbDisk {
 
 impl BlockDevice for UsbDisk {
     fn info(&self) -> DiskInfo {
-        DiskInfo { model: self.model.clone(), serial: String::new(), sectors: self.blocks, sector_size: self.bsize, bus: Bus::Usb, removable: true || self.removable, driver: MANIFEST.id }
+        DiskInfo { model: self.model.clone(), serial: String::new(), sectors: self.blocks, sector_size: self.bsize, bus: Bus::Usb, removable: true || self.removable, write_protected: self.write_protected, driver: MANIFEST.id }
     }
     fn read(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> Result<(), String> {
         self.rw(lba, count, buf.as_mut_ptr(), false)
@@ -1586,6 +1629,142 @@ impl crate::net::Nic for UsbNic {
     }
 }
 
+// ---------------------------------------------------------------- vendor functions (Wi-Fi dongles)
+/// Receive area at the start of the slot's bounce buffer (frames to send go at NET_TX).
+const LINK_RX: usize = 16384;
+
+/// A USB function with a vendor protocol, driven by a chip driver outside this module:
+/// register access through control requests, frames through bulk endpoints. Every call checks
+/// that the device is still plugged in, and takes the controller lock itself, so it must not be
+/// used from code that already holds it.
+pub struct UsbLink {
+    hc: usize,
+    slot: u8,
+    generation: u64,
+    /// (xHCI endpoint index, endpoint address)
+    bulk_in: (u8, u8),
+    /// Bulk OUT endpoints in the order the device lists them.
+    bulk_out: Vec<(u8, u8)>,
+    mps: usize,
+    pub vid: u16,
+    pub pid: u16,
+}
+
+/// Dongles found while enumerating; their driver starts them once the controller lock is free.
+static NEW_WIFI: spin::Mutex<Vec<UsbLink>> = spin::Mutex::new(Vec::new());
+/// Generations of dongles that were unplugged since the last look.
+static GONE_WIFI: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
+
+/// Start new dongles and drop unplugged ones (without the controller lock held: their driver
+/// makes USB requests of its own).
+fn service_wifi() {
+    let gone: Vec<u64> = core::mem::take(&mut *GONE_WIFI.lock());
+    for g in &gone {
+        super::rtl8188e::usb_gone(*g);
+    }
+    let new: Vec<UsbLink> = core::mem::take(&mut *NEW_WIFI.lock());
+    for link in new {
+        if gone.contains(&link.generation) {
+            continue;
+        }
+        if super::rtl8188e::usb_dongle().is_some() {
+            crate::klog!("usb: Wi-Fi adapter {:04x}:{:04x} not used: another USB Wi-Fi adapter is running", link.vid, link.pid);
+            continue;
+        }
+        super::rtl8188e::start_usb(link);
+    }
+}
+
+impl UsbLink {
+    fn with<T>(&self, f: impl FnOnce(&mut Hc) -> Result<T, String>) -> Result<T, String> {
+        let mut hcs = HCS.lock();
+        let hc = hcs.get_mut(self.hc).ok_or("USB stopped")?;
+        if !hc.devs.iter().any(|d| d.slot == self.slot && d.generation == self.generation) {
+            return Err("the device was unplugged".into());
+        }
+        f(hc)
+    }
+
+    /// Identifies this plugging-in of the device.
+    pub fn id(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn out_endpoints(&self) -> usize {
+        self.bulk_out.len()
+    }
+
+    /// A vendor control request that reads `len` bytes.
+    pub fn vendor_read(&self, req: u8, value: u16, index: u16, len: u16) -> Result<Vec<u8>, String> {
+        self.with(|hc| hc.control(self.slot, 0xC0, req, value, index, len, None))
+    }
+
+    /// A vendor control request that writes `data`.
+    pub fn vendor_write(&self, req: u8, value: u16, index: u16, data: &[u8]) -> Result<(), String> {
+        self.with(|hc| hc.control(self.slot, 0x40, req, value, index, data.len() as u16, Some(data)).map(|_| ()))
+    }
+
+    /// Send `data` on the `n`th bulk OUT endpoint, waiting until the device took it. A transfer
+    /// that's a whole number of packets is ended with a zero-length packet.
+    pub fn send(&self, n: usize, data: &[u8]) -> bool {
+        let Some(&(dci, addr)) = self.bulk_out.get(n) else { return false };
+        if data.is_empty() || data.len() > XFER - NET_TX {
+            return false;
+        }
+        self.with(|hc| {
+            // completions of earlier sends that timed out would never be collected
+            hc.pending.retain(|e| !(e.slot == self.slot && e.ep == dci));
+            let tx = hc.mem(self.slot).buf + NET_TX;
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), tx as *mut u8, data.len()) };
+            let (code, _) = hc.bulk(self.slot, dci, tx, data.len() as u32, 500)?;
+            if code == CC_STALL {
+                hc.recover(self.slot, dci, addr);
+            }
+            if code != CC_SUCCESS && code != CC_SHORT {
+                return Err(format!("bulk transfer failed (code {code})"));
+            }
+            if data.len() % self.mps == 0 {
+                hc.bulk(self.slot, dci, tx, 0, 500)?;
+            }
+            Ok(())
+        })
+        .is_ok()
+    }
+
+    /// Start receiving on the bulk IN endpoint.
+    pub fn rx_start(&self) {
+        let _ = self.with(|hc| {
+            let buf = hc.mem(self.slot).buf;
+            hc.bulk_queue(self.slot, self.bulk_in.0, buf, LINK_RX as u32);
+            Ok(())
+        });
+    }
+
+    /// The next finished bulk IN transfer, if any; the following one is queued at once.
+    pub fn recv(&self) -> Option<Vec<u8>> {
+        self.with(|hc| {
+            while let Some(e) = hc.next_event() {
+                if e.typ == EV_TRANSFER && hc.pending.len() < 256 {
+                    hc.pending.push_back(e);
+                }
+            }
+            let (dci, addr) = self.bulk_in;
+            let Some(pos) = hc.pending.iter().position(|e| e.slot == self.slot && e.ep == dci) else { return Ok(None) };
+            let ev = hc.pending.remove(pos).unwrap();
+            let buf = hc.mem(self.slot).buf;
+            let got = if ev.code == CC_SUCCESS || ev.code == CC_SHORT { (LINK_RX as u32).saturating_sub(ev.residual) as usize } else { 0 };
+            let data = unsafe { core::slice::from_raw_parts(buf as *const u8, got) }.to_vec();
+            if ev.code == CC_STALL {
+                hc.recover(self.slot, dci, addr);
+            }
+            hc.bulk_queue(self.slot, dci, buf, LINK_RX as u32);
+            Ok(Some(data))
+        })
+        .ok()
+        .flatten()
+    }
+}
+
 // ---------------------------------------------------------------- driver
 #[derive(Default)]
 pub struct Xhci {
@@ -1625,6 +1804,8 @@ impl Driver for Xhci {
         let n: usize = hcs.iter().map(|h| h.devs.len()).sum();
         self.summary = format!("{} controller(s), {n} device(s)", hcs.len());
         PLUG_SOUNDS.store(true, Ordering::Relaxed);
+        drop(hcs);
+        service_wifi();
         Ok(())
     }
     fn stop(&mut self) {
@@ -1634,6 +1815,7 @@ impl Driver for Xhci {
                 match d.kind {
                     DevKind::Storage { disk: Some(id) } => storage::unregister(id),
                     DevKind::Net => crate::net::detach(NET_ID),
+                    DevKind::Wifi => GONE_WIFI.lock().push(d.generation),
                     _ => {}
                 }
             }
@@ -1641,6 +1823,8 @@ impl Driver for Xhci {
             hc.pci.disable_dma();
         }
         hcs.clear();
+        drop(hcs);
+        service_wifi();
     }
     fn poll(&mut self, out: &mut Vec<InputEvent>) {
         let Some(mut hcs) = HCS.try_lock() else { return };
@@ -1655,6 +1839,8 @@ impl Driver for Xhci {
         let n: usize = hcs.iter().map(|h| h.devs.len()).sum();
         let names: Vec<String> = hcs.iter().flat_map(|h| h.devs.iter().map(|d| d.name.clone())).collect();
         self.summary = if names.is_empty() { format!("{} controller(s), no devices", hcs.len()) } else { format!("{n} device(s): {}", names.join(", ")) };
+        drop(hcs);
+        service_wifi();
     }
     fn details(&self) -> String {
         self.summary.clone()

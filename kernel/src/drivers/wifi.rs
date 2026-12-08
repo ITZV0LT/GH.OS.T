@@ -13,7 +13,7 @@ static MANIFEST: Manifest = Manifest {
     name: "Wi-Fi adapters",
     version: "0.1.0",
     kind: Kind::Network,
-    description: "Detects Intel, Realtek, MediaTek, Qualcomm and Broadcom Wi-Fi cards. Intel AX200, Realtek RTL8821CE and RTL8188EE connect through their built-in drivers.",
+    description: "Detects Intel, Realtek, MediaTek, Qualcomm and Broadcom Wi-Fi cards. Intel AX200, Realtek RTL8821CE and RTL8188EE connect through their built-in drivers, and RTL8188EU USB dongles through USB.",
     essential: false,
 };
 
@@ -67,13 +67,25 @@ const DRIVERS: &[(&str, u16, &[u16])] = &[
 impl Adapter {
     /// What the adapter is doing, for Settings.
     pub fn status(&self) -> String {
-        let running = crate::wifi::status().adapter;
-        match (self.driver, running) {
-            (Some(_), Some(name)) => format!("Working ({name})"),
-            (Some(d), None) => format!("Driver \"{d}\" didn't start: see Settings > Drivers"),
-            (None, _) => "No driver for this chip yet".into(),
+        match self.driver {
+            Some(d) => running_status(d).unwrap_or_else(|| format!("Driver \"{d}\" didn't start: see Settings > Drivers")),
+            None => "No driver for this chip yet".into(),
         }
     }
+}
+
+/// "Working" or "Standing by" for a driver whose adapter runs; None if it doesn't.
+pub fn running_status(driver: &str) -> Option<String> {
+    crate::wifi::driver_state(driver).map(|active| {
+        if active {
+            match crate::wifi::status().adapter {
+                Some(name) => format!("Working ({name})"),
+                None => "Working".into(),
+            }
+        } else {
+            "Standing by: another Wi-Fi adapter is in use".into()
+        }
+    })
 }
 
 /// Wireless network controllers on the PCI bus.

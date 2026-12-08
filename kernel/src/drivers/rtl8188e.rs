@@ -1,9 +1,12 @@
-//! Realtek RTL8188EE 802.11n PCIe Wi-Fi (2.4 GHz, one antenna; common in HP and Lenovo laptops).
+//! Realtek RTL8188E 802.11n Wi-Fi (2.4 GHz, one antenna) in its two forms: the RTL8188EE PCIe
+//! card (common in HP and Lenovo laptops) and the RTL8188EU USB dongle (TP-Link TL-WN722N v2 and
+//! TL-WN725N, D-Link DWA-121, Edimax EW-7811Un V2 and many unbranded "150 Mbps" dongles). The
+//! chip inside is the same; only the way registers and frames reach it differs.
 //!
 //! Written for GH.OS.T following FreeBSD's rtwn(4) driver, which served as the reference for the
-//! power-on sequence, firmware download, DMA rings, descriptors and calibration. The MAC, BB, AGC
-//! and RF register tables below are FreeBSD's (sys/dev/rtwn/rtl8188e/r88e_priv.h), used under its
-//! licence:
+//! power-on sequences, firmware download, DMA rings, USB transfers, descriptors and calibration.
+//! The MAC, BB, AGC and RF register tables below are FreeBSD's
+//! (sys/dev/rtwn/rtl8188e/r88e_priv.h), used under its licence:
 //!
 //!   Copyright (c) 2010 Damien Bergamini <damien.bergamini@free.fr>
 //!   Copyright (c) 2014 Kevin Lo <kevlo@FreeBSD.org>
@@ -22,16 +25,19 @@
 //!   CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE
 //!   OR PERFORMANCE OF THIS SOFTWARE.
 //!
-//! Realtek's firmware (rtl8188efw.bin, redistributable) is built in.
+//! Realtek's firmware (rtl8188efw.bin and rtl8188eufw.bin, redistributable) is built in.
 //!
-//! How the card works:
-//! * registers live in PCI BAR 2; the baseband is plain 32-bit registers from 0x800 and the radio
-//!   is reached through the baseband's serial interface (LSSI);
-//! * the host talks to it through DMA rings: one ring of 64-byte TX descriptors per hardware queue
-//!   (each pointing at its frame) and one RX ring of 32-byte status descriptors pointing at
-//!   buffers; the OWN bit says who holds an entry;
+//! How the chip works:
+//! * the baseband is plain 32-bit registers from 0x800 and the radio is reached through the
+//!   baseband's serial interface (LSSI);
+//! * PCIe: registers live in BAR 2, and the host talks to the card through DMA rings: one ring of
+//!   64-byte TX descriptors per hardware queue (each pointing at its frame) and one RX ring of
+//!   32-byte status descriptors pointing at buffers; the OWN bit says who holds an entry;
+//! * USB: every register access is a vendor control request (0x05, the address in wValue).
+//!   Frames go out as one bulk transfer each: a 32-byte descriptor (with a checksum) followed by
+//!   the frame. Received frames arrive on the bulk IN endpoint, each behind a 24-byte status;
 //! * the 8051 firmware is written through a 4 KiB window at 0x1000, one page at a time. It only
-//!   adds rate adaptation and power saving, so the card still works if the download fails.
+//!   adds rate adaptation and power saving, so the chip still works if the download fails.
 //!
 //! GH.OS.T sends every frame on the management queue at a fixed rate (1 Mb/s for management,
 //! broadcast and handshake frames, 24 Mb/s for data, stepping down on retries), and the Wi-Fi
@@ -39,6 +45,7 @@
 //! masked. Each step logs to the boot log, so a test on real hardware shows how far bring-up got.
 
 use super::pci::Device;
+use super::xhci::UsbLink;
 use super::{Driver, Kind, Manifest};
 use crate::time::busy_wait_us;
 use crate::wifi::{Bands, WifiHw};
@@ -60,9 +67,36 @@ static MANIFEST: Manifest = Manifest {
 
 /// Firmware built into the driver (fetched by tools/firmware, Realtek redistribution licence).
 static FW_8188E: &[u8] = include_bytes!("../../firmware/rtl8188efw.bin");
+static FW_8188EU: &[u8] = include_bytes!("../../firmware/rtl8188eufw.bin");
 
 /// PCI device IDs (vendor 10EC) handled here.
 const IDS: &[u16] = &[0x8179];
+
+/// USB dongles with the RTL8188EU inside (FreeBSD's and Linux's lists).
+const USB_IDS: &[(u16, u16, &str)] = &[
+    (0x0BDA, 0x8179, "Realtek RTL8188EU"),
+    (0x0BDA, 0x0179, "Realtek RTL8188ETV"),
+    (0x07B8, 0x8179, "AboCom RTL8188EU"),
+    (0x0B05, 0x18F0, "ASUS USB-N10 Nano B1"),
+    (0x2001, 0x330F, "D-Link DWA-125 D1"),
+    (0x2001, 0x3310, "D-Link DWA-123 D1"),
+    (0x2001, 0x3311, "D-Link GO-USB-N150 B1"),
+    (0x2001, 0x331B, "D-Link DWA-121 B1"),
+    (0x7392, 0xB811, "Edimax EW-7811Un V2"),
+    (0x056E, 0x4008, "Elecom WDC-150SU2M"),
+    (0x2357, 0x010C, "TP-Link TL-WN722N v2/v3"),
+    (0x2357, 0x0111, "TP-Link TL-WN727N v5"),
+    (0x2C4E, 0x0102, "Mercusys MW150US"),
+    (0x0DF6, 0x0076, "Sitecom N150 v2"),
+];
+
+/// The product name if this USB device is an RTL8188EU dongle.
+pub fn usb_name(vid: u16, pid: u16) -> Option<&'static str> {
+    USB_IDS.iter().find(|d| d.0 == vid && d.1 == pid).map(|d| d.2)
+}
+
+/// Driver id the Wi-Fi layer knows a USB dongle by.
+pub const USB_ID: &str = "rtl8188eu";
 
 // ---------------------------------------------------------------- MAC registers
 const SYS_FUNC_EN: u32 = 0x002;
@@ -145,6 +179,19 @@ const RXFLTMAP0: u32 = 0x6A0;
 const RXFLTMAP1: u32 = 0x6A2;
 const RXFLTMAP2: u32 = 0x6A4;
 const BCN_PSR_RPT: u32 = 0x6A8;
+const TXDMA_OFFSET_CHK: u32 = 0x20C;
+
+// USB
+const USB_SUSPEND: u32 = 0xFE10;
+const USB_HRPWM: u32 = 0xFE58;
+/// Vendor control request that reads and writes registers.
+const REQ_REGS: u8 = 0x05;
+/// Largest register block one control request writes (firmware download).
+const USB_FW_BLOCK: usize = 196;
+const USB_TXD: usize = 32;
+const USB_RXD: usize = 24;
+const USB_PUBQ_PAGES: u32 = 142;
+const USB_TX_PAGE_COUNT: u32 = 169;
 
 // PCIe DMA
 const PCIE_CTRL_REG: u32 = 0x300;
@@ -221,6 +268,8 @@ const APS_FSMCO_APDM_HPDN: u32 = 0x8000;
 const APS_FSMCO_SUS_HOST: u32 = 0x20000;
 const SYS_FUNC_EN_BBRSTB: u16 = 0x0001;
 const SYS_FUNC_EN_BB_GLB_RST: u16 = 0x0002;
+const SYS_FUNC_EN_USBA: u16 = 0x0004;
+const SYS_FUNC_EN_USBD: u16 = 0x0010;
 const SYS_FUNC_EN_DIO_PCIE: u16 = 0x0020;
 const SYS_FUNC_EN_PCIEA: u16 = 0x0040;
 const SYS_FUNC_EN_PPLL: u16 = 0x0080;
@@ -434,6 +483,23 @@ fn ring_len(q: usize) -> usize {
     if q == R_MGT { MGT_ENTRIES } else { IDLE_ENTRIES }
 }
 
+impl Mem {
+    fn tx_desc(&self, q: usize, i: usize) -> usize {
+        self.tx_desc[q] + i * TXD
+    }
+
+    fn rx_desc_reset(&self, i: usize) {
+        let d = self.rx_desc + i * RXD;
+        let eor = if i == RX_ENTRIES - 1 { 1 << 30 } else { 0 };
+        unsafe {
+            core::ptr::write_bytes(d as *mut u8, 0, RXD);
+            ((d + 24) as *mut u32).write_volatile((self.rx_buf + i * RX_BUF) as u32);
+            fence(Ordering::SeqCst);
+            (d as *mut u32).write_volatile(RX_BUF as u32 | eor | (1 << 31));
+        }
+    }
+}
+
 /// Factory data from the efuse (struct r88e_rom).
 #[derive(Clone, Default)]
 struct Rom {
@@ -449,9 +515,18 @@ fn sign4(v: u8) -> i8 {
     (if v & 0x08 != 0 { v | 0xF0 } else { v }) as i8
 }
 
+/// How the chip is reached.
+enum Io {
+    /// PCIe card: registers in a memory BAR, frames through DMA rings.
+    Pci { regs: usize, mem: Mem },
+    /// USB dongle: registers through control requests, frames through bulk transfers.
+    Usb(UsbLink),
+}
+
 struct Card {
-    regs: usize,
-    mem: Mem,
+    io: Io,
+    /// Log prefix: the driver id.
+    tag: &'static str,
     tx_cur: usize,
     rx_cur: usize,
     rom: Rom,
@@ -462,13 +537,16 @@ struct Card {
     frames: VecDeque<(Vec<u8>, i8, u16)>,
     tx_fail: u32,
     connected: bool,
+    /// USB register accesses that failed (logged once).
+    io_errors: core::cell::Cell<u32>,
 }
 
 impl Card {
-    fn new(regs: usize, mem: Mem) -> Card {
+    fn new(io: Io) -> Card {
+        let tag = if matches!(io, Io::Usb(_)) { USB_ID } else { MANIFEST.id };
         Card {
-            regs,
-            mem,
+            io,
+            tag,
             tx_cur: 0,
             rx_cur: 0,
             rom: Rom::default(),
@@ -479,27 +557,76 @@ impl Card {
             frames: VecDeque::new(),
             tx_fail: 0,
             connected: false,
+            io_errors: core::cell::Cell::new(0),
         }
     }
 
+    fn usb(&self) -> bool {
+        matches!(self.io, Io::Usb(_))
+    }
+
     // ------------------------------------------------------------ register access
+    /// Read `len` (1, 2 or 4) bytes: MMIO, or a vendor request on USB (all ones if it fails).
+    fn rd(&self, a: u32, len: u16) -> u32 {
+        match &self.io {
+            Io::Pci { regs, .. } => unsafe {
+                let p = regs + a as usize;
+                match len {
+                    1 => (p as *const u8).read_volatile() as u32,
+                    2 => (p as *const u16).read_volatile() as u32,
+                    _ => (p as *const u32).read_volatile(),
+                }
+            },
+            Io::Usb(u) => match u.vendor_read(REQ_REGS, a as u16, 0, len) {
+                Ok(b) => b.iter().take(len as usize).rev().fold(0, |v, &x| v << 8 | x as u32),
+                Err(e) => {
+                    self.io_error(&e);
+                    u32::MAX
+                }
+            },
+        }
+    }
+    fn wr(&self, a: u32, v: u32, len: u16) {
+        match &self.io {
+            Io::Pci { regs, .. } => unsafe {
+                let p = regs + a as usize;
+                match len {
+                    1 => (p as *mut u8).write_volatile(v as u8),
+                    2 => (p as *mut u16).write_volatile(v as u16),
+                    _ => (p as *mut u32).write_volatile(v),
+                }
+            },
+            Io::Usb(u) => {
+                if let Err(e) = u.vendor_write(REQ_REGS, a as u16, 0, &v.to_le_bytes()[..len as usize]) {
+                    self.io_error(&e);
+                }
+            }
+        }
+    }
+    fn io_error(&self, e: &str) {
+        let n = self.io_errors.get();
+        if n == 0 {
+            crate::klog!("{}: register access failed: {e}", self.tag);
+        }
+        self.io_errors.set(n.saturating_add(1));
+    }
     fn r8(&self, a: u32) -> u8 {
-        unsafe { ((self.regs + a as usize) as *const u8).read_volatile() }
+        self.rd(a, 1) as u8
     }
     fn r16(&self, a: u32) -> u16 {
-        unsafe { ((self.regs + a as usize) as *const u16).read_volatile() }
+        self.rd(a, 2) as u16
     }
     fn r32(&self, a: u32) -> u32 {
-        unsafe { ((self.regs + a as usize) as *const u32).read_volatile() }
+        self.rd(a, 4)
     }
     fn w8(&self, a: u32, v: u8) {
-        unsafe { ((self.regs + a as usize) as *mut u8).write_volatile(v) }
+        self.wr(a, v as u32, 1)
     }
     fn w16(&self, a: u32, v: u16) {
-        unsafe { ((self.regs + a as usize) as *mut u16).write_volatile(v) }
+        self.wr(a, v as u32, 2)
     }
     fn w32(&self, a: u32, v: u32) {
-        unsafe { ((self.regs + a as usize) as *mut u32).write_volatile(v) }
+        self.wr(a, v, 4)
     }
     fn bits8(&self, a: u32, clr: u8, set: u8) {
         self.w8(a, (self.r8(a) & !clr) | set);
@@ -540,8 +667,86 @@ impl Card {
         v & 0xF_FFFF
     }
 
-    // ------------------------------------------------------------ power (r88ee_power_on / off)
+    // ------------------------------------------------------------ power (r88ee/r88eu_power_on / off)
     fn power_on(&self) -> Result<(), String> {
+        if self.usb() { self.power_on_usb() } else { self.power_on_pci() }
+    }
+
+    fn power_off(&self) {
+        if self.usb() { self.power_off_usb() } else { self.power_off_pci() }
+    }
+
+    fn power_on_usb(&self) -> Result<(), String> {
+        if !self.wait32(APS_FSMCO, APS_FSMCO_SUS_HOST, APS_FSMCO_SUS_HOST, 5000, 10) {
+            return Err("timeout waiting for chip power".into());
+        }
+        self.bits8(SYS_FUNC_EN, (SYS_FUNC_EN_BBRSTB | SYS_FUNC_EN_BB_GLB_RST) as u8, 0);
+        self.bits8(AFE_XTAL_CTRL + 2, 0, 0x80);
+        self.bits8_shift(APS_FSMCO, APS_FSMCO_APDM_HPDN, 0, 1);
+        self.bits8_shift(APS_FSMCO, APS_FSMCO_AFSM_HSUS | APS_FSMCO_AFSM_PCIE, 0, 1);
+        self.bits8_shift(APS_FSMCO, 0, APS_FSMCO_APFM_ONMAC, 1);
+        let mut on = false;
+        for _ in 0..5000 {
+            if self.r16(APS_FSMCO) as u32 & APS_FSMCO_APFM_ONMAC == 0 {
+                on = true;
+                break;
+            }
+            busy_wait_us(10);
+        }
+        if !on {
+            return Err("timeout waiting for the MAC to power on".into());
+        }
+        self.bits8(LPLDO_CTRL, 0x10, 0);
+        self.w16(CR, 0);
+        self.bits16(CR, 0, CR_HCI_TXDMA_EN | CR_TXDMA_EN | CR_HCI_RXDMA_EN | CR_RXDMA_EN | CR_PROTOCOL_EN | CR_SCHEDULE_EN | CR_CALTMR_EN);
+        Ok(())
+    }
+
+    fn power_off_usb(&self) {
+        self.bits8(TX_RPT_CTRL, 0x03, 0);
+        self.w8(CR, 0);
+        self.w8(TXPAUSE, TX_QUEUE_ALL);
+        for _ in 0..10 {
+            if self.r32(SCH_TXCMD) == 0 {
+                break;
+            }
+            busy_wait_us(5000);
+        }
+        self.bits8(SYS_FUNC_EN, SYS_FUNC_EN_BBRSTB as u8, 0);
+        busy_wait_us(1);
+        self.w8(CR, (CR_HCI_TXDMA_EN | CR_HCI_RXDMA_EN | CR_TXDMA_EN | CR_RXDMA_EN | CR_PROTOCOL_EN | CR_SCHEDULE_EN) as u8);
+        self.bits8_shift(CR, CR_ENSEC as u32, 0, 1);
+        self.bits8(DUAL_TSF_RST, 0, 0x20);
+        if self.r8(MCUFWDL) as u32 & MCUFWDL_RDY != 0 {
+            self.bits16(SYS_FUNC_EN, SYS_FUNC_EN_CPUEN, 0);
+        }
+        self.w8(MCUFWDL, 0);
+        self.bits8(K32_CTRL, 0x01, 0);
+        self.w8(RF_CTRL, 0);
+        self.bits8(LPLDO_CTRL, 0, 0x10);
+        self.bits8_shift(APS_FSMCO, 0, APS_FSMCO_APFM_OFF, 1);
+        for _ in 0..10 {
+            if self.r16(APS_FSMCO) as u32 & APS_FSMCO_APFM_OFF == 0 {
+                break;
+            }
+            busy_wait_us(5000);
+        }
+        self.bits8(AFE_XTAL_CTRL + 2, 0, 0x80);
+        self.bits8_shift(APS_FSMCO, APS_FSMCO_AFSM_PCIE, APS_FSMCO_AFSM_HSUS, 1);
+        self.w8(APS_FSMCO + 3, 0);
+        self.bits8(GPIO_MUXCFG + 1, 0x10, 0);
+        self.bits8(USB_SUSPEND, 0, 0x10);
+        let r = self.r8(RSV_CTRL + 1);
+        self.w8(RSV_CTRL + 1, r & !0x08);
+        self.w8(RSV_CTRL + 1, r | 0x08);
+        self.w8(GPIO_OUT, self.r8(GPIO_IN));
+        self.w8(GPIO_IOSEL, 0xFF);
+        self.w8(GPIO_IO_SEL, self.r8(GPIO_IO_SEL) << 4);
+        self.bits8(GPIO_MOD, 0, 0x0F);
+        self.w32(BB_PAD_CTRL, 0x0008_0808);
+    }
+
+    fn power_on_pci(&self) -> Result<(), String> {
         self.bits8(XCK_OUT_CTRL, 1, 0);
         self.bits16(APS_FSMCO, APS_FSMCO_APDM_HPDN as u16, 0);
         self.w8(RSV_CTRL, 0);
@@ -578,7 +783,7 @@ impl Card {
         Ok(())
     }
 
-    fn power_off(&self) {
+    fn power_off_pci(&self) {
         self.bits8(TX_RPT_CTRL, 0x03, 0);
         self.w8(PCIE_CTRL_REG + 1, 0xFF);
         self.w8(TXPAUSE, TX_QUEUE_ALL);
@@ -682,19 +887,21 @@ impl Card {
         })();
         self.w8(EFUSE_ACCESS, 0);
         if let Err(e) = result {
-            crate::klog!("rtl8188ee: efuse: {e} (using what was read)");
+            crate::klog!("{}: efuse: {e} (using what was read)", self.tag);
         }
-        // struct r88e_rom: TX power at 0x10, crystal at 0xB9, PCIe MAC address at 0xD0
+        // struct r88e_rom: TX power at 0x10, crystal at 0xB9, MAC address at 0xD0 (PCIe) or
+        // after the USB IDs at 0xD7
         self.rom.cck_pwr.copy_from_slice(&rom[0x10..0x16]);
         self.rom.ht40_pwr.copy_from_slice(&rom[0x16..0x1B]);
         self.rom.bw20_diff = sign4(rom[0x1B] >> 4);
         self.rom.ofdm_diff = sign4(rom[0x1B] & 0x0F);
         self.rom.crystal_cap = if rom[0xB9] != 0xFF { rom[0xB9] } else { 0x20 };
-        self.rom.mac.copy_from_slice(&rom[0xD0..0xD6]);
+        let mac = if self.usb() { 0xD7 } else { 0xD0 };
+        self.rom.mac.copy_from_slice(&rom[mac..mac + 6]);
         if self.rom.mac == [0xFF; 6] || self.rom.mac == [0; 6] {
             let r = crate::net::rng::u64().to_le_bytes();
             self.rom.mac = [0x02, r[0], r[1], r[2], r[3], r[4]];
-            crate::klog!("rtl8188ee: no MAC address in efuse; using a random one");
+            crate::klog!("{}: no MAC address in efuse; using a random one", self.tag);
         }
         Ok(())
     }
@@ -712,6 +919,18 @@ impl Card {
         let r = self.r32(MCUFWDL);
         self.w32(MCUFWDL, (r & !0x7_0000) | ((page as u32) << 16 & 0x7_0000));
         let mut off = 0;
+        if let Io::Usb(u) = &self.io {
+            // rtwn_fw_loadpage: 196-byte blocks, then 4 bytes, then single bytes
+            while off < data.len() {
+                let left = data.len() - off;
+                let n = if left > USB_FW_BLOCK { USB_FW_BLOCK } else if left > 4 { 4 } else { 1 };
+                if let Err(e) = u.vendor_write(REQ_REGS, (FW_START as usize + off) as u16, 0, &data[off..off + n]) {
+                    self.io_error(&e);
+                }
+                off += n;
+            }
+            return;
+        }
         while off + 4 <= data.len() {
             self.w32(FW_START + off as u32, u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]));
             off += 4;
@@ -728,7 +947,7 @@ impl Card {
         }
         let sig = u16::from_le_bytes([fw[0], fw[1]]);
         let body = if sig >> 4 == 0x88E {
-            crate::klog!("rtl8188ee: firmware v{} ({} bytes)", u16::from_le_bytes([fw[4], fw[5]]), fw.len());
+            crate::klog!("{}: firmware v{} ({} bytes)", self.tag, u16::from_le_bytes([fw[4], fw[5]]), fw.len());
             &fw[32..]
         } else {
             fw
@@ -764,71 +983,88 @@ impl Card {
         Ok(())
     }
 
-    // ------------------------------------------------------------ DMA rings
-    fn tx_desc(&self, q: usize, i: usize) -> usize {
-        self.mem.tx_desc[q] + i * TXD
-    }
-
-    fn rx_desc_reset(&self, i: usize) {
-        let d = self.mem.rx_desc + i * RXD;
-        let eor = if i == RX_ENTRIES - 1 { 1 << 30 } else { 0 };
-        unsafe {
-            core::ptr::write_bytes(d as *mut u8, 0, RXD);
-            ((d + 24) as *mut u32).write_volatile((self.mem.rx_buf + i * RX_BUF) as u32);
-            fence(Ordering::SeqCst);
-            (d as *mut u32).write_volatile(RX_BUF as u32 | eor | (1 << 31));
+    // ------------------------------------------------------------ DMA rings (PCIe)
+    fn pci_mem(&self) -> Option<Mem> {
+        match &self.io {
+            Io::Pci { mem, .. } => Some(*mem),
+            Io::Usb(_) => None,
         }
     }
 
     fn rings_setup(&mut self) {
+        let Some(mem) = self.pci_mem() else { return };
         for q in 0..RINGS.len() {
             let n = ring_len(q);
-            unsafe { core::ptr::write_bytes(self.mem.tx_desc[q] as *mut u8, 0, n * TXD) };
+            unsafe { core::ptr::write_bytes(mem.tx_desc[q] as *mut u8, 0, n * TXD) };
             for i in 0..n {
-                let next = self.tx_desc(q, (i + 1) % n) as u32;
-                unsafe { ((self.tx_desc(q, i) + 40) as *mut u32).write_volatile(next) };
+                let next = mem.tx_desc(q, (i + 1) % n) as u32;
+                unsafe { ((mem.tx_desc(q, i) + 40) as *mut u32).write_volatile(next) };
             }
         }
         self.tx_cur = 0;
         for i in 0..RX_ENTRIES {
-            self.rx_desc_reset(i);
+            mem.rx_desc_reset(i);
         }
         self.rx_cur = 0;
         fence(Ordering::SeqCst);
     }
 
-    /// rtwn_dma_init: packet buffer split, queue mapping and ring addresses.
+    /// TX pages (all, public, high, normal, low) and the queue-to-DMA map. A USB dongle splits
+    /// its pages between the priority queues its bulk OUT endpoints feed (rtwn_usb_setup_queues).
+    fn queue_plan(&self) -> (u32, u32, u32, u32, u32, u16) {
+        match &self.io {
+            Io::Pci { .. } => (TX_PAGE_COUNT, PUBQ_PAGES, HPQ_PAGES, NPQ_PAGES, LPQ_PAGES, QMAP),
+            Io::Usb(u) => {
+                let ntx = u.out_endpoints().clamp(1, 4);
+                let (nq, lq) = (ntx >= 2, ntx >= 3);
+                let queues = 1 + nq as u32 + lq as u32;
+                let rest = USB_TX_PAGE_COUNT - USB_PUBQ_PAGES;
+                let per = rest / queues;
+                let qmap = match ntx {
+                    1 => 0xFFF0,
+                    2 => 0xFAF0,
+                    _ => 0xF5B0,
+                };
+                (USB_TX_PAGE_COUNT, USB_PUBQ_PAGES, per + rest % queues, if nq { per } else { 0 }, if lq { per } else { 0 }, qmap)
+            }
+        }
+    }
+
+    /// rtwn_dma_init: packet buffer split, queue mapping and (PCIe) ring addresses.
     fn dma_init(&mut self) -> Result<(), String> {
+        let (pages, pubq, hpq, npq, lpq, qmap) = self.queue_plan();
         // LLT: pages [0, page_count] reserved, the rest form the RX/beacon ring
         let llt = |addr: u32, data: u32| -> bool {
             self.w32(LLT_INIT, (1 << 30) | (addr << 8 & 0xFF00) | (data & 0xFF));
             self.wait32(LLT_INIT, 0xC000_0000, 0, 20, 10)
         };
         let mut ok = true;
-        for i in 0..TX_PAGE_COUNT {
+        for i in 0..pages {
             ok &= llt(i, i + 1);
         }
-        ok &= llt(TX_PAGE_COUNT, 0xFF);
-        for i in TX_PAGE_COUNT + 1..TXPKTBUF_COUNT - 1 {
+        ok &= llt(pages, 0xFF);
+        for i in pages + 1..TXPKTBUF_COUNT - 1 {
             ok &= llt(i, i + 1);
         }
-        ok &= llt(TXPKTBUF_COUNT - 1, TX_PAGE_COUNT + 1);
+        ok &= llt(TXPKTBUF_COUNT - 1, pages + 1);
         if !ok {
             return Err("LLT init timed out".into());
         }
-        self.w8(RQPN_NPQ, NPQ_PAGES as u8);
-        self.w32(RQPN, (PUBQ_PAGES << 16) | HPQ_PAGES | (LPQ_PAGES << 8) | 0x8000_0000);
-        let bndy = (TX_PAGE_COUNT + 1) as u8;
+        self.w8(RQPN_NPQ, npq as u8);
+        self.w32(RQPN, (pubq << 16) | hpq | (lpq << 8) | 0x8000_0000);
+        let bndy = (pages + 1) as u8;
         for r in [TXPKTBUF_BCNQ_BDNY, TXPKTBUF_MGQ_BDNY, TXPKTBUF_WMAC_LBK_BF_HD, TRXFF_BNDY, TDECTRL + 1] {
             self.w8(r, bndy);
         }
-        self.w16(TRXDMA_CTRL, QMAP);
-        self.rings_setup();
-        self.w32(TCR, TCR_VALUE);
-        for (q, &reg) in RINGS.iter().enumerate() {
-            self.w32(reg, self.mem.tx_desc[q] as u32);
+        self.w16(TRXDMA_CTRL, qmap);
+        if let Some(mem) = self.pci_mem() {
+            self.rings_setup();
+            self.w32(TCR, TCR_VALUE);
+            for (q, &reg) in RINGS.iter().enumerate() {
+                self.w32(reg, mem.tx_desc[q] as u32);
+            }
+            self.w32(RX_DESA, mem.rx_desc as u32);
         }
-        self.w32(RX_DESA, self.mem.rx_desc as u32);
         self.w16(TRXFF_BNDY + 2, RX_DMA_SIZE - 1);
         self.w8(PBP, 0x11); // 128-byte pages for RX and TX
         Ok(())
@@ -838,7 +1074,8 @@ impl Card {
     fn bb_init(&mut self) {
         self.bits16(SYS_FUNC_EN, 0, SYS_FUNC_EN_BBRSTB | SYS_FUNC_EN_BB_GLB_RST | SYS_FUNC_EN_DIO_RF);
         self.w8(RF_CTRL, 0x07);
-        self.w8(SYS_FUNC_EN, (SYS_FUNC_EN_PPLL | SYS_FUNC_EN_PCIEA | SYS_FUNC_EN_DIO_PCIE | SYS_FUNC_EN_BB_GLB_RST | SYS_FUNC_EN_BBRSTB) as u8);
+        let host = if self.usb() { SYS_FUNC_EN_USBA | SYS_FUNC_EN_USBD } else { SYS_FUNC_EN_PPLL | SYS_FUNC_EN_PCIEA | SYS_FUNC_EN_DIO_PCIE };
+        self.w8(SYS_FUNC_EN, (host | SYS_FUNC_EN_BB_GLB_RST | SYS_FUNC_EN_BBRSTB) as u8);
         for (&r, &v) in BB_REGS.iter().zip(BB_VALS.iter()) {
             self.w32(r as u32, v);
             busy_wait_us(1);
@@ -1083,9 +1320,9 @@ impl Card {
         match good {
             Some((tx, rx)) => {
                 self.iq_write(tx, rx);
-                crate::klog!("rtl8188ee: IQ calibration tx {:03x}/{:03x} rx {:03x}/{:03x}", tx[0], tx[1], rx[0], rx[1]);
+                crate::klog!("{}: IQ calibration tx {:03x}/{:03x} rx {:03x}/{:03x}", self.tag, tx[0], tx[1], rx[0], rx[1]);
             }
-            None => crate::klog!("rtl8188ee: IQ calibration gave no stable result (using defaults)"),
+            None => crate::klog!("{}: IQ calibration gave no stable result (using defaults)", self.tag),
         }
     }
 
@@ -1115,23 +1352,34 @@ impl Card {
 
     // ------------------------------------------------------------ bring-up (rtwn_init)
     fn bring_up(&mut self) -> Result<(), String> {
+        let usb = self.usb();
         self.power_on()?;
-        crate::klog!("rtl8188ee: powered on");
+        if self.io_errors.get() > 0 {
+            return Err("the chip doesn't answer register requests".into());
+        }
+        crate::klog!("{}: powered on", self.tag);
         self.read_rom()?;
-        crate::klog!("rtl8188ee: MAC address {}", crate::net::fmt_mac(self.rom.mac));
-        match self.download_firmware(FW_8188E) {
+        crate::klog!("{}: MAC address {}", self.tag, crate::net::fmt_mac(self.rom.mac));
+        match self.download_firmware(if usb { FW_8188EU } else { FW_8188E }) {
             Ok(()) => {
                 self.fw_loaded = true;
-                crate::klog!("rtl8188ee: firmware running");
+                crate::klog!("{}: firmware running", self.tag);
             }
-            Err(e) => crate::klog!("rtl8188ee: firmware: {e} (continuing without it)"),
+            Err(e) => crate::klog!("{}: firmware: {e} (continuing without it)", self.tag),
         }
         for &(r, v) in MAC_INIT {
             self.w8(r as u32, v);
         }
         self.dma_init()?;
-        crate::klog!("rtl8188ee: DMA rings ready");
+        if usb {
+            // drop frames whose descriptor offset doesn't match, rather than sending garbage
+            self.bits8_shift(TXDMA_OFFSET_CHK, 0, 0x200, 1);
+            crate::klog!("{}: queues ready", self.tag);
+        } else {
+            crate::klog!("{}: DMA rings ready", self.tag);
+        }
         self.w8(RX_DRVINFO_SZ, 4);
+        self.w32(HISR, 0xFFFF_FFFF);
         self.w32(HIMR, 0);
         self.w32(HIMRE, 0);
         self.bits8(MSR, 0x0F, MSR_NOLINK);
@@ -1147,28 +1395,37 @@ impl Card {
         self.w16(RXFLTMAP0, 0x7F7F & !(1 | 1 << 2 | 1 << 4));
         self.w32(RCR, RCR_AM | RCR_AB | RCR_APM | RCR_HTC_LOC_CTRL | RCR_APP_PHYSTS | RCR_APP_ICV | RCR_APP_MIC | RCR_APPFCS | RCR_CBSSID_DATA);
         self.w16(RL, 0x3030);
-        self.w16(SPEC_SIFS, 0x1010);
-        self.w16(MAC_SPEC_SIFS, 0x1010);
-        self.w16(SIFS_CCK, 0x1010);
-        self.w16(SIFS_OFDM, 0x0E0E);
+        // SIFS and contention parameters (r92c_init_edca / r92ce_init_edca)
+        let (sifs, sifs_ofdm, vi, vo) = if usb { (0x100A, 0x100A, 0x005E_A324, 0x002F_A226) } else { (0x1010, 0x0E0E, 0x005E_4322, 0x002F_3222) };
+        self.w16(SPEC_SIFS, sifs);
+        self.w16(MAC_SPEC_SIFS, sifs);
+        self.w16(SIFS_CCK, sifs);
+        self.w16(SIFS_OFDM, sifs_ofdm);
         self.w32(EDCA_BE_PARAM, 0x005E_A42B);
         self.w32(EDCA_BK_PARAM, 0x0000_A44F);
-        self.w32(EDCA_VI_PARAM, 0x005E_4322);
-        self.w32(EDCA_VO_PARAM, 0x002F_3222);
+        self.w32(EDCA_VI_PARAM, vi);
+        self.w32(EDCA_VO_PARAM, vo);
         self.bits8(FWHW_TXQ_CTRL, 0, 0x80);
         self.w8(ACKTO, 0x40);
+        if usb {
+            // up to 6 descriptors per bulk transfer (r92cu_init_tx_agg; GH.OS.T sends one)
+            let r = self.r32(TDECTRL);
+            self.w32(TDECTRL, (r & !0xF0) | 6 << 4);
+        }
         self.w8(BCN_CTRL0, BCN_CTRL_DIS_TSF_UDT0);
         self.w8(BCN_CTRL1, BCN_CTRL_DIS_TSF_UDT0);
         self.w16(TBTT_PROHIBIT, 0x6404);
         self.w8(DRVERLYINT, 0x05);
         self.w8(BCNDMATIM, 0x02);
         self.w16(BCNTCFG, 0x660F);
-        self.w32(AGGLEN_LMT, 0x9999_7631);
-        self.w8(AGGR_BREAK_TIME, 0x16);
+        if !usb {
+            self.w32(AGGLEN_LMT, 0x9999_7631);
+            self.w8(AGGR_BREAK_TIME, 0x16);
+        }
         self.bits8(CR, 0, (CR_MACTXEN | CR_MACRXEN) as u8);
         self.bb_init();
         self.rf_init();
-        crate::klog!("rtl8188ee: baseband and radio programmed (RF {:05x})", self.rf_chnlbw);
+        crate::klog!("{}: baseband and radio programmed (RF {:05x})", self.tag, self.rf_chnlbw);
         self.set_channel(1);
         self.w32(CAMCMD, 0xC000_0000); // clear the key table
         self.w16(SECCFG, 0); // software encryption
@@ -1185,42 +1442,77 @@ impl Card {
         self.w32(MACID_NO_LINK + 4, 0xFFFF_FFFF);
         self.iq_calib();
         self.lc_calib();
-        self.w8(PCIE_CTRL_REG + 1, 0); // RX DMA on
+        if usb {
+            self.w8(USB_HRPWM, 0);
+            if let Io::Usb(u) = &self.io {
+                u.rx_start();
+            }
+        } else {
+            self.w8(PCIE_CTRL_REG + 1, 0); // RX DMA on
+            self.w32(HISRE, 0xFFFF_FFFF);
+        }
         self.w32(HISR, 0xFFFF_FFFF);
-        self.w32(HISRE, 0xFFFF_FFFF);
-        crate::klog!("rtl8188ee: ready");
+        if self.io_errors.get() > 0 {
+            return Err(format!("{} register requests failed", self.io_errors.get()));
+        }
+        crate::klog!("{}: ready", self.tag);
         Ok(())
     }
 
     // ------------------------------------------------------------ frames
-    fn send_frame(&mut self, f: &[u8]) -> bool {
-        if f.len() < 24 || f.len() > TX_BUF {
-            return false;
-        }
-        let d = self.tx_desc(R_MGT, self.tx_cur);
-        let own = unsafe { (d as *const u32).read_volatile() } & (1 << 31) != 0;
-        if own {
-            self.tx_fail += 1;
-            return false; // ring full
-        }
+    /// The TX descriptor's first eight words (PCIe and USB share them): length, queue, sequence
+    /// number and rate. Management, broadcast and handshake frames go at 1 Mb/s; data at 24 Mb/s,
+    /// stepping down on retries.
+    fn tx_words(&self, f: &[u8]) -> [u32; 8] {
         let ftype = (f[0] >> 2) & 3;
         let subtype = f[0] >> 4;
         let bmc = f[4] & 1 != 0;
         let data = ftype == 2 && subtype & 0x4 == 0;
-        // management, broadcast and handshake frames at 1 Mb/s; data at 24 Mb/s, stepping down
-        // on retries
         let eapol = data && f.len() > 32 && f.windows(2).skip(24).take(10).any(|w| w == [0x88, 0x8E]);
         let fixed = !data || bmc || eapol || !self.connected;
         let rate = if fixed { RIDX_CCK1 } else { RIDX_OFDM24 };
         let seq = (u16::from_le_bytes([f[22], f[23]]) >> 4) as u32;
-        let buf = self.mem.tx_buf + self.tx_cur * TX_BUF;
-        unsafe { core::ptr::copy_nonoverlapping(f.as_ptr(), buf as *mut u8, f.len()) };
-        let mut w = [0u32; 10];
+        let mut w = [0u32; 8];
         w[0] = f.len() as u32 | (TXD_OFFSET << 16) | (bmc as u32) << 24 | (1 << 26) | (1 << 27);
         w[1] = MACID_BC | (QSEL_MGNT << 8) | (RAID_11BG << 16);
         w[3] = (seq & 0xFFF) << 16;
         w[4] = 1 << 8; // driver-chosen rate
         w[5] = rate | (0x1F << 8) | if bmc { 0 } else { (1 << 17) | (12 << 18) };
+        w
+    }
+
+    fn send_frame(&mut self, f: &[u8]) -> bool {
+        if f.len() < 24 || f.len() > TX_BUF {
+            return false;
+        }
+        if let Io::Usb(u) = &self.io {
+            // descriptor (owned by the chip, with the XOR of its 16-bit words in word 7), frame
+            let w = self.tx_words(f);
+            let mut pkt = Vec::with_capacity(USB_TXD + f.len());
+            for (i, v) in w.iter().enumerate() {
+                let v = if i == 0 { v | 1 << 31 } else { *v };
+                pkt.extend_from_slice(&v.to_le_bytes());
+            }
+            let sum = (0..USB_TXD / 2).fold(0u16, |s, i| s ^ u16::from_le_bytes([pkt[i * 2], pkt[i * 2 + 1]]));
+            pkt[28..30].copy_from_slice(&sum.to_le_bytes());
+            pkt.extend_from_slice(f);
+            let ok = u.send(0, &pkt);
+            if !ok {
+                self.tx_fail += 1;
+            }
+            return ok;
+        }
+        let Some(mem) = self.pci_mem() else { return false };
+        let d = mem.tx_desc(R_MGT, self.tx_cur);
+        let own = unsafe { (d as *const u32).read_volatile() } & (1 << 31) != 0;
+        if own {
+            self.tx_fail += 1;
+            return false; // ring full
+        }
+        let buf = mem.tx_buf + self.tx_cur * TX_BUF;
+        unsafe { core::ptr::copy_nonoverlapping(f.as_ptr(), buf as *mut u8, f.len()) };
+        let mut w = [0u32; 10];
+        w[..8].copy_from_slice(&self.tx_words(f));
         w[7] = f.len() as u32;
         w[8] = buf as u32;
         w[9] = 0;
@@ -1238,23 +1530,60 @@ impl Card {
     }
 
     fn rx_poll(&mut self) {
+        if let Io::Usb(u) = &self.io {
+            let mut got = Vec::new();
+            for _ in 0..8 {
+                match u.recv() {
+                    Some(b) => got.push(b),
+                    None => break,
+                }
+            }
+            for b in got {
+                self.rx_usb(&b);
+            }
+            return;
+        }
+        let Some(mem) = self.pci_mem() else { return };
         for _ in 0..RX_ENTRIES {
-            let d = self.mem.rx_desc + self.rx_cur * RXD;
+            let d = mem.rx_desc + self.rx_cur * RXD;
             let w0 = unsafe { (d as *const u32).read_volatile() };
             if w0 & (1 << 31) != 0 {
                 break;
             }
             fence(Ordering::SeqCst);
             let w3 = unsafe { ((d + 12) as *const u32).read_volatile() };
-            let buf = unsafe { core::slice::from_raw_parts((self.mem.rx_buf + self.rx_cur * RX_BUF) as *const u8, RX_BUF) };
+            let buf = unsafe { core::slice::from_raw_parts((mem.rx_buf + self.rx_cur * RX_BUF) as *const u8, RX_BUF) };
             self.rx_one(w0, w3, buf);
-            self.rx_desc_reset(self.rx_cur);
+            mem.rx_desc_reset(self.rx_cur);
             self.rx_cur = (self.rx_cur + 1) % RX_ENTRIES;
         }
         // receive descriptors ran out at some point: the ring is free again, acknowledge it
         let st = self.r32(HISR);
         if st & 0x02 != 0 {
             self.w32(HISR, st);
+        }
+    }
+
+    /// One bulk IN transfer: frames, each behind a 24-byte status (several, 128-byte aligned,
+    /// when the chip aggregates them).
+    fn rx_usb(&mut self, b: &[u8]) {
+        let mut o = 0;
+        while o + USB_RXD <= b.len() {
+            let w0 = u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+            let w3 = u32::from_le_bytes(b[o + 12..o + 16].try_into().unwrap());
+            let pkt_len = (w0 & 0x3FFF) as usize;
+            if pkt_len == 0 {
+                break;
+            }
+            let info = ((w0 >> 16) & 0xF) as usize * 8;
+            let shift = ((w0 >> 24) & 3) as usize;
+            let total = USB_RXD + info + pkt_len;
+            if o + total > b.len() {
+                break;
+            }
+            let end = (o + total + shift).min(b.len());
+            self.rx_one(w0, w3, &b[o + USB_RXD..end]);
+            o += total.next_multiple_of(128);
         }
     }
 
@@ -1417,7 +1746,7 @@ impl Driver for Rtl8188ee {
         let regs = d.bar(2).or_else(|| d.bar(1)).ok_or("no memory BAR")? as usize;
         d.enable_dma();
         pcie_disable_aspm(&d);
-        let mut card = Card::new(regs, mem()?);
+        let mut card = Card::new(Io::Pci { regs, mem: mem()? });
         card.bring_up().inspect_err(|e| crate::klog!("rtl8188ee: start failed: {e}"))?;
         let fw = if card.fw_loaded { "" } else { ", no firmware" };
         self.running = Some(format!("Realtek RTL8188EE ({}{fw})", crate::net::fmt_mac(card.rom.mac)));
@@ -1429,7 +1758,7 @@ impl Driver for Rtl8188ee {
         crate::wifi::detach(MANIFEST.id);
         if self.running.take().is_some() {
             if let Ok(mem) = mem() {
-                Card::new(self.regs, mem).power_off();
+                Card::new(Io::Pci { regs: self.regs, mem }).power_off();
             }
             if let Some(d) = self.devices.first() {
                 d.disable_dma();
@@ -1438,5 +1767,56 @@ impl Driver for Rtl8188ee {
     }
     fn details(&self) -> String {
         self.running.clone().unwrap_or_else(|| format!("{} card(s)", self.devices.len()))
+    }
+}
+
+// ---------------------------------------------------------------- USB dongles (RTL8188EU)
+
+/// The plugged-in dongle, for Settings: name, USB ID, and why it didn't start (if it didn't).
+#[derive(Clone)]
+pub struct Dongle {
+    pub name: String,
+    pub vid: u16,
+    pub pid: u16,
+    pub error: Option<String>,
+    /// Which plugging-in of the device (UsbLink::id).
+    id: u64,
+}
+
+static DONGLE: spin::Mutex<Option<Dongle>> = spin::Mutex::new(None);
+
+pub fn usb_dongle() -> Option<Dongle> {
+    DONGLE.lock().clone()
+}
+
+/// Bring up a dongle the USB driver found. Runs outside the USB controller's lock and takes a
+/// second or two: every register access is a USB request.
+pub fn start_usb(link: UsbLink) {
+    let name = usb_name(link.vid, link.pid).unwrap_or("Realtek RTL8188EU");
+    crate::klog!("{USB_ID}: {name} ({:04x}:{:04x}), {} bulk OUT endpoint(s), firmware {} bytes", link.vid, link.pid, link.out_endpoints(), FW_8188EU.len());
+    *DONGLE.lock() = Some(Dongle { name: name.into(), vid: link.vid, pid: link.pid, error: None, id: link.id() });
+    let t = crate::time::uptime_ms();
+    let mut card = Card::new(Io::Usb(link));
+    match card.bring_up() {
+        Ok(()) => {
+            crate::klog!("{USB_ID}: started in {} ms", crate::time::uptime_ms() - t);
+            crate::wifi::attach(USB_ID, format!("{name} (USB)"), Box::new(RealtekRadio { card }));
+        }
+        Err(e) => {
+            crate::klog!("{USB_ID}: start failed: {e}");
+            if let Some(d) = DONGLE.lock().as_mut() {
+                d.error = Some(e);
+            }
+        }
+    }
+}
+
+/// A dongle was unplugged (or USB stopped): `id` is its UsbLink::id.
+pub fn usb_gone(id: u64) {
+    let mut g = DONGLE.lock();
+    if g.as_ref().is_some_and(|d| d.id == id) {
+        *g = None;
+        drop(g);
+        crate::wifi::detach(USB_ID);
     }
 }

@@ -8,4 +8,5 @@ iwlwifi-cc-a0-77.ucode              19db22bb74427b2be3490ea3dcd19f1a4f1821233c9b
 LICENCE.iwlwifi_firmware            -                                                                 LICENSES/LICENCE.iwlwifi_firmware
 rtw8821c_fw.bin                     2ef409bc418549fcf294061dd0cae1fc22fd9da79b60524950b25de18732f3f0  rtw88/rtw8821c_fw.bin
 rtl8188efw.bin                      ca778610db58042c395141918b319c76df10a83dbd0aa9b3db6a9bb01c477cce  rtlwifi/rtl8188efw.bin
+rtl8188eufw.bin                     2ff74315287529dec2e50eb57d6e0c97d2116f28ae166773ccdf93b6360000c4  rtlwifi/rtl8188eufw.bin
 LICENCE.rtlwifi_firmware.txt        -                                                                 LICENSES/LICENCE.rtlwifi_firmware.txt

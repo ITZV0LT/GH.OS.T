@@ -398,7 +398,11 @@ impl Session {
                     }
                 }
                 for w in crate::drivers::wifi::adapters() {
-                    self.out(&format!("{}  (Wi-Fi: detected, not supported yet)", w.name), Tone::Dim);
+                    self.out(&format!("{}  (Wi-Fi: {})", w.name, w.status()), Tone::Dim);
+                }
+                if let Some(d) = crate::drivers::rtl8188e::usb_dongle() {
+                    let st = d.error.map(|e| format!("didn't start: {e}")).or_else(|| crate::drivers::wifi::running_status(crate::drivers::rtl8188e::USB_ID)).unwrap_or_else(|| "starting".into());
+                    self.out(&format!("{} (USB)  (Wi-Fi: {st})", d.name), Tone::Dim);
                 }
             }
             "fetch" | "curl" | "wget" => {
