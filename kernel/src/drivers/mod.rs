@@ -21,6 +21,7 @@ pub mod ps2;
 pub mod rtc;
 pub mod rtl8168;
 pub mod rtl8188e;
+pub mod rtsx;
 pub mod rtw88;
 pub mod sd;
 pub mod sdhci;
@@ -147,6 +148,7 @@ fn builtin_drivers() -> Vec<Box<dyn Driver>> {
         Box::new(virtio::VirtioBlk::default()),
         Box::new(xhci::Xhci::default()),
         Box::new(sdhci::SdhciDriver::default()),
+        Box::new(rtsx::RtsxDriver::default()),
         Box::new(hda::HdAudio::default()),
         Box::new(e1000::E1000::default()),
         Box::new(virtio::VirtioNet::default()),
