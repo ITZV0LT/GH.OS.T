@@ -1,8 +1,8 @@
 {
-  "version": "0.3.0",
-  "file": "ghost-0.3.0.efi",
-  "size": 6499840,
-  "sha256": "8cacf009fa12ff95fe0a25feb39d05230a8fa64d5849797820449f0e19a2dfc3",
-  "signature": "683fdd5dcfdaf6af8037605f02cc30423ee09f21567eab60fbf5098664c4a9ce55b2d0c63aab0e580009c509700318da1abdf56158415930832e759f53fea200",
-  "notes": "A new File Explorer (tabs, view as large or small icons, sort and group, drag and drop, thumbnails, preview pane), terminal tabs and themes, a cleaner Task Manager, touchpad tap to click and two-finger scrolling, Wi-Fi drivers for Intel AX200 and Realtek RTL8821CE, the Browser with Tor built in, and automatic updates now off by default."
+  "version": "0.3.1",
+  "file": "ghost-0.3.1.efi",
+  "size": 7104512,
+  "sha256": "160ea644039dcbce34dbcb43d8bb7f20d80b2f11a33c2cd6540e09b27afecc0c",
+  "signature": "491dafa2c6318c5d5834641955499bc7f09baa6d0a266ccf9550dd1c33e0c98fbc5e5ac446838087b40f260e35e7501137cc721cc60913b6051deea153b76108",
+  "notes": "Wi-Fi for Realtek RTL8188EE, USB flash drives, keyboards and mice, I2C precision touchpads, battery in the taskbar, Settings > Create bootable media (ISO file or USB stick, with your settings if you want), a Run dialog (Win+R), Win+S and Win+F, type the date and time in setup, and a steadier clock."
 }

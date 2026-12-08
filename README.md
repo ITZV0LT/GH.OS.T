@@ -8,10 +8,11 @@ with a taskbar, a Home menu, windows, File Explorer, Settings, Task Manager and 
 
 Website: **https://ghost-os-two.vercel.app** · Downloads: [latest release](https://github.com/ITZV0LT/GH.OS.T/releases/latest)
 
-> **Status: version 0.3.0.** SATA and NVMe disks, FAT read/write, exFAT and ext2/3/4 reading,
-> the auto-mount pop-up, saving to the boot USB stick, Ethernet, Wi-Fi (Intel AX200 and Realtek
-> RTL8821CE, both new and still being tested on real hardware), a web browser that goes through Tor,
-> laptop touchpad gestures and signed updates all work. USB controllers and more Wi-Fi chips are next.
+> **Status: version 0.3.1.** SATA, NVMe and USB disks, FAT read/write, exFAT and ext2/3/4 reading,
+> the auto-mount pop-up, saving to the boot USB stick, USB keyboards and mice, Ethernet, Wi-Fi
+> (Intel AX200, Realtek RTL8821CE and RTL8188EE, all still being tested on real hardware), a web
+> browser that goes through Tor, laptop touchpads (PS/2 and I2C), and signed updates all work.
+> Settings can build a custom GH.OS.T ISO or USB stick. USB hubs, sound and more Wi-Fi chips are next.
 > See [Roadmap](#roadmap).
 
 ## What works today
@@ -22,8 +23,8 @@ Website: **https://ghost-os-two.vercel.app** · Downloads: [latest release](http
 | Desktop | Taskbar, Home menu with search (apps, settings, files), window manager (move, resize, snap, maximize, minimize, Alt+Tab), notifications with action buttons, dialogs, tray flyouts (calendar, network) |
 | Look | Inter and JetBrains Mono fonts (pre-rendered, anti-aliased), subtle ~150 ms animations (windows zoom out of their icon and back into the taskbar, menus and flyouts fade in; off with Reduce motion), notification center + calendar on the clock, Spectral cyan theme, 6 accents, 6 procedural wallpapers + any PNG/BMP/QOI/PPM image, transparency, glow, shadows, high contrast, night light |
 | Apps | File Explorer (tabs, Quick access, 8 layouts from extra large icons to details, sort and group, multi-select, drag and drop, thumbnails, preview and details panes, Properties), Browser (HTML/CSS, images, forms; through Tor by default), Settings, Task Manager, Watchdog, Disk Manager, Archive Manager, Terminal (tabs, color schemes, cursor and background options), Text Editor (+ hex view), Image Viewer |
-| Drivers | Modular framework: start, stop, disable at runtime; choices persist. PCI, **AHCI (SATA)**, **NVMe**, PS/2 keyboard + mouse (wheel, 200 Hz, smooth acceleration), **Synaptics and ELAN touchpads** (tap to click, two-finger scrolling, two-finger tap for right click, tap-and-drag), **VM absolute pointer** (QEMU/VMware: exact, no pointer capture), CMOS clock, UEFI framebuffer, serial |
-| Network | **Intel PRO/1000 (e1000)** and **Realtek RTL8111/8168/8125 / Killer** Ethernet; **Wi-Fi** with **Intel AX200** and **Realtek RTL8821CE** drivers (firmware built in), WPA2 and WPA3 (SAE), saved networks; smoltcp TCP/IP (DHCP, DNS, TCP), HTTPS via rustls (TLS 1.2 + 1.3, certificates verified); a built-in **Tor** client for the Browser. Terminal: `net`, `wifi`, `fetch <url> [file]` |
+| Drivers | Modular framework: start, stop, disable at runtime; choices persist. PCI, **AHCI (SATA)**, **NVMe**, PS/2 keyboard + mouse (wheel, 200 Hz, smooth acceleration), **Synaptics and ELAN touchpads** over PS/2 and **I2C precision touchpads** (tap to click, two-finger scrolling, two-finger tap for right click, tap-and-drag), **USB (xHCI)**: flash drives, card readers, external disks, keyboards and mice, **ACPI** (battery and charger in the taskbar), **VM absolute pointer** (QEMU/VMware: exact, no pointer capture), CMOS clock, UEFI framebuffer, serial |
+| Network | **Intel PRO/1000 (e1000)** and **Realtek RTL8111/8168/8125 / Killer** Ethernet; **Wi-Fi** with **Intel AX200**, **Realtek RTL8821CE** and **Realtek RTL8188EE** drivers (firmware built in), WPA2 and WPA3 (SAE), saved networks; smoltcp TCP/IP (DHCP, DNS, TCP), HTTPS via rustls (TLS 1.2 + 1.3, certificates verified); a built-in **Tor** client for the Browser. Terminal: `net`, `wifi`, `fetch <url> [file]` |
 | Updates | Settings > Update: **Check now**, plus an optional automatic check at startup (off by default). Updates are downloaded from the website, verified (size, SHA-256, **Ed25519 signature**, strictly newer version) and installed to the boot volume; the old kernel is kept as `previous.efi` |
 | CPU | Interrupt table with exception reports, 1 kHz APIC timer, idle `hlt` (about 5-10% CPU at rest instead of 100%), live CPU graph |
 | Filesystems | **FAT12/16/32 read + write** (long names, create/rename/delete/mkdir, FAT32 format), **exFAT** read, **ext2/3/4** read (extents, 64-bit). Verified against Linux `mkfs`/`fsck` |
@@ -126,9 +127,10 @@ Real-hardware notes:
 - SATA and NVMe disks work, including your internal drives (you get a pop-up for each volume).
   USB sticks plugged in after boot need the USB (xHCI) driver, which is next.
 - Your home folder and settings are saved in `\GHOST` on the stick.
-- Laptop touchpads work through the PS/2 interface. Synaptics and ELAN pads get tap to click and
-  two-finger scrolling (Settings > Mouse & Keyboard > Touchpad). Pads that only speak I2C need a
-  driver that isn't written yet.
+- Laptop touchpads work through PS/2 (Synaptics, ELAN) or I2C (Windows precision touchpads, found
+  through ACPI) with tap to click and two-finger scrolling (Settings > Mouse & Keyboard > Touchpad).
+- Running from an installation USB stick, GH.OS.T keeps `\GHOST\logs\boot-log.txt` and
+  `hardware.txt` on the stick, so a test on another PC can be read afterwards.
 - Wi-Fi: Intel AX200 and Realtek RTL8821CE have drivers. Each start writes a detailed log to
   `\GHOST\config\boot-log.txt` on the stick; if Wi-Fi doesn't come up, that file shows why.
 
@@ -198,14 +200,14 @@ docs/                ARCHITECTURE.md, DRIVERS.md
 ## Roadmap
 
 1. **Foundation (done):** boot, desktop, apps, driver framework, VFS, file ID, Watchdog, partitions, ZIP/TAR/gzip, PNG/BMP/QOI
-2. **Storage (mostly done):** interrupts + timer idle, AHCI, NVMe, block cache, volume manager, auto-mount pop-up, persistence. **Next:** xHCI, USB mass storage, USB keyboard/mouse
+2. **Storage (mostly done):** interrupts + timer idle, AHCI, NVMe, xHCI with USB mass storage and USB keyboards/mice, block cache, volume manager, auto-mount pop-up, persistence. **Next:** USB hubs
 3. **Filesystems (in progress):** FAT read/write and exFAT + ext2/3/4 read are done. **Next:** exFAT write, ISO 9660/UDF, streaming large files
 4. Loadable, sandboxed driver and format modules: install or remove them from Settings without rebuilding
 5. 7z, RAR (read), XZ, bzip2, Zstandard, CAB; JPEG, GIF, WebP
 6. NTFS, HFS+, APFS, btrfs, XFS, ReFS (read first, write once proven safe), using public reverse-engineered specifications
 7. Encrypted volumes: LUKS, BitLocker, VeraCrypt, FileVault. Each one unlocks only with your password or recovery key.
-8. **Networking (in progress):** Ethernet (e1000, Realtek/Killer), DHCP/DNS/TCP/TLS with certificate verification, signed updates, Wi-Fi (Intel AX200, Realtek RTL8821CE) and Tor are done. **Next:** more Wi-Fi chips (Realtek RTL8822CE and RTL8852, Intel AX201/AX210, MediaTek), I2C touchpads, virtio-net
-9. **Installer (done):** hybrid ISO / USB image, boot menu, offline install wizard, dual boot. **Next:** a "write GH.OS.T to USB" tool inside the OS
+8. **Networking (in progress):** Ethernet (e1000, Realtek/Killer), DHCP/DNS/TCP/TLS with certificate verification, signed updates, Wi-Fi (Intel AX200, Realtek RTL8821CE and RTL8188EE) and Tor are done. **Next:** more Wi-Fi chips (Realtek RTL8822CE and RTL8852, Intel AX201/AX210, MediaTek), I2C touchpads, virtio-net
+9. **Installer (done):** hybrid ISO / USB image, boot menu, offline install wizard, dual boot, and Settings > Create bootable media (ISO file or USB drive, with optional presets)
 
 ## License
 
@@ -213,5 +215,7 @@ MIT. See [LICENSE](LICENSE). Third-party crates: `uefi`, `smoltcp`, `rustls`, `r
 `webpki-roots`, `ed25519-compact`, RustCrypto crates (`sha2`, `aes`, `p256`, ...), `zune-jpeg`,
 `miniz_oxide`, `linked_list_allocator`, `spin`, `libm`. Fonts: Inter and JetBrains Mono (SIL Open
 Font License, see `tools/fonts`). Wi-Fi firmware is Intel's and Realtek's redistributable firmware
-from linux-firmware (their licences ship next to it); the Realtek chip tables come from Linux's
-rtw88 driver under its BSD-3-Clause option.
+from linux-firmware (their licences ship next to it); the RTL8821CE tables come from Linux's
+rtw88 driver under its BSD-3-Clause option, and the RTL8188EE driver follows FreeBSD's rtwn(4)
+(ISC licence, notice in `kernel/src/drivers/rtl8188ee.rs`). The ACPI interpreter is rust-osdev's
+`acpi` crate (MIT/Apache-2.0), vendored with changes in `libs/acpi`.
