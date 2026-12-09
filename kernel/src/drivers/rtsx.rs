@@ -507,6 +507,9 @@ impl Driver for RtsxDriver {
         self.devices = super::pci::find(|d| d.vendor == 0x10EC && IDS.iter().any(|i| i.0 == d.device));
         !self.devices.is_empty()
     }
+    fn handles(&self, d: &super::pci::Device) -> bool {
+        d.vendor == 0x10EC && IDS.iter().any(|i| i.0 == d.device)
+    }
     fn start(&mut self) -> Result<(), String> {
         for d in self.devices.clone() {
             let model = IDS.iter().find(|i| i.0 == d.device).map(|i| i.1).unwrap_or("card reader");

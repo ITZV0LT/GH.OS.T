@@ -226,6 +226,9 @@ impl Driver for Rtl8168 {
         self.devices = super::pci::find(|d| IDS.contains(&(d.vendor, d.device)));
         !self.devices.is_empty()
     }
+    fn handles(&self, d: &super::pci::Device) -> bool {
+        IDS.contains(&(d.vendor, d.device))
+    }
     fn start(&mut self) -> Result<(), String> {
         let d = self.devices[0].clone();
         let card = Card::init(&d)?;

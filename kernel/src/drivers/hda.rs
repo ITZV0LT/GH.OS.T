@@ -777,12 +777,17 @@ impl HdAudio {
             h.outputs.clear();
             h.input = None;
             h.afg = 0;
+            let key = alloc::format!("pci:{}", d.location());
             if let Err(e) = h.scan_codec() {
                 crate::klog!("hda: codec {cad}: {e} (vendor {:08x})", h.vendor);
+                crate::devinfo::note(&key, &alloc::format!("Codec {cad}"), alloc::format!("{} (ID {:08X}): {e}", codec_name(h.vendor), h.vendor));
                 continue;
             }
             h.plan_routes();
             crate::klog!("hda: codec {cad}: {} ({:08x}), {} widgets, outputs {:?}, input {:?}", codec_name(h.vendor), h.vendor, h.widgets.len(), h.outputs.iter().map(|r| r.kind).collect::<Vec<_>>(), h.input.as_ref().map(|r| r.kind));
+            let outs: Vec<&str> = h.outputs.iter().map(|r| r.kind).collect();
+            let what = if outs.is_empty() { String::from("no analog outputs (HDMI / DisplayPort audio)") } else { alloc::format!("outputs: {}{}", outs.join(", "), h.input.as_ref().map(|r| alloc::format!("; input: {}", r.kind)).unwrap_or_default()) };
+            crate::devinfo::note(&key, &alloc::format!("Codec {cad}"), alloc::format!("{} (ID {:08X}, {} widgets), {what}", codec_name(h.vendor), h.vendor, h.widgets.len()));
             if !h.outputs.is_empty() {
                 chosen = Some(cad);
                 break;
@@ -819,6 +824,9 @@ impl Driver for HdAudio {
     }
     fn probe(&mut self) -> bool {
         !super::pci::find(|d| d.class == 0x04 && d.subclass == 0x03).is_empty()
+    }
+    fn handles(&self, d: &super::pci::Device) -> bool {
+        d.class == 0x04 && d.subclass == 0x03
     }
     fn start(&mut self) -> Result<(), String> {
         let mut errors = Vec::new();

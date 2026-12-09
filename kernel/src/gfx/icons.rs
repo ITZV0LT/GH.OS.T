@@ -54,6 +54,7 @@ pub enum Icon {
     Music,
     Mic,
     More,
+    Warning,
 }
 
 /// Cached alpha masks: (icon, size) -> size*size coverage.
@@ -253,6 +254,14 @@ fn render(cv: &mut Canvas, icon: Icon, r: Rect, c: Color) {
                 ln(cv, p(0.08, o), p(0.24, o));
                 ln(cv, p(0.76, o), p(0.92, o));
             }
+        }
+        Icon::Warning => {
+            ln(cv, p(0.5, 0.12), p(0.92, 0.86));
+            ln(cv, p(0.92, 0.86), p(0.08, 0.86));
+            ln(cv, p(0.08, 0.86), p(0.5, 0.12));
+            ln(cv, p(0.5, 0.38), p(0.5, 0.6));
+            let (dx, dy) = p(0.5, 0.72);
+            cv.circle(dx, dy, s * 0.05, c, 255);
         }
         Icon::Info => {
             let (cx, cy) = p(0.5, 0.5);

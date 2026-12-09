@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod browser;
+pub mod devmgr;
 pub mod diskmgr;
 pub mod editor;
 pub mod explorer;
@@ -44,6 +45,7 @@ pub enum AppId {
     Run,
     Music,
     Recorder,
+    DeviceManager,
 }
 
 pub const ALL_APPS: &[AppId] = &[
@@ -54,6 +56,7 @@ pub const ALL_APPS: &[AppId] = &[
     AppId::TaskManager,
     AppId::Watchdog,
     AppId::DiskManager,
+    AppId::DeviceManager,
     AppId::ArchiveManager,
     AppId::Editor,
     AppId::ImageViewer,
@@ -79,6 +82,7 @@ impl AppId {
             AppId::Run => "run",
             AppId::Music => "music",
             AppId::Recorder => "recorder",
+            AppId::DeviceManager => "devmgr",
         }
     }
     pub fn from_key(k: &str) -> Option<AppId> {
@@ -100,6 +104,7 @@ impl AppId {
             AppId::Run => "Run",
             AppId::Music => "Music",
             AppId::Recorder => "Sound Recorder",
+            AppId::DeviceManager => "Device Manager",
         }
     }
     pub fn icon(self) -> Icon {
@@ -118,6 +123,7 @@ impl AppId {
             AppId::Run => Icon::Forward,
             AppId::Music => Icon::Music,
             AppId::Recorder => Icon::Mic,
+            AppId::DeviceManager => Icon::Chip,
         }
     }
     pub fn keywords(self) -> &'static str {
@@ -136,6 +142,7 @@ impl AppId {
             AppId::Run => "run command open program",
             AppId::Music => "music songs mp3 flac audio player",
             AppId::Recorder => "sound recorder microphone voice memo record",
+            AppId::DeviceManager => "device manager hardware ids pci usb vendor drivers serial number devmgmt system information",
         }
     }
 }
@@ -162,6 +169,7 @@ pub fn create(id: AppId, arg: Option<String>, sys: &mut Sys) -> Box<dyn App> {
         AppId::Run => Box::new(run::Run::new()),
         AppId::Music => Box::new(music::Music::new(arg, sys)),
         AppId::Recorder => Box::new(recorder::Recorder::new(sys)),
+        AppId::DeviceManager => Box::new(devmgr::DeviceManager::new()),
     }
 }
 

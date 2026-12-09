@@ -315,6 +315,9 @@ impl Driver for SdhciDriver {
         self.devices = super::pci::find(|d| d.class == 0x08 && d.subclass == 0x05 && d.prog_if <= 1);
         !self.devices.is_empty()
     }
+    fn handles(&self, d: &super::pci::Device) -> bool {
+        d.class == 0x08 && d.subclass == 0x05 && d.prog_if <= 1
+    }
     fn start(&mut self) -> Result<(), String> {
         for d in self.devices.clone() {
             // slot information: first BAR (bits 2..0) and slot count - 1 (bits 6..4)

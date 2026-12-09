@@ -21,6 +21,7 @@ const T_SETTIME: u32 = 5;
 const T_ISO: u32 = 6;
 const T_USB: u32 = 7;
 const T_TEST_SOUND: u32 = 8;
+const T_DEVMGR: u32 = 9;
 const T_CAT: u32 = 10;
 const T_DRV: u32 = 300;
 const T_SET: u32 = 1000;
@@ -115,7 +116,16 @@ impl SettingsApp {
             Cat::System => {
                 let (used, total) = crate::heap::stats();
                 let up = crate::time::uptime_ms() / 1000;
-                let rows = alloc::vec![
+                let smb = crate::smbios::computer();
+                let get = |k: &str| smb.iter().find(|p| p.0 == k).map(|p| p.1.clone());
+                let computer = match (get("Manufacturer"), get("Model")) {
+                    (Some(a), Some(b)) if b.starts_with(&a) => b,
+                    (Some(a), Some(b)) => format!("{a} {b}"),
+                    (a, b) => a.or(b).unwrap_or_else(|| "Unknown (no SMBIOS)".into()),
+                };
+                let missing = crate::devinfo::unsupported_count(sys);
+                let mut rows = alloc::vec![
+                    ("Computer".into(), computer),
                     ("Operating system".into(), format!("GH.OS.T {}", env!("CARGO_PKG_VERSION"))),
                     ("Processor".into(), info.cpu.clone()),
                     ("Kernel heap".into(), format!("{} used of {}", crate::fs::human_size(used as u64), crate::fs::human_size(total as u64))),
@@ -123,8 +133,15 @@ impl SettingsApp {
                     ("Display".into(), format!("{} x {}", info.fb.width, info.fb.height)),
                     ("Uptime".into(), format!("{}h {:02}m {:02}s", up / 3600, up / 60 % 60, up % 60)),
                 ];
+                if let Some(s) = get("Serial number") {
+                    rows.insert(1, ("Serial number".into(), s));
+                }
+                rows.push(("Devices without a driver".into(), if missing == 0 { "None".into() } else { format!("{missing}: see Device Manager") }));
                 Self::info_card(cv, th, x, y, w, "This device", &rows);
-                let b = Rect::new(x, *y, 200, 36);
+                let d = Rect::new(x, *y, 230, 36);
+                self.hits.add(d, T_DEVMGR);
+                widgets::button(cv, th, d, "Open Device Manager", true, self.hover == Some(T_DEVMGR));
+                let b = Rect::new(x + 244, *y, 200, 36);
                 self.hits.add(b, T_RESET);
                 widgets::button(cv, th, b, "Reset all settings", false, self.hover == Some(T_RESET));
                 *y += 54;
@@ -583,6 +600,7 @@ impl App for SettingsApp {
                             then: crate::apps::AskThen::SetTime,
                         });
                     }
+                    T_DEVMGR => sys.actions.push(Action::Open(AppId::DeviceManager, None)),
                     T_RESET => sys.actions.push(Action::Prompt {
                         title: "Reset all settings?".into(),
                         body: "Every setting returns to its default value.".into(),

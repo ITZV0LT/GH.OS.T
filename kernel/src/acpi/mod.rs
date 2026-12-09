@@ -670,3 +670,139 @@ pub fn set_brightness(percent: i32) {
     let level = levels.iter().min_by_key(|&&l| (l as i64 - want).abs()).copied().unwrap_or(hi as u64);
     let _ = devices::eval(&s.it, path, "_BCM", vec![Object::Integer(level).wrap()]);
 }
+
+// ---------------------------------------------------------------- Device Manager
+
+/// One firmware (ACPI) device.
+#[derive(Clone)]
+pub struct AcpiDevice {
+    pub path: String,
+    pub hid: Option<String>,
+    pub cids: Vec<String>,
+    pub uid: Option<String>,
+    pub status: u64,
+}
+
+static DEVICE_LIST: Mutex<Option<Vec<AcpiDevice>>> = Mutex::new(None);
+
+/// Every present firmware device with a hardware ID (worked out once, then cached).
+pub fn device_list() -> Vec<AcpiDevice> {
+    if let Some(l) = DEVICE_LIST.lock().as_ref() {
+        return l.clone();
+    }
+    let g = STATE.lock();
+    let Some(Shared(s)) = g.as_ref() else { return Vec::new() };
+    let mut out = Vec::new();
+    for d in devices::all_devices(&s.it) {
+        let hid = devices::hid(&s.it, &d);
+        let cids = devices::cids(&s.it, &d);
+        if hid.is_none() && cids.is_empty() {
+            continue; // PCI functions and ports, known by address only
+        }
+        let status = devices::status(&s.it, &d);
+        if status & 0x09 == 0 {
+            continue; // not present
+        }
+        let uid = devices::eval(&s.it, &d, "_UID", vec![]).and_then(|o| match &*o {
+            Object::Integer(v) => Some(format!("{v}")),
+            Object::String(t) => Some(t.trim_end_matches('\0').to_string()),
+            _ => None,
+        });
+        out.push(AcpiDevice { path: d.as_string(), hid, cids, uid, status });
+    }
+    drop(g);
+    *DEVICE_LIST.lock() = Some(out.clone());
+    out
+}
+
+/// The firmware's ACPI tables: (signature, OEM, OEM table ID, revision, length).
+pub fn tables() -> Vec<(String, String, String, u8, u32)> {
+    let rsdp = RSDP.load(Ordering::Relaxed);
+    if rsdp == 0 {
+        return Vec::new();
+    }
+    let text = |a: usize, n: usize| -> String {
+        let b: Vec<u8> = (0..n).map(|i| unsafe { *((a + i) as *const u8) }).collect();
+        String::from_utf8_lossy(&b).trim_end_matches(['\0', ' ']).to_string()
+    };
+    let mut out = Vec::new();
+    unsafe {
+        if (rsdp as *const [u8; 8]).read_unaligned() != *b"RSD PTR " {
+            return out;
+        }
+        let rev = *((rsdp + 15) as *const u8);
+        let (root, entry) = if rev >= 2 && rd64(rsdp + 24) != 0 { (rd64(rsdp + 24) as usize, 8) } else { (rd32(rsdp + 16) as usize, 4) };
+        let len = rd32(root + 4) as usize;
+        let mut add = |a: usize| out.push((text(a, 4), text(a + 10, 6), text(a + 16, 8), *((a + 8) as *const u8), rd32(a + 4)));
+        add(root);
+        let mut off = 36;
+        let mut n = 0;
+        while off + entry <= len && n < 64 {
+            n += 1;
+            let a = if entry == 8 { rd64(root + off) as usize } else { rd32(root + off) as usize };
+            off += entry;
+            if a == 0 {
+                continue;
+            }
+            add(a);
+            if &sig(a) == b"FACP" {
+                let flen = rd32(a + 4) as usize;
+                let x = if flen >= 148 { rd64(a + 140) as usize } else { 0 };
+                let dsdt = if x != 0 { x } else { rd32(a + 40) as usize };
+                if dsdt != 0 {
+                    add(dsdt);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Everything the battery reports about itself (_BIX or _BIF), as label / value pairs.
+pub fn battery_details() -> Vec<(String, String)> {
+    let g = STATE.lock();
+    let Some(Shared(s)) = g.as_ref() else { return Vec::new() };
+    let Some((path, _)) = &s.battery else { return Vec::new() };
+    let (o, bix) = match devices::eval(&s.it, path, "_BIX", vec![]) {
+        Some(o) => (o, true),
+        None => match devices::eval(&s.it, path, "_BIF", vec![]) {
+            Some(o) => (o, false),
+            None => return Vec::new(),
+        },
+    };
+    let Object::Package(p) = &*o else { return Vec::new() };
+    let int = |i: usize| p.get(i).and_then(|e| e.as_integer().ok()).filter(|&v| v != 0 && v < 0xFFFF_FFFF);
+    let txt = |i: usize| {
+        p.get(i).and_then(|e| match &**e {
+            Object::String(t) => Some(t.trim_end_matches('\0').trim().to_string()),
+            Object::Buffer(b) => Some(String::from_utf8_lossy(b).trim_end_matches('\0').trim().to_string()),
+            _ => None,
+        })
+        .filter(|t| !t.is_empty())
+    };
+    // _BIX has a revision first and a cycle count; everything else shifts by one or more
+    let b = if bix { 1 } else { 0 };
+    let unit = if int(b).is_none() { "mWh" } else { "mAh" };
+    let mut out = Vec::new();
+    let mut put = |k: &str, v: Option<String>| {
+        if let Some(v) = v {
+            out.push((k.to_string(), v));
+        }
+    };
+    put("Design capacity", int(b + 1).map(|v| format!("{v} {unit}")));
+    put("Full charge capacity", int(b + 2).map(|v| format!("{v} {unit}")));
+    if let (Some(d), Some(f)) = (int(b + 1), int(b + 2)) {
+        put("Health", Some(format!("{}% of design", f * 100 / d)));
+    }
+    put("Technology", int(b + 3).map(|v| if v == 1 { "Rechargeable" } else { "Primary" }.to_string()));
+    put("Design voltage", int(b + 4).map(|v| format!("{v} mV")));
+    if bix {
+        put("Charge cycles", p.get(8).and_then(|e| e.as_integer().ok()).filter(|&v| v < 0xFFFF_FFFF).map(|v| format!("{v}")));
+    }
+    let s0 = if bix { 16 } else { 9 };
+    put("Model", txt(s0));
+    put("Serial number", txt(s0 + 1));
+    put("Type", txt(s0 + 2));
+    put("Maker", txt(s0 + 3));
+    out
+}

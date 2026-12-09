@@ -17,6 +17,7 @@ mod apps;
 mod arch;
 mod bootmedia;
 mod install;
+mod devinfo;
 mod dma;
 mod drivers;
 mod formats;
@@ -33,6 +34,7 @@ mod perf;
 mod power;
 mod serial;
 mod settings;
+mod smbios;
 mod setup;
 mod storage;
 mod syslog;
@@ -146,6 +148,12 @@ fn main() -> Status {
         let e = t.iter().find(|e| e.guid == uefi::table::cfg::ConfigTableEntry::ACPI2_GUID).or_else(|| t.iter().find(|e| e.guid == uefi::table::cfg::ConfigTableEntry::ACPI_GUID));
         if let Some(e) = e {
             acpi::set_rsdp(e.address as usize);
+        }
+        // SMBIOS (maker, model, serial numbers, memory modules) for Device Manager
+        if let Some(e) = t.iter().find(|e| e.guid == uefi::table::cfg::ConfigTableEntry::SMBIOS3_GUID) {
+            smbios::capture(e.address as usize, true);
+        } else if let Some(e) = t.iter().find(|e| e.guid == uefi::table::cfg::ConfigTableEntry::SMBIOS_GUID) {
+            smbios::capture(e.address as usize, false);
         }
     });
 

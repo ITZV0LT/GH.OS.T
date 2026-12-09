@@ -250,7 +250,7 @@ pub struct Desktop {
 }
 
 fn single_instance(id: AppId) -> bool {
-    matches!(id, AppId::Settings | AppId::TaskManager | AppId::Watchdog | AppId::DiskManager | AppId::Installer | AppId::Run | AppId::Music)
+    matches!(id, AppId::Settings | AppId::TaskManager | AppId::Watchdog | AppId::DiskManager | AppId::Installer | AppId::Run | AppId::Music | AppId::DeviceManager)
 }
 
 impl Desktop {

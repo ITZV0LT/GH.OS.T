@@ -207,6 +207,78 @@ struct UsbDev {
     generation: u64,
     name: String,
     kind: DevKind,
+    info: UsbInfo,
+}
+
+/// What Device Manager shows about a USB device.
+#[derive(Clone, Default)]
+pub struct UsbInfo {
+    pub vid: u16,
+    pub pid: u16,
+    /// bcdUSB and bcdDevice.
+    pub usb_version: u16,
+    pub release: u16,
+    /// Device class, subclass, protocol.
+    pub class: (u8, u8, u8),
+    pub speed: u8,
+    pub location: String,
+    pub manufacturer: String,
+    pub product: String,
+    pub serial: String,
+    /// (number, class, subclass, protocol) of every interface.
+    pub interfaces: Vec<(u8, u8, u8, u8)>,
+    pub max_power_ma: u32,
+    /// What GH.OS.T uses it as ("drive", "keyboard", ...); empty if nothing drives it.
+    pub function: String,
+    pub controller: String,
+}
+
+impl UsbInfo {
+    pub fn speed_name(&self) -> &'static str {
+        match self.speed {
+            SPEED_LS => "Low speed (1.5 Mb/s)",
+            SPEED_FS => "Full speed (12 Mb/s)",
+            SPEED_HS => "High speed (480 Mb/s)",
+            4 => "SuperSpeed (5 Gb/s)",
+            5 => "SuperSpeed+ (10 Gb/s)",
+            _ => "Unknown",
+        }
+    }
+}
+
+/// Every USB device plugged in, for Device Manager.
+pub fn devices() -> Vec<UsbInfo> {
+    let hcs = HCS.lock();
+    hcs.iter().flat_map(|h| h.devs.iter().map(|d| d.info.clone())).collect()
+}
+
+/// USB class names (device or interface class).
+pub fn class_name(c: u8) -> &'static str {
+    match c {
+        0x00 => "Defined by interfaces",
+        0x01 => "Audio",
+        0x02 => "Communications (CDC)",
+        0x03 => "Human interface (HID)",
+        0x05 => "Physical",
+        0x06 => "Imaging (camera / scanner)",
+        0x07 => "Printer",
+        0x08 => "Mass storage",
+        0x09 => "Hub",
+        0x0A => "CDC data",
+        0x0B => "Smart card",
+        0x0D => "Content security",
+        0x0E => "Video (webcam)",
+        0x0F => "Personal healthcare",
+        0x10 => "Audio/video",
+        0x11 => "Billboard",
+        0x12 => "USB-C bridge",
+        0xDC => "Diagnostic",
+        0xE0 => "Wireless (Bluetooth)",
+        0xEF => "Miscellaneous",
+        0xFE => "Application specific (firmware update)",
+        0xFF => "Vendor specific",
+        _ => "Other",
+    }
 }
 
 static GEN: AtomicU64 = AtomicU64::new(1);
@@ -482,6 +554,17 @@ impl Hc {
         Ok(v)
     }
 
+    /// A string descriptor as text ("" if the device has none or refuses).
+    fn string(&mut self, slot: u8, idx: u8, lang: u16) -> String {
+        if idx == 0 {
+            return String::new();
+        }
+        let Ok(d) = self.control(slot, 0x80, 6, 0x0300 | idx as u16, lang, 255, None) else { return String::new() };
+        let n = (d.first().copied().unwrap_or(0) as usize).min(d.len());
+        let u: Vec<u16> = d.get(2..n).unwrap_or(&[]).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&u).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string()
+    }
+
     /// Restart a halted endpoint (and clear the halt on the device for bulk endpoints).
     fn recover(&mut self, slot: u8, dci: u8, ep_addr: u8) {
         let _ = self.command(0, (TRB_RESET_EP << 10) | (dci as u32) << 16 | (slot as u32) << 24);
@@ -641,7 +724,8 @@ impl Hc {
         put32(input + 2 * ctx + 12, (ep0 >> 32) as u32);
         put32(input + 2 * ctx + 16, 8);
         let generation = GEN.fetch_add(1, Ordering::Relaxed);
-        self.devs.push(UsbDev { loc, slot, generation, name: format!("USB device on {at}"), kind: DevKind::Other });
+        let controller = format!("xHCI controller at {}", self.pci.location());
+        self.devs.push(UsbDev { loc, slot, generation, name: format!("USB device on {at}"), kind: DevKind::Other, info: UsbInfo { location: at.clone(), speed, controller, ..UsbInfo::default() } });
         self.command(input as u64, (TRB_ADDRESS << 10) | (slot as u32) << 24)?;
         busy_wait_us(2000);
         let d8 = self.control(slot, 0x80, 6, 0x0100, 0, 8, None)?;
@@ -653,6 +737,17 @@ impl Hc {
         }
         let dd = self.control(slot, 0x80, 6, 0x0100, 0, 18, None)?;
         let (vid, pid) = (u16::from_le_bytes([dd[8], dd[9]]), u16::from_le_bytes([dd[10], dd[11]]));
+        let lang = self.control(slot, 0x80, 6, 0x0300, 0, 4, None).ok().filter(|d| d[0] >= 4).map(|d| u16::from_le_bytes([d[2], d[3]])).unwrap_or(0x0409);
+        let strings = [dd[14], dd[15], dd[16]].map(|i| self.string(slot, i, lang));
+        if let Some(d) = self.devs.iter_mut().find(|d| d.slot == slot && d.generation == generation) {
+            let i = &mut d.info;
+            i.vid = vid;
+            i.pid = pid;
+            i.usb_version = u16::from_le_bytes([dd[2], dd[3]]);
+            i.release = u16::from_le_bytes([dd[12], dd[13]]);
+            i.class = (dd[4], dd[5], dd[6]);
+            [i.manufacturer, i.product, i.serial] = strings;
+        }
         // Wi-Fi dongles speak a vendor protocol: only known ones are claimed
         let wifi = super::rtl8188e::usb_name(vid, pid).is_some();
         // look at every configuration: USB Ethernet adapters often offer the standard CDC
@@ -662,6 +757,14 @@ impl Hc {
             let Ok(c9) = self.control(slot, 0x80, 6, 0x0200 | index, 0, 9, None) else { continue };
             let total = u16::from_le_bytes([c9[2], c9[3]]).clamp(9, 1024);
             let Ok(cfg) = self.control(slot, 0x80, 6, 0x0200 | index, 0, total, None) else { continue };
+            if index == 0 {
+                let ifs = interfaces(&cfg);
+                let ma = cfg.get(8).copied().unwrap_or(0) as u32 * if speed >= 4 { 8 } else { 2 };
+                if let Some(d) = self.devs.iter_mut().find(|d| d.slot == slot && d.generation == generation) {
+                    d.info.interfaces = ifs;
+                    d.info.max_power_ma = ma;
+                }
+            }
             if let Some(f) = parse_config(&cfg, wifi).into_iter().next() {
                 if best.as_ref().is_none_or(|b| f.class.rank() < b.0.class.rank()) {
                     best = Some((f, cfg));
@@ -820,6 +923,9 @@ impl Hc {
         };
         let is_hub = matches!(kind, DevKind::Hub { .. });
         if let Some(d) = self.devs.iter_mut().find(|d| d.slot == slot && d.generation == generation) {
+            if !matches!(kind, DevKind::Other) {
+                d.info.function = chosen.class.label().into();
+            }
             d.kind = kind;
             d.name = format!("USB {} {vid:04x}:{pid:04x}", chosen.class.label());
         }
@@ -1215,6 +1321,23 @@ struct Iface {
     data_alt: u8,
     /// CDC-ECM/NCM: string descriptor holding the MAC address.
     mac_str: u8,
+}
+
+/// (number, class, subclass, protocol) of every interface's first alternate setting.
+fn interfaces(c: &[u8]) -> Vec<(u8, u8, u8, u8)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 2 <= c.len() {
+        let len = c[i] as usize;
+        if len < 2 || i + len > c.len() {
+            break;
+        }
+        if c[i + 1] == 4 && len >= 9 && c[i + 3] == 0 {
+            out.push((c[i + 2], c[i + 5], c[i + 6], c[i + 7]));
+        }
+        i += len;
+    }
+    out
 }
 
 /// Interfaces GH.OS.T can drive, best first (a drive before a keyboard before a mouse).
@@ -1779,6 +1902,9 @@ impl Driver for Xhci {
     fn probe(&mut self) -> bool {
         self.found = super::pci::find(|d| d.class == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30).len();
         self.found > 0
+    }
+    fn handles(&self, d: &super::pci::Device) -> bool {
+        d.class == 0x0C && d.subclass == 0x03 && d.prog_if == 0x30
     }
     fn start(&mut self) -> Result<(), String> {
         let mut hcs = HCS.lock();

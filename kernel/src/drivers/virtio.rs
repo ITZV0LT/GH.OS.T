@@ -328,6 +328,9 @@ impl Driver for VirtioNet {
         self.dev = super::pci::find(|d| d.vendor == 0x1AF4 && (d.device == 0x1000 || d.device == 0x1041)).into_iter().next();
         self.dev.is_some()
     }
+    fn handles(&self, d: &super::pci::Device) -> bool {
+        d.vendor == 0x1AF4 && (d.device == 0x1000 || d.device == 0x1041)
+    }
     fn start(&mut self) -> Result<(), String> {
         let d = self.dev.clone().ok_or("no device")?;
         let t = Transport::find(&d)?;
@@ -449,6 +452,9 @@ impl Driver for VirtioBlk {
     fn probe(&mut self) -> bool {
         self.devs = super::pci::find(|d| d.vendor == 0x1AF4 && (d.device == 0x1001 || d.device == 0x1042));
         !self.devs.is_empty()
+    }
+    fn handles(&self, d: &super::pci::Device) -> bool {
+        d.vendor == 0x1AF4 && (d.device == 0x1001 || d.device == 0x1042)
     }
     fn start(&mut self) -> Result<(), String> {
         let mut n = 0;

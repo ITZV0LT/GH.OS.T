@@ -120,6 +120,9 @@ pub trait Driver: Send {
     /// Extra human-readable details (device found, resolution, ...).
     fn details(&self) -> String {
         String::new()
+    }    /// Is this the driver for PCI device `d`? (Device Manager shows who runs what.)
+    fn handles(&self, _d: &pci::Device) -> bool {
+        false
     }
 }
 

@@ -304,6 +304,9 @@ impl Driver for Nvme {
         self.controllers = super::pci::find(|d| d.class == 0x01 && d.subclass == 0x08 && d.prog_if == 0x02);
         !self.controllers.is_empty()
     }
+    fn handles(&self, d: &super::pci::Device) -> bool {
+        d.class == 0x01 && d.subclass == 0x08 && d.prog_if == 0x02
+    }
     fn start(&mut self) -> Result<(), String> {
         self.disks = 0;
         let mut errors = Vec::new();

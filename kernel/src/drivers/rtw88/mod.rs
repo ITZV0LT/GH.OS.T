@@ -1640,6 +1640,9 @@ impl Driver for Rtw88 {
         self.devices = super::pci::find(|d| d.vendor == 0x10EC && IDS.contains(&d.device));
         !self.devices.is_empty()
     }
+    fn handles(&self, d: &super::pci::Device) -> bool {
+        d.vendor == 0x10EC && IDS.contains(&d.device)
+    }
     fn start(&mut self) -> Result<(), String> {
         let d = self.devices[0].clone();
         crate::klog!("rtw88: Realtek {:04X} at {}, firmware {} bytes", d.device, d.location(), FW_8821C.len());

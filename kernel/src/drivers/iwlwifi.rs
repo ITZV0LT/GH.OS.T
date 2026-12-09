@@ -1133,6 +1133,9 @@ impl Driver for IwlWifi {
         self.devices = super::pci::find(|d| d.vendor == 0x8086 && IDS.contains(&d.device));
         !self.devices.is_empty()
     }
+    fn handles(&self, d: &super::pci::Device) -> bool {
+        d.vendor == 0x8086 && IDS.contains(&d.device)
+    }
     fn start(&mut self) -> Result<(), String> {
         let d = self.devices[0].clone();
         let fw = parse_firmware(FW_CC_A0)?;

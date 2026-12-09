@@ -208,6 +208,9 @@ impl Driver for Ahci {
         self.controllers = super::pci::find(|d| d.class == 0x01 && d.subclass == 0x06 && d.prog_if == 0x01);
         !self.controllers.is_empty()
     }
+    fn handles(&self, d: &super::pci::Device) -> bool {
+        d.class == 0x01 && d.subclass == 0x06 && d.prog_if == 0x01
+    }
     fn start(&mut self) -> Result<(), String> {
         self.disks = 0;
         for d in self.controllers.clone() {
