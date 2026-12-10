@@ -3105,14 +3105,27 @@ impl Desktop {
         let w = 380;
         let x = self.w - w - 16;
         let mut rects = Vec::new();
+        // as many as fit on screen; the rest wait their turn (a "+N more" chip says so)
+        let limit = if top { self.h - self.taskbar_h() - 40 } else { 44 };
         for t in self.toasts.iter().rev() {
             let lines = widgets::wrap(&t.body, w - 70);
             let h = 56 + lines.len() as i32 * 18 + if t.buttons.is_empty() { 0 } else { 44 } + if t.check.is_some() { 30 } else { 0 };
             let r = if top { Rect::new(x, y, w, h) } else { Rect::new(x, y - h, w, h) };
+            if !rects.is_empty() && (if top { r.bottom() > limit } else { r.y < limit }) {
+                break;
+            }
             rects.push((r, lines));
             y = if top { y + h + 10 } else { y - h - 10 };
         }
         let n = self.toasts.len();
+        let waiting = n - rects.len();
+        if waiting > 0 {
+            let chip = if top { Rect::new(x, y, w, 28) } else { Rect::new(x, y - 28, w, 28) };
+            let solid = Theme { alpha: th.alpha.max(248), ..th.clone() };
+            widgets::panel(&mut self.back, &solid, chip);
+            let label = format!("+{waiting} more {}", if waiting == 1 { "notification" } else { "notifications" });
+            font::draw_center(&mut self.back, chip.x, chip.w, chip.y + 6, &label, th.dim, Style::Body);
+        }
         for (k, (r, lines)) in rects.into_iter().enumerate() {
             let i = n - 1 - k;
             let t = &self.toasts[i];

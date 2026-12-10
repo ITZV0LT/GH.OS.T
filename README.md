@@ -8,8 +8,8 @@ with a taskbar, a Home menu, windows, File Explorer, Settings, Task Manager and 
 
 Website: **https://ghost-os-two.vercel.app** · Downloads: [latest release](https://github.com/ITZV0LT/GH.OS.T/releases/latest)
 
-> **Status: version 0.3.2.** SATA, NVMe, USB disks and SD cards, FAT read/write, exFAT and ext2/3/4
-> reading, the auto-mount pop-up, saving to the boot USB stick, USB keyboards, mice and hubs, sound
+> **Status: version 0.3.2.** SATA, NVMe, USB disks and SD cards; Windows (NTFS, exFAT, FAT),
+> Linux (ext4) and Mac (HFS+) drives read and written, Mac APFS drives read; the auto-mount pop-up, saving to the boot USB stick, USB keyboards, mice and hubs, sound
 > (Intel HD Audio, with a music player and recorder), Ethernet, phone tethering and USB Ethernet,
 > Wi-Fi (Intel AX200, Realtek RTL8821CE, RTL8188EE and RTL8188EU USB dongles, all still being tested
 > on real hardware), a web browser that goes through Tor, laptop touchpads (PS/2 and I2C), laptop
@@ -28,7 +28,7 @@ Website: **https://ghost-os-two.vercel.app** · Downloads: [latest release](http
 | Network | **Intel PRO/1000 (e1000)** and **Realtek RTL8111/8168/8125 / Killer** Ethernet; **Wi-Fi** with **Intel AX200**, **Realtek RTL8821CE**, **Realtek RTL8188EE** and **RTL8188EU USB dongle** drivers (firmware built in), WPA2 and WPA3 (SAE), saved networks; smoltcp TCP/IP (DHCP, DNS, TCP), HTTPS via rustls (TLS 1.2 + 1.3, certificates verified); a built-in **Tor** client for the Browser. Terminal: `net`, `wifi`, `fetch <url> [file]` |
 | Updates | Settings > Update: **Check now**, plus an optional automatic check at startup (off by default). Updates are downloaded from the website, verified (size, SHA-256, **Ed25519 signature**, strictly newer version) and installed to the boot volume; the old kernel is kept as `previous.efi` |
 | CPU | Interrupt table with exception reports, 1 kHz APIC timer, idle `hlt` (about 5-10% CPU at rest instead of 100%), live CPU graph |
-| Filesystems | **FAT12/16/32 read + write** (long names, create/rename/delete/mkdir, FAT32 format), **exFAT** read, **ext2/3/4** read (extents, 64-bit). Verified against Linux `mkfs`/`fsck` |
+| Filesystems | Read and write: **NTFS** (Windows drives: compressed and sparse files, attribute lists, 8.3 names; EFS files are listed but can't be opened), **exFAT**, **FAT12/16/32** (long names, FAT32 format), **ext4** (metadata checksums, extent trees, htree folders), **HFS+ / HFSX** (Mac drives: hard links, zlib-compressed files, journaled volumes). Read: **APFS** (Mac drives since 2017; one folder per volume), **ext2/ext3**. Create, overwrite, mkdir, delete, rename and move everywhere GH.OS.T writes. **Unsafe drives stay read-only and say why**: Windows hibernated or Fast Startup, an unclean Linux journal, a Mac drive not ejected, a USB stick pulled out without ejecting. Each write path is torture-tested against the platform's own tools (`fsck.exfat`, `e2fsck`, ntfs-3g, `fsck.hfsplus`, libyal) by `tools/testdisks/*-crosstest.sh` |
 | Drives | Volumes are detected on every disk. New ones get a pop-up (**Open / Read-only / Ignore**, plus "Remember this drive"), or follow Settings > Storage. Mount and unmount from Disk Manager; drives appear in Explorer. Internal disks are treated like USB drives; system partitions (EFI, recovery) stay hidden unless enabled. |
 | Saving | When booted from a FAT32 stick, your home folder and settings live in `\GHOST` on that stick and survive reboots |
 | Install | Hybrid ISO + USB image, Kali-style boot menu (Live / Install / Safe mode), offline install wizard (region, account + password, look, drivers & Watchdog, whole disk or alongside), firmware boot entry, lock screen |
@@ -195,7 +195,9 @@ tools/               build.ps1, run.ps1, make-usb.ps1
   fontgen/           pre-renders Inter + JetBrains Mono into kernel/src/gfx/fonts.bin
 site/                the website (static, on Vercel) and update/manifest.json
   ghostimg/          host tool: build/update boot images, inspect FAT/exFAT/ext images, FAT self-test
-  testdisks/         WSL scripts that build Linux-made test disks and fsck GH.OS.T's writes
+  fstest/            host tool: the kernel's filesystem drivers on images (ls, cat, put, check, torture)
+  unigen/            generates the Unicode tables HFS+ names need
+  testdisks/         WSL scripts: Linux- and macOS-made test disks, cross-checks of GH.OS.T's writes
 docs/                ARCHITECTURE.md, DRIVERS.md
 ```
 
@@ -203,10 +205,10 @@ docs/                ARCHITECTURE.md, DRIVERS.md
 
 1. **Foundation (done):** boot, desktop, apps, driver framework, VFS, file ID, Watchdog, partitions, ZIP/TAR/gzip, PNG/BMP/QOI
 2. **Storage (done):** interrupts + timer idle, AHCI, NVMe, xHCI with USB hubs, mass storage and keyboards/mice, SD cards and eMMC, block cache, volume manager, auto-mount pop-up, persistence
-3. **Filesystems (in progress):** FAT read/write and exFAT + ext2/3/4 read are done. **Next:** exFAT write, ISO 9660/UDF, streaming large files
+3. **Filesystems (in progress):** NTFS, exFAT, FAT, ext4 and HFS+ read/write and APFS read are done. **Next:** APFS writing, LZVN/LZFSE-compressed Mac files, ISO 9660/UDF, streaming large files
 4. Loadable, sandboxed driver and format modules: install or remove them from Settings without rebuilding
 5. 7z, RAR (read), XZ, bzip2, Zstandard, CAB; HEIC, AVIF, SVG (JPEG, GIF, WebP, TIFF and ICO are done)
-6. NTFS, HFS+, APFS, btrfs, XFS, ReFS (read first, write once proven safe), using public reverse-engineered specifications
+6. btrfs, XFS, ReFS (read first, write once proven safe), using public specifications
 7. Encrypted volumes: LUKS, BitLocker, VeraCrypt, FileVault. Each one unlocks only with your password or recovery key.
 8. **Networking (in progress):** Ethernet (e1000, Realtek/Killer, virtio), phone tethering and USB Ethernet, DHCP/DNS/TCP/TLS with certificate verification, signed updates, Wi-Fi (Intel AX200, Realtek RTL8821CE, RTL8188EE and RTL8188EU) and Tor are done. **Next:** more Wi-Fi chips (Intel AX201/AX210/AX211 and 9000 series, Realtek RTL8822CE/RTL8723DE and RTL8852, MediaTek MT7921/MT7922), Bluetooth
 9. **Installer (done):** hybrid ISO / USB image, boot menu, offline install wizard, dual boot, and Settings > Create bootable media (ISO file or USB drive, with optional presets)
