@@ -3,6 +3,7 @@
 //! `/` is a RAM filesystem. Disk filesystems (FAT, exFAT, ext4, NTFS, ...) implement
 //! [`FileSystem`] and get mounted under `/mnt/<volume>`.
 
+pub mod apfs;
 pub mod diskfs;
 pub mod exfat;
 pub mod ext4;

@@ -1,6 +1,7 @@
 //! Adapts on-disk filesystem drivers (FAT, exFAT, ext, ...) to the VFS `FileSystem` interface.
 //! One opened volume can back several mounts (e.g. `/mnt/GHOST` and `/home/ghost` via a prefix).
 
+use super::apfs::Apfs;
 use super::exfat::ExFat;
 use super::ext4::Ext4;
 use super::fat::FatFs;
@@ -307,6 +308,28 @@ impl Fs for HfsPlus<PartIo> {
     }
 }
 
+impl Fs for Apfs<PartIo> {
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn type_name(&self) -> &'static str {
+        "APFS"
+    }
+    fn list(&mut self, path: &str) -> Result<Vec<DirEntry>, String> {
+        Ok(Apfs::list(self, path)?.into_iter().map(|e| DirEntry { name: e.name, is_dir: e.is_dir, size: e.size, modified: e.mtime }).collect())
+    }
+    fn stat(&mut self, path: &str) -> Result<DirEntry, String> {
+        let e = Apfs::stat(self, path)?;
+        Ok(DirEntry { name: name_of(path), is_dir: e.is_dir, size: e.size, modified: e.mtime })
+    }
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        Apfs::read(self, path)
+    }
+    fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        Apfs::read_head(self, path, max)
+    }
+}
+
 impl Driver {
     /// Try each filesystem driver on the partition.
     pub fn open(io: impl Fn() -> PartIo, read_only: bool) -> Result<Driver, String> {
@@ -317,6 +340,8 @@ impl Driver {
         } else if let Ok(x) = Ntfs::open(io(), unix_now) {
             Box::new(x)
         } else if let Ok(x) = HfsPlus::open(io(), unix_now) {
+            Box::new(x)
+        } else if let Ok(x) = Apfs::open(io()) {
             Box::new(x)
         } else {
             Box::new(FatFs::open(io(), read_only, fat_clock).map_err(|_| "no supported filesystem".to_string())?)

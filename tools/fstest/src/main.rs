@@ -25,6 +25,8 @@ mod ntfs;
 mod hfsplus;
 #[path = "../../../kernel/src/fs/hfsuni.rs"]
 mod hfsuni;
+#[path = "../../../kernel/src/fs/apfs.rs"]
+mod apfs;
 
 use fat::ByteIo;
 use std::collections::BTreeMap;
@@ -201,6 +203,24 @@ impl Fs for hfsplus::HfsPlus<Img> {
     }
 }
 
+impl Fs for apfs::Apfs<Img> {
+    fn kind(&self) -> String {
+        "APFS".into()
+    }
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
+        Ok(apfs::Apfs::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+    }
+    fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
+        apfs::Apfs::read(self, p)
+    }
+    fn want_write(&mut self) -> Result<(), String> {
+        Err(self.write_refusal().unwrap_or("read-only").to_string())
+    }
+}
+
 impl Fs for ext4::Ext4<Img> {
     fn kind(&self) -> String {
         self.version.into()
@@ -252,6 +272,11 @@ fn open(path: &str) -> Box<dyn Fs> {
     match hfsplus::HfsPlus::open(img(path), now) {
         Ok(x) => return Box::new(x),
         Err(e) if !e.starts_with("not an HFS+") => die(&format!("HFS+: {e}")),
+        _ => {}
+    }
+    match apfs::Apfs::open(img(path)) {
+        Ok(x) => return Box::new(x),
+        Err(e) if !e.starts_with("not an APFS") => die(&format!("APFS: {e}")),
         _ => {}
     }
     if let Ok(x) = ext4::Ext4::open(img(path), now) {
