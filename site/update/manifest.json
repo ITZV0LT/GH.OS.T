@@ -1,8 +1,8 @@
 {
-  "version": "0.3.2",
-  "file": "ghost-0.3.2.efi",
-  "size": 7825408,
-  "sha256": "1e7a9e5d92ed43f6aa1236ae0ccdbbe3970ff6c732fa265255ee5b3e3c71c23b",
-  "signature": "c9da294df8957e216f5d527ebd01e3894b71a73f90f8f01e70cc4507e6efbc7a0b39adcfcd22435de60ad96ee6f26f8af4813390e927e34307c531020b6d2d03",
-  "notes": "Sound (Intel HD Audio) with volume, system sounds, a Music player and a Sound Recorder; USB hubs, phone tethering and USB Ethernet; Realtek RTL8188EU USB Wi-Fi dongles; SD cards and eMMC (SDHCI and Realtek card readers); laptop power button, lid, brightness keys and temperatures; Device Manager with every hardware ID; a screen resolution setting; virtio for VMs; faster, more reliable USB keyboards; and many layout fixes on laptop screens."
+  "version": "0.3.3",
+  "file": "ghost-0.3.3.efi",
+  "size": 8800256,
+  "sha256": "42425bb1a78a93919b1e64d91db603c4ba9483b185d069e7acb745cf7d1f5cdf",
+  "signature": "2165ce3950f8355c07fe2afa17f12e559ba0c227f692a907d179138c033867eee0aa5a21b09fab9be0cb45e45d56c7dc900aa7575a6a641970c1ec377b543d0b",
+  "notes": "Windows, Mac and Linux drives: NTFS, exFAT, ext4 and HFS+ read and written, APFS read; drives that aren't safe to change (Windows hibernated or Fast Startup, an unclean Linux journal, a Mac drive not ejected) open read-only and say why. Pictures: animated GIF and WebP, TIFF and ICO, phone photos the right way up, rotate and Save as JPEG in Image Viewer, Print Screen screenshots, smoother scaling. Plus: Run remembers and selects your last command, and many drives at once no longer crowd the screen."
 }

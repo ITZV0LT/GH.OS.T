@@ -8,7 +8,7 @@ with a taskbar, a Home menu, windows, File Explorer, Settings, Task Manager and 
 
 Website: **https://ghost-os-two.vercel.app** · Downloads: [latest release](https://github.com/ITZV0LT/GH.OS.T/releases/latest)
 
-> **Status: version 0.3.2.** SATA, NVMe, USB disks and SD cards; Windows (NTFS, exFAT, FAT),
+> **Status: version 0.3.3.** SATA, NVMe, USB disks and SD cards; Windows (NTFS, exFAT, FAT),
 > Linux (ext4) and Mac (HFS+) drives read and written, Mac APFS drives read; the auto-mount pop-up, saving to the boot USB stick, USB keyboards, mice and hubs, sound
 > (Intel HD Audio, with a music player and recorder), Ethernet, phone tethering and USB Ethernet,
 > Wi-Fi (Intel AX200, Realtek RTL8821CE, RTL8188EE and RTL8188EU USB dongles, all still being tested
