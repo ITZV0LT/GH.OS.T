@@ -1,0 +1,531 @@
+//! fstest: run GH.OS.T's filesystem drivers (the kernel's own code) on raw volume images.
+//!
+//!   fstest <image> info | ls [path] | cat <path> [host-out] | manifest
+//!   fstest <image> put <host-file> <path> | mkdir <path> | rm <path> | mv <from> <to>
+//!   fstest <image> torture <seed> <operations>
+//!
+//! `manifest` prints every file as "path<TAB>size<TAB>crc32" (folders as "path/<TAB>-<TAB>-"),
+//! sorted, so tools/testdisks/fs-crosstest.sh can compare it with what Linux sees. `torture`
+//! makes random changes (create, overwrite, mkdir, rename, move, delete), checks every one
+//! against a model, reopens the volume now and then to catch state that never reached the disk,
+//! and ends with the manifest.
+
+extern crate alloc;
+
+#[path = "../../../kernel/src/fs/exfat.rs"]
+mod exfat;
+#[path = "../../../kernel/src/fs/ext4.rs"]
+mod ext4;
+#[path = "../../../kernel/src/fs/fat.rs"]
+#[allow(dead_code)]
+mod fat;
+
+use fat::ByteIo;
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::process::exit;
+
+struct Img {
+    f: File,
+    len: u64,
+}
+
+impl ByteIo for Img {
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+        if off + buf.len() as u64 > self.len {
+            return Err(format!("read past the end ({off} + {})", buf.len()));
+        }
+        self.f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
+        self.f.read_exact(buf).map_err(|e| e.to_string())
+    }
+    fn write_at(&mut self, off: u64, data: &[u8]) -> Result<(), String> {
+        if off + data.len() as u64 > self.len {
+            return Err(format!("write past the end ({off} + {})", data.len()));
+        }
+        self.f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
+        self.f.write_all(data).map_err(|e| e.to_string())
+    }
+    fn size(&self) -> u64 {
+        self.len
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        self.f.flush().map_err(|e| e.to_string())
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn clock() -> (u64, i32) {
+    (now(), 0)
+}
+
+struct Node {
+    name: String,
+    is_dir: bool,
+    size: u64,
+}
+
+/// What every driver offers here.
+trait Fs {
+    fn kind(&self) -> String;
+    fn label(&self) -> String;
+    fn list(&mut self, p: &str) -> Result<Vec<Node>, String>;
+    fn read(&mut self, p: &str) -> Result<Vec<u8>, String>;
+    /// Ask for write access: Err(reason) if the driver refuses this volume.
+    fn want_write(&mut self) -> Result<(), String> {
+        Err("this driver can't write".into())
+    }
+    fn write(&mut self, _p: &str, _d: &[u8]) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    fn mkdir(&mut self, _p: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    fn remove(&mut self, _p: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    fn rename(&mut self, _a: &str, _b: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    fn case_sensitive(&self) -> bool {
+        false
+    }
+}
+
+impl Fs for exfat::ExFat<Img> {
+    fn kind(&self) -> String {
+        "exFAT".into()
+    }
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
+        Ok(exfat::ExFat::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+    }
+    fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
+        exfat::ExFat::read(self, p)
+    }
+    fn want_write(&mut self) -> Result<(), String> {
+        if self.set_read_only(false) { Ok(()) } else { Err(self.write_refusal().unwrap_or("refused").to_string()) }
+    }
+    fn write(&mut self, p: &str, d: &[u8]) -> Result<(), String> {
+        exfat::ExFat::write(self, p, d)
+    }
+    fn mkdir(&mut self, p: &str) -> Result<(), String> {
+        exfat::ExFat::mkdir(self, p)
+    }
+    fn remove(&mut self, p: &str) -> Result<(), String> {
+        exfat::ExFat::remove(self, p)
+    }
+    fn rename(&mut self, a: &str, b: &str) -> Result<(), String> {
+        exfat::ExFat::rename(self, a, b)
+    }
+}
+
+impl Fs for ext4::Ext4<Img> {
+    fn kind(&self) -> String {
+        self.version.into()
+    }
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
+        Ok(ext4::Ext4::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+    }
+    fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
+        ext4::Ext4::read(self, p)
+    }
+    fn case_sensitive(&self) -> bool {
+        true
+    }
+}
+
+fn img(path: &str) -> Img {
+    let f = OpenOptions::new().read(true).write(true).open(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    Img { f, len }
+}
+
+fn open(path: &str) -> Box<dyn Fs> {
+    if let Ok(x) = exfat::ExFat::open(img(path), clock) {
+        return Box::new(x);
+    }
+    if let Ok(x) = ext4::Ext4::open(img(path)) {
+        return Box::new(x);
+    }
+    die("no filesystem GH.OS.T knows")
+}
+
+fn open_rw(path: &str) -> Box<dyn Fs> {
+    let mut fs = open(path);
+    if let Err(e) = fs.want_write() {
+        die(&format!("{} refuses writing: {e}", fs.kind()));
+    }
+    fs
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("fstest: {msg}");
+    exit(1)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") }
+}
+
+fn manifest(fs: &mut dyn Fs) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec!["/".to_string()];
+    while let Some(d) = stack.pop() {
+        for e in fs.list(&d).unwrap_or_else(|e| die(&format!("list {d}: {e}"))) {
+            let p = join(&d, &e.name);
+            if e.is_dir {
+                out.push(format!("{p}/\t-\t-"));
+                stack.push(p);
+            } else {
+                let data = fs.read(&p).unwrap_or_else(|e| die(&format!("read {p}: {e}")));
+                if data.len() as u64 != e.size {
+                    die(&format!("{p}: listed as {} bytes, read {}", e.size, data.len()));
+                }
+                out.push(format!("{p}\t{}\t{:08x}", data.len(), crc32(&data)));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// ---------------------------------------------------------------- torture
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        if n == 0 { 0 } else { self.next() % n }
+    }
+    fn pick<'a, T>(&mut self, v: &'a [T]) -> Option<&'a T> {
+        if v.is_empty() { None } else { v.get(self.below(v.len() as u64) as usize) }
+    }
+    fn bytes(&mut self, n: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(n + 8);
+        // mostly compressible-looking text with random runs, like real files
+        while v.len() < n {
+            let x = self.next();
+            if x % 4 == 0 {
+                v.extend_from_slice(b"GH.OS.T filesystem test line\n");
+            } else {
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        v.truncate(n);
+        v
+    }
+}
+
+const WORDS: &[&str] = &[
+    "report", "Photo", "notes", "été", "日本", "data", "Résumé", "a", "long name with spaces", "x", "ünïcödé", "Backup", "2026", "Ω", "draft (2)",
+    "FINAL", "tmp", "música", "Привет", "файл",
+];
+
+#[derive(Clone)]
+enum M {
+    Dir,
+    File(Vec<u8>),
+}
+
+struct Torture {
+    rng: Rng,
+    model: BTreeMap<String, M>,
+    case_sensitive: bool,
+    capacity: u64,
+}
+
+impl Torture {
+    fn used(&self) -> u64 {
+        self.model.values().map(|m| if let M::File(d) = m { d.len() as u64 } else { 0 }).sum()
+    }
+    fn dirs(&self) -> Vec<String> {
+        let mut v = vec!["/".to_string()];
+        v.extend(self.model.iter().filter(|(_, m)| matches!(m, M::Dir)).map(|(k, _)| k.clone()));
+        v
+    }
+    fn files(&self) -> Vec<String> {
+        self.model.iter().filter(|(_, m)| matches!(m, M::File(_))).map(|(k, _)| k.clone()).collect()
+    }
+    fn parent(p: &str) -> String {
+        match p.rsplit_once('/') {
+            Some(("", _)) | None => "/".into(),
+            Some((d, _)) => d.into(),
+        }
+    }
+    fn fold(&self, s: &str) -> String {
+        if self.case_sensitive { s.into() } else { s.to_lowercase() }
+    }
+    fn taken(&self, dir: &str, name: &str) -> bool {
+        let want = self.fold(name);
+        self.model.keys().any(|k| Self::parent(k) == dir && self.fold(k.rsplit('/').next().unwrap()) == want)
+    }
+    fn name(&mut self, dir: &str) -> String {
+        loop {
+            let mut s = String::new();
+            for i in 0..1 + self.rng.below(3) {
+                if i > 0 {
+                    s.push(*self.rng.pick(&[' ', '-', '_']).unwrap());
+                }
+                s.push_str(self.rng.pick(WORDS).unwrap());
+            }
+            if self.rng.below(12) == 0 {
+                // long names: several name entries / long keys
+                while s.len() < 150 {
+                    s.push_str(" and more");
+                }
+            }
+            s.push_str(&format!(" {}", self.rng.below(1000)));
+            if self.rng.below(2) == 0 {
+                s.push_str(self.rng.pick(&[".txt", ".jpg", ".bin", ".tar.gz", ".MP3"]).unwrap());
+            }
+            if !self.taken(dir, &s) {
+                return s;
+            }
+        }
+    }
+    fn size(&mut self) -> usize {
+        match self.rng.below(100) {
+            0..=9 => 0,
+            10..=39 => self.rng.below(300) as usize,
+            40..=69 => 1000 + self.rng.below(40_000) as usize,
+            70..=91 => 40_000 + self.rng.below(260_000) as usize,
+            _ => 300_000 + self.rng.below(1_700_000) as usize,
+        }
+    }
+
+    fn check_file(&self, fs: &mut dyn Fs, p: &str) -> Result<(), String> {
+        let Some(M::File(want)) = self.model.get(p) else { return Ok(()) };
+        let got = fs.read(p).map_err(|e| format!("read {p}: {e}"))?;
+        if got != *want {
+            let at = got.iter().zip(want.iter()).position(|(a, b)| a != b).unwrap_or(got.len().min(want.len()));
+            return Err(format!("{p}: content differs ({} bytes, expected {}; first difference at {at})", got.len(), want.len()));
+        }
+        Ok(())
+    }
+
+    fn check_all(&self, fs: &mut dyn Fs) -> Result<(), String> {
+        for d in self.dirs() {
+            let mut got: Vec<(String, bool, u64)> = fs.list(&d).map_err(|e| format!("list {d}: {e}"))?.into_iter().map(|n| (n.name, n.is_dir, if n.is_dir { 0 } else { n.size })).collect();
+            got.sort();
+            let mut want: Vec<(String, bool, u64)> = self
+                .model
+                .iter()
+                .filter(|(k, _)| Self::parent(k) == d)
+                .map(|(k, m)| (k.rsplit('/').next().unwrap().to_string(), matches!(m, M::Dir), if let M::File(x) = m { x.len() as u64 } else { 0 }))
+                .collect();
+            want.sort();
+            if got != want {
+                return Err(format!("list {d}: got {got:?}\n  expected {want:?}"));
+            }
+        }
+        for f in self.files() {
+            self.check_file(fs, &f)?;
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, fs: &mut dyn Fs) -> Result<String, String> {
+        let full = self.used() > self.capacity * 45 / 100;
+        let r = self.rng.below(100);
+        let r = if full && r < 45 { 70 + r % 17 } else { r };
+        match r {
+            0..=29 => {
+                let d = self.rng.pick(&self.dirs()).unwrap().clone();
+                let n = self.name(&d);
+                let p = join(&d, &n);
+                let sz = self.size();
+                let data = self.rng.bytes(sz);
+                fs.write(&p, &data).map_err(|e| format!("create {p} ({sz} bytes): {e}"))?;
+                self.model.insert(p.clone(), M::File(data));
+                Ok(format!("create {p} {sz}"))
+            }
+            30..=44 => {
+                let Some(p) = self.rng.pick(&self.files()).cloned() else { return Ok("-".into()) };
+                let sz = self.size();
+                let data = self.rng.bytes(sz);
+                fs.write(&p, &data).map_err(|e| format!("overwrite {p} ({sz} bytes): {e}"))?;
+                self.model.insert(p.clone(), M::File(data));
+                Ok(format!("overwrite {p} {sz}"))
+            }
+            45..=54 => {
+                let d = self.rng.pick(&self.dirs()).unwrap().clone();
+                if d.matches('/').count() > 5 {
+                    return Ok("-".into());
+                }
+                let p = join(&d, &self.name(&d));
+                fs.mkdir(&p).map_err(|e| format!("mkdir {p}: {e}"))?;
+                self.model.insert(p.clone(), M::Dir);
+                Ok(format!("mkdir {p}"))
+            }
+            55..=69 => {
+                let all: Vec<String> = self.model.keys().cloned().collect();
+                let Some(from) = self.rng.pick(&all).cloned() else { return Ok("-".into()) };
+                let is_dir = matches!(self.model[&from], M::Dir);
+                let dirs: Vec<String> = self.dirs().into_iter().filter(|d| !is_dir || (*d != from && !d.starts_with(&format!("{from}/")))).collect();
+                let to_dir = if self.rng.below(2) == 0 { Self::parent(&from) } else { self.rng.pick(&dirs).unwrap().clone() };
+                let to = join(&to_dir, &self.name(&to_dir));
+                fs.rename(&from, &to).map_err(|e| format!("rename {from} -> {to}: {e}"))?;
+                let moved: Vec<(String, M)> = self.model.iter().filter(|(k, _)| **k == from || k.starts_with(&format!("{from}/"))).map(|(k, m)| (k.clone(), m.clone())).collect();
+                for (k, m) in moved {
+                    self.model.remove(&k);
+                    self.model.insert(format!("{to}{}", &k[from.len()..]), m);
+                }
+                Ok(format!("rename {from} -> {to}"))
+            }
+            70..=81 => {
+                let Some(p) = self.rng.pick(&self.files()).cloned() else { return Ok("-".into()) };
+                fs.remove(&p).map_err(|e| format!("remove {p}: {e}"))?;
+                self.model.remove(&p);
+                Ok(format!("remove {p}"))
+            }
+            82..=86 => {
+                let empty: Vec<String> = self.dirs().into_iter().filter(|d| d != "/" && !self.model.keys().any(|k| Self::parent(k) == *d)).collect();
+                let Some(p) = self.rng.pick(&empty).cloned() else { return Ok("-".into()) };
+                fs.remove(&p).map_err(|e| format!("rmdir {p}: {e}"))?;
+                self.model.remove(&p);
+                Ok(format!("rmdir {p}"))
+            }
+            87..=89 => {
+                // a non-empty folder must refuse to go
+                let full: Vec<String> = self.dirs().into_iter().filter(|d| d != "/" && self.model.keys().any(|k| Self::parent(k) == *d)).collect();
+                let Some(p) = self.rng.pick(&full).cloned() else { return Ok("-".into()) };
+                if fs.remove(&p).is_ok() {
+                    return Err(format!("removing non-empty {p} succeeded"));
+                }
+                Ok(format!("rmdir {p} refused (not empty)"))
+            }
+            _ => {
+                let Some(p) = self.rng.pick(&self.files()).cloned() else { return Ok("-".into()) };
+                self.check_file(fs, &p)?;
+                Ok(format!("check {p}"))
+            }
+        }
+    }
+}
+
+fn torture(image: &str, seed: u64, ops: usize) {
+    let mut fs = open_rw(image);
+    let capacity = img(image).len;
+    // start from whatever is on the volume
+    let mut model = BTreeMap::new();
+    for line in manifest(fs.as_mut()) {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if let Some(d) = parts[0].strip_suffix('/') {
+            model.insert(d.to_string(), M::Dir);
+        } else {
+            let data = fs.read(parts[0]).unwrap();
+            model.insert(parts[0].to_string(), M::File(data));
+        }
+    }
+    let mut t = Torture { rng: Rng(seed.max(1) * 0x9E37_79B9_7F4A_7C15), model, case_sensitive: fs.case_sensitive(), capacity };
+    let mut log: Vec<String> = Vec::new();
+    for i in 0..ops {
+        match t.step(fs.as_mut()) {
+            Ok(s) => log.push(s),
+            Err(e) => {
+                for l in log.iter().rev().take(8).rev() {
+                    eprintln!("  ... {l}");
+                }
+                die(&format!("operation {i}: {e}"));
+            }
+        }
+        if i % 97 == 96 {
+            if let Err(e) = t.check_all(fs.as_mut()) {
+                die(&format!("after operation {i} ({}): {e}", log.last().unwrap()));
+            }
+        }
+        if i % 251 == 250 {
+            // reopen: everything must have reached the disk
+            drop(fs);
+            fs = open_rw(image);
+            if let Err(e) = t.check_all(fs.as_mut()) {
+                die(&format!("after reopening at operation {i}: {e}"));
+            }
+        }
+    }
+    drop(fs);
+    let mut fs = open(image);
+    if let Err(e) = t.check_all(fs.as_mut()) {
+        die(&format!("final check after reopening: {e}"));
+    }
+    let files = t.files().len();
+    let dirs = t.dirs().len() - 1;
+    eprintln!("torture: {ops} operations, {files} files and {dirs} folders ({} KiB) all match", t.used() / 1024);
+    for l in manifest(fs.as_mut()) {
+        println!("{l}");
+    }
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.len() < 3 {
+        die("usage: fstest <image> info|ls|cat|manifest|put|mkdir|rm|mv|torture ... (see source header)");
+    }
+    let image = &a[1];
+    let arg = |i: usize| a.get(i).map(|s| s.as_str()).unwrap_or_else(|| die("missing argument"));
+    match a[2].as_str() {
+        "info" => {
+            let mut fs = open(image);
+            let w = match fs.want_write() {
+                Ok(()) => "writable".to_string(),
+                Err(e) => format!("read-only: {e}"),
+            };
+            println!("{} volume '{}' ({w})", fs.kind(), fs.label());
+        }
+        "ls" => {
+            let mut fs = open(image);
+            for e in fs.list(a.get(3).map(|s| s.as_str()).unwrap_or("/")).unwrap_or_else(|e| die(&e)) {
+                println!("{}{:>12}  {}", if e.is_dir { "d" } else { "-" }, e.size, e.name);
+            }
+        }
+        "cat" => {
+            let mut fs = open(image);
+            let d = fs.read(arg(3)).unwrap_or_else(|e| die(&e));
+            match a.get(4) {
+                Some(out) => std::fs::write(out, &d).unwrap(),
+                None => std::io::stdout().write_all(&d).unwrap(),
+            }
+        }
+        "manifest" => {
+            let mut fs = open(image);
+            for l in manifest(fs.as_mut()) {
+                println!("{l}");
+            }
+        }
+        "put" => {
+            let data = std::fs::read(arg(3)).unwrap_or_else(|e| die(&e.to_string()));
+            open_rw(image).write(arg(4), &data).unwrap_or_else(|e| die(&e));
+        }
+        "mkdir" => open_rw(image).mkdir(arg(3)).unwrap_or_else(|e| die(&e)),
+        "rm" => open_rw(image).remove(arg(3)).unwrap_or_else(|e| die(&e)),
+        "mv" => open_rw(image).rename(arg(3), arg(4)).unwrap_or_else(|e| die(&e)),
+        "torture" => torture(image, arg(3).parse().unwrap_or(1), arg(4).parse().unwrap_or(500)),
+        c => die(&format!("unknown command {c}")),
+    }
+}

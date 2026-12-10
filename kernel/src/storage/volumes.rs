@@ -28,6 +28,9 @@ pub struct Volume {
     /// Filesystem we can mount ("FAT32", "exFAT", "ext4"...), if any.
     pub fs_type: Option<&'static str>,
     pub can_write: bool,
+    /// Why GH.OS.T only reads this volume although it can write its filesystem (e.g. Windows
+    /// didn't shut down fully).
+    pub write_refusal: Option<String>,
     pub label: String,
     pub mount: Option<String>,
     pub read_only: bool,
@@ -135,6 +138,7 @@ pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
                 part: p,
                 fs_type: None,
                 can_write: false,
+                write_refusal: None,
                 label: String::new(),
                 mount: None,
                 read_only: true,
@@ -147,9 +151,10 @@ pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
                 if let Ok(mut drv) = Driver::open(mk, true) {
                     v.fs_type = Some(drv.type_name());
                     v.can_write = drv.can_write() && !info.write_protected;
+                    v.write_refusal = drv.write_refusal();
                     v.label = drv.label();
-                    if let (Some(bid), Driver::Fat(f)) = (&boot_id, &mut drv) {
-                        if let Ok(d) = f.read("/GHOST/boot.id") {
+                    if let Some(bid) = &boot_id {
+                        if let Ok(d) = drv.fs().read("/GHOST/boot.id") {
                             v.is_boot = String::from_utf8_lossy(&d).trim() == bid;
                         }
                     }
@@ -198,9 +203,7 @@ fn mount_name(vfs: &Vfs, v: &Volume) -> String {
 fn open_shared(v: &Volume, read_only: bool) -> Result<Shared, String> {
     let mut st = STATE.lock();
     if let Some((_, s)) = st.open.iter().find(|(i, _)| *i == v.id) {
-        if let Driver::Fat(f) = &mut *s.lock() {
-            f.read_only = read_only;
-        }
+        s.lock().set_read_only(read_only);
         return Ok(s.clone());
     }
     let (disk_id, part) = (v.disk_id, v.part.clone());
@@ -239,14 +242,13 @@ pub fn mount_subdir(vfs: &mut Vfs, id: &str, prefix: &str, point: &str) -> Resul
     let shared = open_shared(&v, false)?;
     {
         let mut d = shared.lock();
-        if let Driver::Fat(f) = &mut *d {
-            let mut cur = String::new();
-            for part in prefix.split('/').filter(|s| !s.is_empty()) {
-                cur.push('/');
-                cur.push_str(part);
-                if f.stat(&cur).is_err() {
-                    f.mkdir(&cur)?;
-                }
+        let f = d.fs();
+        let mut cur = String::new();
+        for part in prefix.split('/').filter(|s| !s.is_empty()) {
+            cur.push('/');
+            cur.push_str(part);
+            if f.stat(&cur).is_err() {
+                f.mkdir(&cur)?;
             }
         }
     }

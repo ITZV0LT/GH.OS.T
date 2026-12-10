@@ -1,6 +1,12 @@
-//! exFAT (read-only for now). Self-contained like `fat.rs` so the host tool can test it.
+//! exFAT, read and write. Self-contained like `fat.rs` so host tools can test it.
+//!
+//! Follows Microsoft's exFAT specification: the allocation bitmap decides which clusters are in
+//! use; a file is one contiguous run (NoFatChain) or a FAT chain; every file is a directory
+//! entry set (file, stream extension, names) carrying a checksum and a hash of its up-cased
+//! name. VolumeDirty is set while a change is under way. A volume found dirty (pulled out
+//! without being ejected) or using TexFAT's second FAT is only read.
 
-// Shared with the host tool (tools/ghostimg), which uses parts the kernel does not.
+// Shared with host tools, which use parts the kernel does not.
 #![allow(dead_code)]
 
 use super::fat::ByteIo;
@@ -8,15 +14,45 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+/// Wall clock: (UTC Unix seconds, local offset from UTC in minutes). exFAT stores local time
+/// plus the offset.
+pub type Clock = fn() -> (u64, i32);
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
+    /// Last modified, Unix seconds (UTC).
     pub mtime: u64,
     cluster: u32,
     contiguous: bool,
+    valid: u64,
+    /// Index of the file entry (0x85) in its directory, and the whole set's bytes.
+    slot: usize,
+    set: Vec<u8>,
 }
+
+/// Where a directory's entries live.
+#[derive(Clone, Copy, Debug)]
+struct DirRef {
+    first: u32,
+    contiguous: bool,
+    /// Bytes; None = follow the FAT chain to its end (the root directory).
+    len: Option<u64>,
+}
+
+/// A directory and, unless it is the root, the entry set that describes it in its parent.
+#[derive(Clone)]
+struct Dir {
+    r: DirRef,
+    owner: Option<(DirRef, usize, Vec<u8>)>,
+}
+
+const EOC: u32 = 0xFFFF_FFFF;
+const ATTR_DIR: u16 = 0x10;
+const ATTR_ARCHIVE: u16 = 0x20;
+const FLAG_DIRTY: u16 = 0x2;
 
 pub struct ExFat<D: ByteIo> {
     dev: D,
@@ -26,6 +62,21 @@ pub struct ExFat<D: ByteIo> {
     clusters: u32,
     root_cluster: u32,
     pub label: String,
+    clock: Clock,
+    upcase: Vec<u16>,
+    flags: u16,
+    /// Why this volume may only be read (None = writing is allowed).
+    refusal: Option<String>,
+    pub read_only: bool,
+    bitmap_first: u32,
+    bitmap_len: u64,
+    /// Loaded on the first change.
+    bitmap: Vec<u8>,
+    bitmap_clusters: Vec<u32>,
+    bitmap_dirty: Option<(usize, usize)>,
+    used: u32,
+    /// A write to the device failed during this change: leave VolumeDirty set.
+    broken: bool,
 }
 
 fn le16(d: &[u8], o: usize) -> u16 {
@@ -37,165 +88,397 @@ fn le32(d: &[u8], o: usize) -> u32 {
 fn le64(d: &[u8], o: usize) -> u64 {
     le32(d, o) as u64 | (le32(d, o + 4) as u64) << 32
 }
+fn put16(d: &mut [u8], o: usize, v: u16) {
+    d[o..o + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn put32(d: &mut [u8], o: usize, v: u32) {
+    d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(d: &mut [u8], o: usize, v: u64) {
+    d[o..o + 8].copy_from_slice(&v.to_le_bytes());
+}
 
-fn dos_to_epoch(ts: u32) -> u64 {
-    let date = ts >> 16;
-    let time = ts & 0xFFFF;
-    let (y, m, d) = (1980 + (date >> 9) as i64, ((date >> 5) & 15) as i64, (date & 31) as i64);
-    if m == 0 || d == 0 {
-        return 0;
-    }
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let yy = if m <= 2 { y - 1 } else { y };
     let era = yy.div_euclid(400);
     let yoe = yy - era * 400;
     let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
-    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
-    (days * 86400 + ((time >> 11) * 3600 + ((time >> 5) & 63) * 60 + (time & 31) * 2) as i64).max(0) as u64
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + (m <= 2) as i64, m, d)
+}
+
+/// DOS date/time (local) to seconds since 1970 in that same local time.
+fn dos_to_epoch(ts: u32) -> u64 {
+    let date = ts >> 16;
+    let time = ts & 0xFFFF;
+    let (y, m, d) = (1980 + (date >> 9) as i64, ((date >> 5) & 15) as i64, (date & 31) as i64);
+    if m == 0 || d == 0 || m > 12 {
+        return 0;
+    }
+    (days_from_civil(y, m, d) * 86400 + ((time >> 11) * 3600 + ((time >> 5) & 63) * 60 + (time & 31) * 2) as i64).max(0) as u64
+}
+
+fn epoch_to_dos(t: u64) -> u32 {
+    let days = (t / 86400) as i64;
+    let s = (t % 86400) as u32;
+    let (y, m, d) = civil_from_days(days);
+    let y = y.clamp(1980, 2107) as u32;
+    ((y - 1980) << 25) | (m << 21) | (d << 16) | ((s / 3600) << 11) | (((s / 60) % 60) << 5) | ((s % 60) / 2)
+}
+
+/// The entry set checksum (bytes 2-3 of the first entry are the checksum itself).
+fn set_checksum(set: &[u8]) -> u16 {
+    let mut sum: u16 = 0;
+    for (i, &b) in set.iter().enumerate() {
+        if i == 2 || i == 3 {
+            continue;
+        }
+        sum = sum.rotate_right(1).wrapping_add(b as u16);
+    }
+    sum
+}
+
+/// Decompress an up-case table: 0xFFFF followed by n means "the next n characters map to
+/// themselves".
+fn load_upcase(raw: &[u8]) -> Vec<u16> {
+    let mut t: Vec<u16> = Vec::with_capacity(65536);
+    let n = raw.len() / 2;
+    let mut i = 0;
+    while i < n && t.len() < 65536 {
+        let v = le16(raw, i * 2);
+        if v == 0xFFFF && i + 1 < n {
+            let run = le16(raw, i * 2 + 2) as usize;
+            for _ in 0..run {
+                if t.len() >= 65536 {
+                    break;
+                }
+                let c = t.len() as u16;
+                t.push(c);
+            }
+            i += 2;
+        } else {
+            t.push(v);
+            i += 1;
+        }
+    }
+    while t.len() < 65536 {
+        let c = t.len() as u16;
+        t.push(c);
+    }
+    t
+}
+
+fn split(path: &str) -> Result<(String, String), String> {
+    let p = path.trim_end_matches('/');
+    match p.rsplit_once('/') {
+        Some((parent, name)) if !name.is_empty() => Ok((parent.to_string(), name.to_string())),
+        None if !p.is_empty() => Ok((String::new(), p.to_string())),
+        _ => Err("invalid name".into()),
+    }
 }
 
 impl<D: ByteIo> ExFat<D> {
-    pub fn open(mut dev: D) -> Result<Self, String> {
+    /// Open read-only; `set_read_only(false)` asks for write access.
+    pub fn open(mut dev: D, clock: Clock) -> Result<Self, String> {
         let mut b = [0u8; 512];
         dev.read_at(0, &mut b)?;
         if &b[3..11] != b"EXFAT   " {
             return Err("not an exFAT volume".into());
         }
-        let bps = 1u64 << b[108];
-        let spc = 1u64 << b[109];
+        let (bps_shift, spc_shift) = (b[108] as u32, b[109] as u32);
+        if !(9..=12).contains(&bps_shift) || bps_shift + spc_shift > 25 {
+            return Err("unsupported exFAT geometry".into());
+        }
+        let bps = 1u64 << bps_shift;
         let mut fs = ExFat {
             dev,
-            cluster_bytes: bps * spc,
+            cluster_bytes: bps << spc_shift,
             fat_offset: le32(&b, 80) as u64 * bps,
             heap_offset: le32(&b, 88) as u64 * bps,
             clusters: le32(&b, 92),
             root_cluster: le32(&b, 96),
             label: String::new(),
+            clock,
+            upcase: Vec::new(),
+            flags: le16(&b, 106),
+            refusal: None,
+            read_only: true,
+            bitmap_first: 0,
+            bitmap_len: 0,
+            bitmap: Vec::new(),
+            bitmap_clusters: Vec::new(),
+            bitmap_dirty: None,
+            used: 0,
+            broken: false,
         };
-        let root = fs.read_chain(fs.root_cluster, None, false)?;
+        if fs.heap_offset + fs.clusters as u64 * fs.cluster_bytes > fs.dev.size() {
+            return Err("exFAT volume is larger than its partition".into());
+        }
+        let (_, root) = fs.dir_raw(fs.root_ref())?;
+        let mut upcase = None;
         for s in root.chunks(32) {
-            if s[0] == 0 {
-                break;
-            }
-            if s[0] == 0x83 {
-                let n = (s[1] as usize).min(11);
-                let units: Vec<u16> = (0..n).map(|i| le16(s, 2 + i * 2)).collect();
-                fs.label = char::decode_utf16(units).map(|r| r.unwrap_or('?')).collect();
+            match s[0] {
+                0 => break,
+                0x83 => {
+                    let n = (s[1] as usize).min(11);
+                    let units: Vec<u16> = (0..n).map(|i| le16(s, 2 + i * 2)).collect();
+                    fs.label = char::decode_utf16(units).map(|r| r.unwrap_or('?')).collect();
+                }
+                0x81 if fs.bitmap_first == 0 => {
+                    fs.bitmap_first = le32(s, 20);
+                    fs.bitmap_len = le64(s, 24);
+                }
+                0x82 => upcase = Some((le32(s, 20), le64(s, 24))),
+                _ => {}
             }
         }
+        match upcase {
+            Some((c, len)) if len <= 256 * 1024 => {
+                let cl = fs.chain(c, Some(len), false)?;
+                let raw = fs.read_clusters(&cl, Some(len))?;
+                fs.upcase = load_upcase(&raw);
+            }
+            _ => {
+                fs.upcase = (0..=0xFFFFu32).map(|c| if (b'a' as u32..=b'z' as u32).contains(&c) { c as u16 - 32 } else { c as u16 }).collect();
+            }
+        }
+        fs.refusal = if fs.flags & FLAG_DIRTY != 0 {
+            Some("This drive wasn't removed safely last time, so GH.OS.T only reads it. Let Windows scan and fix it (or run fsck.exfat), then GH.OS.T can write to it.".into())
+        } else if b[110] != 1 {
+            Some("This drive uses TexFAT (two FATs), which GH.OS.T reads but doesn't write.".into())
+        } else if fs.flags & 0x4 != 0 {
+            Some("This drive has recorded media failures, so GH.OS.T only reads it.".into())
+        } else if b[105] != 1 {
+            Some("This exFAT version is newer than GH.OS.T knows, so it only reads it.".into())
+        } else if fs.bitmap_first < 2 || fs.bitmap_len < (fs.clusters as u64).div_ceil(8) || upcase.is_none() {
+            Some("This exFAT volume is missing its allocation bitmap or up-case table, so GH.OS.T only reads it.".into())
+        } else {
+            None
+        };
         Ok(fs)
+    }
+
+    /// Why this volume can't be written (None = it can).
+    pub fn write_refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
+    /// Ask for read-only or write access; writing is refused on unsafe volumes.
+    pub fn set_read_only(&mut self, ro: bool) -> bool {
+        self.read_only = ro || self.refusal.is_some();
+        self.read_only == ro
+    }
+
+    // ------------------------------------------------------------ clusters
+
+    fn root_ref(&self) -> DirRef {
+        DirRef { first: self.root_cluster, contiguous: false, len: None }
     }
 
     fn cluster_offset(&self, c: u32) -> u64 {
         self.heap_offset + (c as u64 - 2) * self.cluster_bytes
     }
 
-    /// Read a cluster run. `len` limits the bytes; `contiguous` = NoFatChain.
-    fn read_chain(&mut self, first: u32, len: Option<u64>, contiguous: bool) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        if first < 2 {
-            return Ok(out);
+    fn valid_cluster(&self, c: u32) -> bool {
+        c >= 2 && c < self.clusters + 2
+    }
+
+    fn fat_entry(&mut self, c: u32) -> Result<u32, String> {
+        let mut e = [0u8; 4];
+        self.dev.read_at(self.fat_offset + c as u64 * 4, &mut e)?;
+        Ok(u32::from_le_bytes(e))
+    }
+
+    /// The clusters of a run: `len` bytes of it (None = the whole FAT chain).
+    fn chain(&mut self, first: u32, len: Option<u64>, contiguous: bool) -> Result<Vec<u32>, String> {
+        if first == 0 {
+            return Ok(Vec::new());
         }
+        if !self.valid_cluster(first) {
+            return Err("corrupt exFAT: bad cluster number".into());
+        }
+        let want = len.map(|l| l.div_ceil(self.cluster_bytes) as usize);
         if contiguous {
-            let n = len.ok_or("contiguous run without length")?;
-            let mut buf = vec![0u8; n as usize];
-            self.dev.read_at(self.cluster_offset(first), &mut buf)?;
-            return Ok(buf);
+            let n = want.ok_or("contiguous run without length")? as u32;
+            if first as u64 + n as u64 > self.clusters as u64 + 2 {
+                return Err("corrupt exFAT: file runs past the end".into());
+            }
+            return Ok((first..first + n).collect());
         }
+        let mut out = Vec::new();
         let mut c = first;
-        let mut steps = 0;
-        while c >= 2 && c < self.clusters + 2 {
-            let mut buf = vec![0u8; self.cluster_bytes as usize];
-            self.dev.read_at(self.cluster_offset(c), &mut buf)?;
-            out.extend_from_slice(&buf);
-            if len.is_some_and(|l| out.len() as u64 >= l) {
+        while self.valid_cluster(c) {
+            out.push(c);
+            if want.is_some_and(|w| out.len() >= w) || out.len() > self.clusters as usize {
                 break;
             }
-            let mut e = [0u8; 4];
-            self.dev.read_at(self.fat_offset + c as u64 * 4, &mut e)?;
-            c = u32::from_le_bytes(e);
-            steps += 1;
-            if steps > self.clusters {
-                return Err("cluster chain loops".into());
-            }
+            c = self.fat_entry(c)?;
         }
-        if let Some(l) = len {
-            out.truncate(l as usize);
+        if out.len() > self.clusters as usize {
+            return Err("cluster chain loops".into());
         }
         Ok(out)
     }
 
-    fn entries(&mut self, cluster: u32, len: Option<u64>, contiguous: bool) -> Result<Vec<Entry>, String> {
-        let raw = self.read_chain(cluster, len, contiguous)?;
-        let mut out = Vec::new();
-        let slots: Vec<&[u8]> = raw.chunks(32).collect();
+    /// Read clusters (consecutive ones in one go); `len` bytes, or all of them.
+    fn read_clusters(&mut self, cl: &[u32], len: Option<u64>) -> Result<Vec<u8>, String> {
+        let cb = self.cluster_bytes as usize;
+        let total = len.map(|l| l as usize).unwrap_or(cl.len() * cb).min(cl.len() * cb);
+        let mut out = vec![0u8; total];
         let mut i = 0;
-        while i < slots.len() {
-            let s = slots[i];
+        while i < cl.len() && i * cb < total {
+            let mut j = i;
+            while j + 1 < cl.len() && cl[j + 1] == cl[j] + 1 && (j + 1) * cb < total {
+                j += 1;
+            }
+            let (s, e) = (i * cb, ((j + 1) * cb).min(total));
+            let off = self.cluster_offset(cl[i]);
+            self.dev.read_at(off, &mut out[s..e])?;
+            i = j + 1;
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------ directories
+
+    fn dir_raw(&mut self, d: DirRef) -> Result<(Vec<u32>, Vec<u8>), String> {
+        let cl = self.chain(d.first, d.len, d.contiguous)?;
+        let raw = self.read_clusters(&cl, None)?;
+        Ok((cl, raw))
+    }
+
+    fn parse(&self, raw: &[u8]) -> Vec<Entry> {
+        let n = raw.len() / 32;
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let s = &raw[i * 32..i * 32 + 32];
             if s[0] == 0 {
                 break;
             }
-            if s[0] != 0x85 {
+            let sec = s[1] as usize;
+            if s[0] != 0x85 || sec < 2 || i + 1 + sec > n || raw[(i + 1) * 32] != 0xC0 {
                 i += 1;
                 continue;
             }
-            let secondary = s[1] as usize;
-            let attrs = le16(s, 4);
-            let mtime = dos_to_epoch(le32(s, 12));
-            let Some(stream) = slots.get(i + 1).filter(|x| x[0] == 0xC0) else {
-                i += 1;
-                continue;
-            };
+            let stream = &raw[(i + 1) * 32..(i + 2) * 32];
             let name_len = stream[3] as usize;
             let mut units = Vec::with_capacity(name_len);
-            for k in 0..secondary.saturating_sub(1) {
-                let Some(n) = slots.get(i + 2 + k).filter(|x| x[0] == 0xC1) else { break };
+            for k in 2..=sec {
+                let e = &raw[(i + k) * 32..(i + k + 1) * 32];
+                if e[0] != 0xC1 {
+                    break;
+                }
                 for j in 0..15 {
                     if units.len() < name_len {
-                        units.push(le16(n, 2 + j * 2));
+                        units.push(le16(e, 2 + j * 2));
                     }
                 }
             }
             out.push(Entry {
                 name: char::decode_utf16(units).map(|r| r.unwrap_or('?')).collect(),
-                is_dir: attrs & 0x10 != 0,
+                is_dir: le16(s, 4) & ATTR_DIR != 0,
                 size: le64(stream, 24),
-                mtime,
+                mtime: self.stamp_to_utc(le32(s, 12), s[21], s[23]),
                 cluster: le32(stream, 20),
                 contiguous: stream[1] & 0x02 != 0,
+                valid: le64(stream, 8),
+                slot: i,
+                set: raw[i * 32..(i + 1 + sec) * 32].to_vec(),
             });
-            i += 1 + secondary;
+            i += 1 + sec;
         }
-        Ok(out)
+        out
     }
 
-    fn lookup(&mut self, path: &str) -> Result<Option<Entry>, String> {
-        let mut cur: Option<Entry> = None;
+    fn upcased(&self, s: &str) -> Vec<u16> {
+        s.encode_utf16().map(|c| self.upcase[c as usize]).collect()
+    }
+
+    fn name_eq(&self, a: &str, b: &str) -> bool {
+        a.len() == b.len() && a.eq_ignore_ascii_case(b) || self.upcased(a) == self.upcased(b)
+    }
+
+    fn dir_ref(e: &Entry) -> DirRef {
+        DirRef { first: e.cluster, contiguous: e.contiguous, len: Some(e.size) }
+    }
+
+    /// The entry for a path and the directory holding it (None for the root).
+    fn lookup(&mut self, path: &str) -> Result<Option<(DirRef, Entry)>, String> {
+        let mut dir = self.root_ref();
+        let mut cur: Option<(DirRef, Entry)> = None;
         for part in path.split('/').filter(|p| !p.is_empty()) {
-            let list = match &cur {
-                None => self.entries(self.root_cluster, None, false)?,
-                Some(e) if e.is_dir => self.entries(e.cluster, Some(e.size), e.contiguous)?,
-                _ => return Err("not a directory".into()),
-            };
-            cur = Some(list.into_iter().find(|e| e.name.eq_ignore_ascii_case(part)).ok_or_else(|| "not found".to_string())?);
+            if let Some((_, e)) = &cur {
+                if !e.is_dir {
+                    return Err("not a directory".into());
+                }
+                dir = Self::dir_ref(e);
+            }
+            let (_, raw) = self.dir_raw(dir)?;
+            let e = self.parse(&raw).into_iter().find(|e| self.name_eq(&e.name, part)).ok_or_else(|| "not found".to_string())?;
+            cur = Some((dir, e));
         }
         Ok(cur)
     }
 
-    pub fn list(&mut self, path: &str) -> Result<Vec<Entry>, String> {
+    /// A directory by path, with the entry that owns it.
+    fn dir_of(&mut self, path: &str) -> Result<Dir, String> {
         match self.lookup(path)? {
-            None => self.entries(self.root_cluster, None, false),
-            Some(e) if e.is_dir => self.entries(e.cluster, Some(e.size), e.contiguous),
+            None => Ok(Dir { r: self.root_ref(), owner: None }),
+            Some((parent, e)) if e.is_dir => Ok(Dir { r: Self::dir_ref(&e), owner: Some((parent, e.slot, e.set.clone())) }),
             _ => Err("not a directory".into()),
         }
     }
 
+    // ------------------------------------------------------------ reading
+
+    pub fn list(&mut self, path: &str) -> Result<Vec<Entry>, String> {
+        let d = self.dir_of(path)?;
+        let (_, raw) = self.dir_raw(d.r)?;
+        Ok(self.parse(&raw))
+    }
+
     pub fn stat(&mut self, path: &str) -> Result<Entry, String> {
-        Ok(self.lookup(path)?.unwrap_or(Entry { name: String::new(), is_dir: true, size: 0, mtime: 0, cluster: 0, contiguous: false }))
+        Ok(self.lookup(path)?.map(|(_, e)| e).unwrap_or(Entry {
+            name: String::new(),
+            is_dir: true,
+            size: 0,
+            mtime: 0,
+            cluster: self.root_cluster,
+            contiguous: false,
+            valid: 0,
+            slot: 0,
+            set: Vec::new(),
+        }))
+    }
+
+    fn data(&mut self, e: &Entry, max: u64) -> Result<Vec<u8>, String> {
+        let len = e.size.min(max);
+        let valid = e.valid.min(len);
+        let cl = self.chain(e.cluster, Some(valid), e.contiguous)?;
+        let mut out = self.read_clusters(&cl, Some(valid))?;
+        if (out.len() as u64) < valid {
+            return Err("corrupt exFAT: file is shorter than its size".into());
+        }
+        // past ValidDataLength reads as zeros
+        out.resize(len as usize, 0);
+        Ok(out)
     }
 
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
         match self.lookup(path)? {
-            Some(e) if !e.is_dir => self.read_chain(e.cluster, Some(e.size), e.contiguous),
+            Some((_, e)) if !e.is_dir => self.data(&e, u64::MAX),
             _ => Err("is a directory".into()),
         }
     }
@@ -203,8 +486,561 @@ impl<D: ByteIo> ExFat<D> {
     /// The first `max` bytes of a file (all of it if it is smaller).
     pub fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
         match self.lookup(path)? {
-            Some(e) if !e.is_dir => self.read_chain(e.cluster, Some(e.size.min(max as u64)), e.contiguous),
+            Some((_, e)) if !e.is_dir => self.data(&e, max as u64),
             _ => Err("is a directory".into()),
         }
+    }
+
+    // ------------------------------------------------------------ time
+
+    /// (DOS timestamp, 10 ms increment, UTC offset byte) for now.
+    fn now_stamp(&self) -> (u32, u8, u8) {
+        let (utc, off) = (self.clock)();
+        let local = (utc as i64 + off as i64 * 60).max(0) as u64;
+        let q = (off / 15).clamp(-64, 63) as i8 as u8 & 0x7F;
+        (epoch_to_dos(local), ((local % 2) * 100) as u8, 0x80 | q)
+    }
+
+    fn stamp_to_utc(&self, ts: u32, tenms: u8, off: u8) -> u64 {
+        let local = dos_to_epoch(ts) + (tenms.min(199) / 100) as u64;
+        if local == 0 {
+            return 0;
+        }
+        let minutes = if off & 0x80 != 0 {
+            // 7-bit signed count of 15-minute steps
+            (((off << 1) as i8) >> 1) as i64 * 15
+        } else {
+            (self.clock)().1 as i64
+        };
+        (local as i64 - minutes * 60).max(0) as u64
+    }
+
+    // ------------------------------------------------------------ writing: plumbing
+
+    fn put(&mut self, off: u64, data: &[u8]) -> Result<(), String> {
+        self.dev.write_at(off, data).inspect_err(|_| self.broken = true)
+    }
+
+    fn set_flags(&mut self, f: u16) -> Result<(), String> {
+        self.flags = f;
+        // VolumeFlags isn't covered by the boot checksum; only the main boot sector has it
+        self.put(106, &f.to_le_bytes())
+    }
+
+    /// Start a change: load the bitmap, mark the volume dirty.
+    fn begin(&mut self) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        if self.bitmap.is_empty() {
+            let cl = self.chain(self.bitmap_first, Some(self.bitmap_len), false)?;
+            self.bitmap = self.read_clusters(&cl, Some(self.bitmap_len))?;
+            self.bitmap_clusters = cl;
+            self.used = (0..self.clusters).filter(|&i| self.bitmap[(i / 8) as usize] & (1 << (i % 8)) != 0).count() as u32;
+        }
+        self.broken = false;
+        self.set_flags(self.flags | FLAG_DIRTY)?;
+        self.dev.flush()
+    }
+
+    /// End a change: bitmap and usage out, flushed, then the volume is clean again.
+    fn finish(&mut self, r: Result<(), String>) -> Result<(), String> {
+        let tail = (|| {
+            self.flush_bitmap()?;
+            let pct = (self.used as u64 * 100 / self.clusters.max(1) as u64) as u8;
+            self.put(112, &[pct])?;
+            self.dev.flush()?;
+            if !self.broken {
+                self.set_flags(self.flags & !FLAG_DIRTY)?;
+                self.dev.flush()?;
+            }
+            Ok(())
+        })();
+        r.and(tail)
+    }
+
+    fn is_free(&self, c: u32) -> bool {
+        let i = (c - 2) as usize;
+        self.bitmap[i / 8] & (1 << (i % 8)) == 0
+    }
+
+    fn mark(&mut self, c: u32, used: bool) {
+        let i = (c - 2) as usize;
+        let was = self.bitmap[i / 8] & (1 << (i % 8)) != 0;
+        if was == used {
+            return;
+        }
+        if used {
+            self.bitmap[i / 8] |= 1 << (i % 8);
+            self.used += 1;
+        } else {
+            self.bitmap[i / 8] &= !(1 << (i % 8));
+            self.used -= 1;
+        }
+        let b = i / 8;
+        self.bitmap_dirty = Some(match self.bitmap_dirty {
+            None => (b, b + 1),
+            Some((lo, hi)) => (lo.min(b), hi.max(b + 1)),
+        });
+    }
+
+    fn flush_bitmap(&mut self) -> Result<(), String> {
+        let Some((lo, hi)) = self.bitmap_dirty.take() else { return Ok(()) };
+        let cb = self.cluster_bytes as usize;
+        let mut p = lo;
+        while p < hi {
+            let ci = p / cb;
+            let end = ((ci + 1) * cb).min(hi);
+            let off = self.cluster_offset(self.bitmap_clusters[ci]) + (p % cb) as u64;
+            let bytes = self.bitmap[p..end].to_vec();
+            self.put(off, &bytes)?;
+            p = end;
+        }
+        Ok(())
+    }
+
+    /// n free clusters: one contiguous run if there is one, otherwise scattered.
+    fn alloc(&mut self, n: usize) -> Result<Vec<u32>, String> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if n as u64 > (self.clusters - self.used) as u64 {
+            return Err("disk full".into());
+        }
+        let mut run = 0usize;
+        let mut found = None;
+        let mut c = 2u32;
+        while c < self.clusters + 2 {
+            let i = (c - 2) as usize;
+            // skip whole used bytes quickly
+            if i % 8 == 0 && self.bitmap[i / 8] == 0xFF && c + 8 <= self.clusters + 2 {
+                run = 0;
+                c += 8;
+                continue;
+            }
+            if self.is_free(c) {
+                run += 1;
+                if run == n {
+                    found = Some(c + 1 - n as u32);
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+            c += 1;
+        }
+        let out: Vec<u32> = match found {
+            Some(s) => (s..s + n as u32).collect(),
+            None => (2..self.clusters + 2).filter(|&c| self.is_free(c)).take(n).collect(),
+        };
+        if out.len() < n {
+            return Err("disk full".into());
+        }
+        for &c in &out {
+            self.mark(c, true);
+        }
+        Ok(out)
+    }
+
+    fn free(&mut self, cl: &[u32]) {
+        for &c in cl {
+            if self.valid_cluster(c) {
+                self.mark(c, false);
+            }
+        }
+    }
+
+    /// Write the FAT chain for clusters (consecutive FAT slots in one write).
+    fn link(&mut self, cl: &[u32]) -> Result<(), String> {
+        let mut i = 0;
+        while i < cl.len() {
+            let mut buf = Vec::new();
+            let mut j = i;
+            loop {
+                let next = if j + 1 < cl.len() { cl[j + 1] } else { EOC };
+                buf.extend_from_slice(&next.to_le_bytes());
+                if j + 1 < cl.len() && next == cl[j] + 1 {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            self.put(self.fat_offset + cl[i] as u64 * 4, &buf)?;
+            i = j + 1;
+        }
+        Ok(())
+    }
+
+    /// Write data into clusters; the rest of the last cluster is zeroed.
+    fn write_data(&mut self, cl: &[u32], data: &[u8]) -> Result<(), String> {
+        let cb = self.cluster_bytes as usize;
+        let mut i = 0;
+        while i < cl.len() {
+            let mut j = i;
+            while j + 1 < cl.len() && cl[j + 1] == cl[j] + 1 {
+                j += 1;
+            }
+            let (s, e) = (i * cb, (j + 1) * cb);
+            let off = self.cluster_offset(cl[i]);
+            if e <= data.len() {
+                self.put(off, &data[s..e])?;
+            } else {
+                let have = data.len().saturating_sub(s);
+                if have > 0 {
+                    self.put(off, &data[s..s + have])?;
+                }
+                self.put(off + have as u64, &vec![0u8; e - s - have])?;
+            }
+            i = j + 1;
+        }
+        Ok(())
+    }
+
+    fn is_run(cl: &[u32]) -> bool {
+        cl.windows(2).all(|w| w[1] == w[0] + 1)
+    }
+
+    // ------------------------------------------------------------ writing: entry sets
+
+    fn check_name(name: &str) -> Result<Vec<u16>, String> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        if units.is_empty() || units.len() > 255 || name == "." || name == ".." || units.iter().any(|&c| c < 0x20 || b"\"*/:<>?\\|".contains(&(c.min(0xFF) as u8)) && c < 0x80) {
+            return Err("invalid name".into());
+        }
+        Ok(units)
+    }
+
+    fn name_hash(&self, units: &[u16]) -> u16 {
+        let mut h: u16 = 0;
+        for &c in units {
+            let u = self.upcase[c as usize];
+            for b in [u as u8, (u >> 8) as u8] {
+                h = h.rotate_right(1).wrapping_add(b as u16);
+            }
+        }
+        h
+    }
+
+    /// A file entry set. Times come from `old` (rename keeps them all, rewriting keeps the
+    /// creation time) or from now.
+    fn make_set(&self, units: &[u16], attrs: u16, first: u32, len: u64, contiguous: bool, old: Option<&[u8]>, keep_mtime: bool) -> Vec<u8> {
+        let names = units.len().div_ceil(15).max(1);
+        let mut s = vec![0u8; 32 * (2 + names)];
+        s[0] = 0x85;
+        s[1] = (1 + names) as u8;
+        put16(&mut s, 4, attrs);
+        let (ts, ten, off) = self.now_stamp();
+        match old {
+            Some(o) if o.len() >= 32 => {
+                s[8..12].copy_from_slice(&o[8..12]);
+                s[20] = o[20];
+                s[22] = o[22];
+            }
+            _ => {
+                put32(&mut s, 8, ts);
+                s[20] = ten;
+                s[22] = off;
+            }
+        }
+        match old {
+            Some(o) if keep_mtime && o.len() >= 32 => {
+                s[12..20].copy_from_slice(&o[12..20]);
+                s[21] = o[21];
+                s[23] = o[23];
+                s[24] = o[24];
+            }
+            _ => {
+                put32(&mut s, 12, ts);
+                s[21] = ten;
+                s[23] = off;
+                put32(&mut s, 16, ts);
+                s[24] = off;
+            }
+        }
+        {
+            let st = &mut s[32..64];
+            st[0] = 0xC0;
+            st[1] = 0x01 | if contiguous && first != 0 { 0x02 } else { 0 };
+            st[3] = units.len() as u8;
+            put64(st, 8, len);
+            put32(st, 20, first);
+            put64(st, 24, len);
+        }
+        let h = self.name_hash(units);
+        put16(&mut s, 36, h);
+        for k in 0..names {
+            let e = &mut s[64 + k * 32..96 + k * 32];
+            e[0] = 0xC1;
+            for j in 0..15 {
+                if let Some(&c) = units.get(k * 15 + j) {
+                    put16(e, 2 + j * 2, c);
+                }
+            }
+        }
+        let sum = set_checksum(&s);
+        put16(&mut s, 2, sum);
+        s
+    }
+
+    fn entry_offset(&self, cl: &[u32], pos: usize) -> u64 {
+        let cb = self.cluster_bytes as usize;
+        self.cluster_offset(cl[pos / cb]) + (pos % cb) as u64
+    }
+
+    fn put_set(&mut self, cl: &[u32], slot: usize, set: &[u8]) -> Result<(), String> {
+        let cb = self.cluster_bytes as usize;
+        let mut k = 0;
+        while k < set.len() {
+            // as many entries as stay in this cluster
+            let pos = slot * 32 + k;
+            let n = (cb - pos % cb).min(set.len() - k);
+            let off = self.entry_offset(cl, pos);
+            self.put(off, &set[k..k + n])?;
+            k += n;
+        }
+        Ok(())
+    }
+
+    /// Mark entries deleted (clear the in-use bit of each type byte).
+    fn delete_slots(&mut self, cl: &[u32], slot: usize, count: usize, raw: &[u8]) -> Result<(), String> {
+        for k in slot..slot + count {
+            let t = raw.get(k * 32).copied().unwrap_or(0) & 0x7F;
+            let off = self.entry_offset(cl, k * 32);
+            self.put(off, &[t])?;
+        }
+        Ok(())
+    }
+
+    /// Rewrite a directory's own stream entry (its size grew, or it became a FAT chain).
+    fn update_owner(&mut self, owner: &(DirRef, usize, Vec<u8>), first: u32, len: u64, contiguous: bool) -> Result<(), String> {
+        let (parent, slot, set) = owner;
+        let mut s = set.clone();
+        s[33] = 0x01 | if contiguous { 0x02 } else { 0 };
+        put64(&mut s, 40, len);
+        put32(&mut s, 52, first);
+        put64(&mut s, 56, len);
+        let sum = set_checksum(&s);
+        put16(&mut s, 2, sum);
+        let (pcl, _) = self.dir_raw(*parent)?;
+        self.put_set(&pcl, *slot, &s)
+    }
+
+    /// Put an entry set into a directory, growing it by a cluster if it is full.
+    fn insert(&mut self, dir: &mut Dir, set: &[u8]) -> Result<(), String> {
+        let k = set.len() / 32;
+        let (mut cl, mut raw) = self.dir_raw(dir.r)?;
+        loop {
+            let mut run = 0;
+            let mut at = None;
+            for i in 0..raw.len() / 32 {
+                if raw[i * 32] < 0x80 {
+                    run += 1;
+                    if run == k {
+                        at = Some(i + 1 - k);
+                        break;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+            if let Some(slot) = at {
+                return self.put_set(&cl, slot, set);
+            }
+            // full: one more (zeroed) cluster, next to the last one if possible
+            if cl.len() * self.cluster_bytes as usize >= 256 << 20 {
+                return Err("directory is full".into());
+            }
+            let last = *cl.last().ok_or("corrupt exFAT: empty directory")?;
+            let new = if self.valid_cluster(last + 1) && self.is_free(last + 1) {
+                self.mark(last + 1, true);
+                last + 1
+            } else {
+                self.alloc(1)?[0]
+            };
+            self.write_data(&[new], &[])?;
+            cl.push(new);
+            let contiguous = dir.r.contiguous && new == last + 1;
+            if !contiguous {
+                self.link(&cl[if dir.r.contiguous { 0 } else { cl.len() - 2 }..])?;
+            }
+            let len = cl.len() as u64 * self.cluster_bytes;
+            dir.r.contiguous = contiguous;
+            if dir.r.len.is_some() {
+                dir.r.len = Some(len);
+            }
+            if let Some(o) = dir.owner.clone() {
+                self.update_owner(&o, dir.r.first, len, contiguous)?;
+                // the owner's set changed: keep our copy current for a second growth
+                if let Some((p, s, _)) = dir.owner.take() {
+                    let (_, praw) = self.dir_raw(p)?;
+                    let n = (praw[s * 32 + 1] as usize + 1) * 32;
+                    dir.owner = Some((p, s, praw[s * 32..s * 32 + n].to_vec()));
+                }
+            }
+            raw.resize(raw.len() + self.cluster_bytes as usize, 0);
+        }
+    }
+
+    // ------------------------------------------------------------ writing: operations
+
+    pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let (parent, name) = split(path)?;
+        let units = Self::check_name(&name)?;
+        let mut dir = self.dir_of(&parent)?;
+        let (_, raw) = self.dir_raw(dir.r)?;
+        let existing = self.parse(&raw).into_iter().find(|e| self.name_eq(&e.name, &name));
+        if existing.as_ref().is_some_and(|e| e.is_dir) {
+            return Err("is a directory".into());
+        }
+        // the old clusters, found before any FAT entry changes
+        let old_cl = match &existing {
+            Some(e) => self.chain(e.cluster, Some(e.size), e.contiguous)?,
+            None => Vec::new(),
+        };
+        self.begin()?;
+        let r = (|| {
+            let n = data.len().div_ceil(self.cluster_bytes as usize);
+            // new clusters first, so the old contents survive a failure; if both don't fit,
+            // let the old ones go first
+            let cl = match self.alloc(n) {
+                Ok(cl) => cl,
+                Err(e) => {
+                    if existing.is_none() {
+                        return Err(e);
+                    }
+                    self.free(&old_cl);
+                    self.alloc(n)?
+                }
+            };
+            let contiguous = Self::is_run(&cl);
+            if !contiguous {
+                self.link(&cl)?;
+            }
+            self.write_data(&cl, data)?;
+            self.flush_bitmap()?;
+            let first = cl.first().copied().unwrap_or(0);
+            match &existing {
+                Some(e) => {
+                    let keep: Vec<u16> = e.name.encode_utf16().collect();
+                    let set = self.make_set(&keep, le16(&e.set, 4) | ATTR_ARCHIVE, first, data.len() as u64, contiguous, Some(&e.set), false);
+                    let (dcl, draw) = self.dir_raw(dir.r)?;
+                    let old_count = e.set.len() / 32;
+                    if set.len() / 32 <= old_count {
+                        self.put_set(&dcl, e.slot, &set)?;
+                        let extra = old_count - set.len() / 32;
+                        if extra > 0 {
+                            self.delete_slots(&dcl, e.slot + set.len() / 32, extra, &draw)?;
+                        }
+                    } else {
+                        self.delete_slots(&dcl, e.slot, old_count, &draw)?;
+                        self.insert(&mut dir, &set)?;
+                    }
+                    let oc: Vec<u32> = old_cl.iter().copied().filter(|c| !cl.contains(c)).collect();
+                    self.free(&oc);
+                }
+                None => {
+                    let set = self.make_set(&units, ATTR_ARCHIVE, first, data.len() as u64, contiguous, None, false);
+                    self.insert(&mut dir, &set)?;
+                }
+            }
+            Ok(())
+        })();
+        self.finish(r)
+    }
+
+    pub fn mkdir(&mut self, path: &str) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let (parent, name) = split(path)?;
+        let units = Self::check_name(&name)?;
+        let mut dir = self.dir_of(&parent)?;
+        let (_, raw) = self.dir_raw(dir.r)?;
+        if self.parse(&raw).iter().any(|e| self.name_eq(&e.name, &name)) {
+            return Err("already exists".into());
+        }
+        self.begin()?;
+        let r = (|| {
+            let c = self.alloc(1)?[0];
+            self.write_data(&[c], &[])?;
+            self.flush_bitmap()?;
+            let set = self.make_set(&units, ATTR_DIR, c, self.cluster_bytes, true, None, false);
+            self.insert(&mut dir, &set)
+        })();
+        self.finish(r)
+    }
+
+    pub fn remove(&mut self, path: &str) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let Some((parent, e)) = self.lookup(path)? else { return Err("can't remove the root".into()) };
+        if e.is_dir {
+            let (_, raw) = self.dir_raw(Self::dir_ref(&e))?;
+            if !self.parse(&raw).is_empty() {
+                return Err("directory not empty".into());
+            }
+        }
+        self.begin()?;
+        let r = (|| {
+            let (cl, raw) = self.dir_raw(parent)?;
+            self.delete_slots(&cl, e.slot, e.set.len() / 32, &raw)?;
+            let oc = self.chain(e.cluster, Some(e.size), e.contiguous)?;
+            self.free(&oc);
+            Ok(())
+        })();
+        self.finish(r)
+    }
+
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let Some((src_dir, e)) = self.lookup(from)? else { return Err("can't rename the root".into()) };
+        let (to_parent, to_name) = split(to)?;
+        let units = Self::check_name(&to_name)?;
+        let norm = |p: &str| p.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/").to_lowercase();
+        if e.is_dir && (norm(to) + "/").starts_with(&(norm(from) + "/")) && norm(to) != norm(from) {
+            return Err("can't move a folder into itself".into());
+        }
+        let mut dir = self.dir_of(&to_parent)?;
+        let (_, traw) = self.dir_raw(dir.r)?;
+        let same_dir = dir.r.first == src_dir.first;
+        if let Some(t) = self.parse(&traw).into_iter().find(|t| self.name_eq(&t.name, &to_name)) {
+            if !(same_dir && t.slot == e.slot) {
+                return Err("already exists".into());
+            }
+        }
+        self.begin()?;
+        let r = (|| {
+            let set = self.make_set(&units, le16(&e.set, 4), e.cluster, e.size, e.contiguous, Some(&e.set), true);
+            // keep the stream's own flags, ValidDataLength and size exactly
+            let mut set = set;
+            set[32..64].copy_from_slice(&e.set[32..64]);
+            set[35] = units.len() as u8;
+            let h = self.name_hash(&units);
+            put16(&mut set, 36, h);
+            let sum = set_checksum(&set);
+            put16(&mut set, 2, sum);
+            let old_count = e.set.len() / 32;
+            if same_dir && set.len() / 32 <= old_count {
+                let (cl, raw) = self.dir_raw(src_dir)?;
+                self.put_set(&cl, e.slot, &set)?;
+                let extra = old_count - set.len() / 32;
+                if extra > 0 {
+                    self.delete_slots(&cl, e.slot + set.len() / 32, extra, &raw)?;
+                }
+                return Ok(());
+            }
+            self.insert(&mut dir, &set)?;
+            // the source directory may be the one that just grew
+            let src = if same_dir { dir.r } else { src_dir };
+            let (cl, raw) = self.dir_raw(src)?;
+            self.delete_slots(&cl, e.slot, old_count, &raw)
+        })();
+        self.finish(r)
     }
 }

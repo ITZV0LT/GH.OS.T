@@ -259,7 +259,7 @@ fn inspect(img: &str, path: &str, cat: Option<&str>) {
             let d = fs.read(c).unwrap_or_else(|e| die(&e));
             println!("{c}: {} bytes, crc32 {:08x}, last line: {:?}", d.len(), crc32(&d), String::from_utf8_lossy(&d).lines().last().unwrap_or(""));
         }
-    } else if let Ok(mut fs) = exfat::ExFat::open(part()) {
+    } else if let Ok(mut fs) = exfat::ExFat::open(part(), || (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), 0)) {
         println!("exFAT volume '{}'", fs.label);
         for e in fs.list(path).unwrap_or_else(|e| die(&e)) {
             println!("{}{:>12}  {}", if e.is_dir { "d" } else { "-" }, e.size, e.name);

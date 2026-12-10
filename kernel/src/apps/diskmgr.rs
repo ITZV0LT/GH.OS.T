@@ -107,7 +107,8 @@ impl App for DiskManager {
             for (k, v) in vols.iter().enumerate() {
                 let vi = self.ids.len() as u32;
                 self.ids.push(v.id.clone());
-                let row = Rect::new(x, y, w, 52);
+                // a volume GH.OS.T refuses to write gets a third line saying why
+                let row = Rect::new(x, y, w, if v.write_refusal.is_some() { 74 } else { 52 });
                 cv.round_rect(row, th.radius.min(8), th.surface2, 255);
                 cv.round_rect(Rect::new(row.x + 12, row.y + 21, 10, 10), 2, palette[k % palette.len()], 255);
                 let buttons: Vec<(&str, u32, bool)> = if v.mount.is_some() {
@@ -141,6 +142,9 @@ impl App for DiskManager {
                 }
                 let sc = if v.mount.is_some() { th.ok } else { th.dim };
                 font::draw_fit(cv, row.x + 34, row.y + 29, &status, sc, Style::Body, text_w);
+                if let Some(why) = &v.write_refusal {
+                    font::draw_fit(cv, row.x + 34, row.y + 50, &format!("Read-only: {why}"), th.warn, Style::Small, row.w - 34 - 16);
+                }
                 let mut bx = row.right() - 12;
                 for (label, code, primary) in buttons {
                     let bw = font::width(label, Style::Bold) + 26;
@@ -151,7 +155,7 @@ impl App for DiskManager {
                     widgets::button(cv, th, b, label, primary, self.hover == Some(tag));
                     bx -= 8;
                 }
-                y += 60;
+                y += row.h + 8;
             }
             y += 16;
         }

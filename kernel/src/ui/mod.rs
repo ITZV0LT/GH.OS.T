@@ -1063,8 +1063,12 @@ impl Desktop {
                 crate::fs::human_size(v.part.byte_len()),
                 fs,
                 v.display_name(),
-                if v.can_write { "" } else { "  (read-only driver)" }
+                if v.can_write || v.write_refusal.is_some() { "" } else { "  (read-only driver)" }
             );
+            let body = match &v.write_refusal {
+                Some(why) => format!("{body}\nRead-only: {why}"),
+                None => body,
+            };
             let id2 = id.clone();
             let id3 = id.clone();
             self.toasts.push(Notice {
