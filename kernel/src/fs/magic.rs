@@ -267,6 +267,11 @@ fn text_flavor(d: &[u8]) -> FileType {
 /// Identify a file by content and by name together.
 pub fn identify_named(name: &str, d: &[u8]) -> FileType {
     let t = identify(d);
+    // a .dmg's marker is at its end (its start is usually compressed): trust the name when the
+    // start says nothing else
+    if t.category == Category::Data && super::extension(name).as_deref() == Some("dmg") {
+        return ft("Apple disk image", "application/x-apple-diskimage", Category::DiskImage, &["dmg"]);
+    }
     // Plain text: let the extension pick a nicer label without changing the category.
     if t.category == Category::Text && t.name == "Plain text" {
         if let Some(ext) = super::extension(name) {

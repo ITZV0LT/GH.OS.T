@@ -80,7 +80,48 @@ pub trait FileSystem: Send {
     fn backing(&self) -> usize {
         0
     }
+    /// Read part of a file: up to `buf.len()` bytes from `off` (0 at the end).
+    fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> FsResult<usize> {
+        let d = self.read(path)?;
+        let s = (off as usize).min(d.len());
+        let n = (d.len() - s).min(buf.len());
+        buf[..n].copy_from_slice(&d[s..s + n]);
+        Ok(n)
+    }
+    /// Files can be written in pieces (`create` / `write_at` / `close`); otherwise the VFS
+    /// gathers the pieces and writes the file whole.
+    fn streams(&self) -> bool {
+        false
+    }
+    fn create(&mut self, _path: &str, _size: u64) -> FsResult<u64> {
+        Err(FsError::Invalid)
+    }
+    fn write_at(&mut self, _h: u64, _off: u64, _data: &[u8]) -> FsResult<()> {
+        Err(FsError::Invalid)
+    }
+    fn close(&mut self, _h: u64) -> FsResult<()> {
+        Err(FsError::Invalid)
+    }
+    fn abort(&mut self, _h: u64) {}
+    /// The disk volume behind this mount and the folder of it the mount shows (None for the
+    /// RAM filesystem).
+    fn shared(&self) -> Option<(diskfs::Shared, String)> {
+        None
+    }
 }
+
+/// A file being written in pieces.
+enum Writer {
+    /// The filesystem takes the pieces itself: (mount point, its handle).
+    Native(String, u64),
+    /// Gathered here and written whole at the end: (path, contents).
+    Buffered(String, Vec<u8>),
+}
+
+/// Files up to this size are copied in one piece; bigger ones stream.
+pub const STREAM_ABOVE: u64 = 8 << 20;
+/// How much a streaming copy moves per step.
+pub const CHUNK: usize = 1 << 20;
 
 pub struct Mount {
     pub point: String,
@@ -98,6 +139,8 @@ pub struct Vfs {
     pub mounts: Vec<Mount>,
     /// Incremented on every modification so views know to refresh.
     pub version: u64,
+    writers: alloc::collections::BTreeMap<u64, Writer>,
+    next_writer: u64,
 }
 
 /// Normalize a path: absolute, no "." / ".." / duplicate slashes, no trailing slash.
@@ -147,7 +190,7 @@ pub fn extension(name: &str) -> Option<String> {
 
 impl Vfs {
     pub fn new() -> Self {
-        let mut v = Vfs { mounts: Vec::new(), version: 0 };
+        let mut v = Vfs { mounts: Vec::new(), version: 0, writers: alloc::collections::BTreeMap::new(), next_writer: 1 };
         v.mounts.push(Mount { point: "/".into(), label: "System".into(), fs: Box::new(ramfs::RamFs::new()) });
         v
     }
@@ -208,6 +251,100 @@ impl Vfs {
         self.mounts[i].fs.read_head(&rel, max)
     }
 
+    /// Read part of a file: up to `buf.len()` bytes from `off` (0 at the end).
+    pub fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> FsResult<usize> {
+        let (i, rel) = self.route(path);
+        self.mounts[i].fs.read_at(&rel, off, buf)
+    }
+
+    /// Start writing a file of `size` bytes in pieces. Nothing changes until `close`.
+    pub fn create(&mut self, path: &str, size: u64) -> FsResult<u64> {
+        let (i, rel) = self.route(path);
+        let w = if self.mounts[i].fs.streams() {
+            let h = self.mounts[i].fs.create(&rel, size)?;
+            Writer::Native(self.mounts[i].point.clone(), h)
+        } else {
+            if self.mounts[i].fs.read_only() {
+                return Err(FsError::ReadOnly);
+            }
+            if size > 1 << 31 {
+                return Err(FsError::Io("file too large for this filesystem".into()));
+            }
+            Writer::Buffered(normalize(path), alloc::vec![0u8; size as usize])
+        };
+        let h = self.next_writer;
+        self.next_writer += 1;
+        self.writers.insert(h, w);
+        Ok(h)
+    }
+
+    fn mount_of(&mut self, point: &str) -> FsResult<&mut Mount> {
+        self.mounts.iter_mut().find(|m| m.point == point).ok_or_else(|| FsError::Io("the drive was removed".into()))
+    }
+
+    pub fn write_at(&mut self, h: u64, off: u64, data: &[u8]) -> FsResult<()> {
+        match self.writers.get_mut(&h) {
+            Some(Writer::Buffered(_, buf)) => {
+                let end = off as usize + data.len();
+                if end > buf.len() {
+                    return Err(FsError::Invalid);
+                }
+                buf[off as usize..end].copy_from_slice(data);
+                Ok(())
+            }
+            Some(Writer::Native(point, fh)) => {
+                let (point, fh) = (point.clone(), *fh);
+                self.mount_of(&point)?.fs.write_at(fh, off, data)
+            }
+            None => Err(FsError::Invalid),
+        }
+    }
+
+    pub fn close(&mut self, h: u64) -> FsResult<()> {
+        self.version += 1;
+        match self.writers.remove(&h) {
+            Some(Writer::Buffered(path, buf)) => self.write(&path, &buf),
+            Some(Writer::Native(point, fh)) => self.mount_of(&point)?.fs.close(fh),
+            None => Err(FsError::Invalid),
+        }
+    }
+
+    pub fn abort(&mut self, h: u64) {
+        if let Some(Writer::Native(point, fh)) = self.writers.remove(&h) {
+            if let Ok(m) = self.mount_of(&point) {
+                m.fs.abort(fh);
+            }
+        }
+    }
+
+    /// Copy one file, streaming it in chunks when it is big.
+    pub fn copy_file(&mut self, from: &str, to: &str) -> FsResult<()> {
+        let size = self.stat(from)?.size;
+        if size <= STREAM_ABOVE {
+            let data = self.read(from)?;
+            return self.write(to, &data);
+        }
+        let h = self.create(to, size)?;
+        let mut buf = alloc::vec![0u8; CHUNK];
+        let mut off = 0u64;
+        while off < size {
+            let r = self.read_at(from, off, &mut buf).and_then(|n| {
+                if n == 0 {
+                    return Err(FsError::Io("the file got shorter while copying".into()));
+                }
+                self.write_at(h, off, &buf[..n]).map(|_| n)
+            });
+            match r {
+                Ok(n) => off += n as u64,
+                Err(e) => {
+                    self.abort(h);
+                    return Err(e);
+                }
+            }
+        }
+        self.close(h)
+    }
+
     pub fn read_string(&self, path: &str) -> FsResult<String> {
         self.read(path).map(|b| String::from_utf8_lossy(&b).into_owned())
     }
@@ -251,9 +388,8 @@ impl Vfs {
         let (j, b) = self.route(to);
         if i != j {
             // Cross-filesystem move: copy then delete.
-            let data = self.read(from)?;
-            self.write(to, &data)?;
-            return self.remove(from);
+            self.copy(from, to)?;
+            return self.remove_all(from);
         }
         self.mounts[i].fs.rename(&a, &b)
     }
@@ -266,8 +402,7 @@ impl Vfs {
             }
             return Ok(());
         }
-        let data = self.read(from)?;
-        self.write(to, &data)
+        self.copy_file(from, to)
     }
 
     pub fn remove_all(&mut self, path: &str) -> FsResult<()> {

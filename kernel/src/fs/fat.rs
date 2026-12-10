@@ -6,6 +6,7 @@
 // Shared with the host tool (tools/ghostimg), which uses parts the kernel does not.
 #![allow(dead_code)]
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -74,6 +75,11 @@ pub struct FatFs<D: ByteIo> {
     /// Byte offset of the FAT32 FSInfo sector (0 = none), and whether its hints were reset.
     fsinfo: u64,
     fsinfo_reset: bool,
+    /// Files being written in pieces: handle -> (path, clusters, size).
+    pending: BTreeMap<u64, (String, Vec<u32>, u64)>,
+    next_handle: u64,
+    /// The last cluster chain read (first cluster, chain), so ranged reads don't re-walk the FAT.
+    chain_cache: Option<(u32, Vec<u32>)>,
 }
 
 fn le16(d: &[u8], o: usize) -> u32 {
@@ -169,6 +175,9 @@ impl<D: ByteIo> FatFs<D> {
             clock,
             fsinfo: if kind == Kind::Fat32 && le16(&b, 48) != 0 && le16(&b, 48) != 0xFFFF { le16(&b, 48) as u64 * bps as u64 } else { 0 },
             fsinfo_reset: false,
+            pending: BTreeMap::new(),
+            next_handle: 1,
+            chain_cache: None,
         };
         // Prefer the volume label stored in the root directory.
         if let Ok(raw) = fs.read_dir_raw(fs.root()) {
@@ -320,6 +329,7 @@ impl<D: ByteIo> FatFs<D> {
     }
 
     fn alloc_chain(&mut self, count: usize) -> Result<Vec<u32>, String> {
+        self.chain_cache = None;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             let c = match self.find_free() {
@@ -341,6 +351,7 @@ impl<D: ByteIo> FatFs<D> {
     }
 
     fn free_chain(&mut self, start: u32) -> Result<(), String> {
+        self.chain_cache = None;
         let chain = self.chain(start)?;
         for &c in &chain {
             self.set_fat(c, 0)?;
@@ -733,53 +744,103 @@ impl<D: ByteIo> FatFs<D> {
         Ok((self.resolve_dir(&parent)?, name))
     }
 
-    fn write_data(&mut self, data: &[u8]) -> Result<u32, String> {
-        if data.is_empty() {
-            return Ok(0);
-        }
-        let n = data.len().div_ceil(self.cluster_bytes as usize);
-        let chain = self.alloc_chain(n)?;
-        let cb = self.cluster_bytes as usize;
-        let mut i = 0;
-        while i < chain.len() {
-            let mut run = 1;
-            while i + run < chain.len() && chain[i + run] == chain[i] + run as u32 && run < 256 {
-                run += 1;
-            }
-            let start = i * cb;
-            let end = ((i + run) * cb).min(data.len());
-            let mut chunk = data[start..end].to_vec();
-            chunk.resize(run * cb, 0);
-            self.dev.write_at(self.cluster_offset(chain[i]), &chunk)?;
-            i += run;
-        }
-        Ok(chain[0])
-    }
-
     // ------------------------------------------------------------------ public write API
 
     /// Create or replace a file with `data`.
     pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
-        let r = self.write_inner(path, data);
+        let h = self.create(path, data.len() as u64)?;
+        if let Err(e) = self.write_at(h, 0, data) {
+            self.abort(h);
+            return Err(e);
+        }
+        self.close(h)
+    }
+
+    /// Start writing a file of `size` bytes in pieces (`write_at`, then `close`). Its clusters
+    /// are set aside now; the folder entry appears (or the old contents go) only at `close`.
+    pub fn create(&mut self, path: &str, size: u64) -> Result<u64, String> {
+        self.check_writable()?;
+        if size > u32::MAX as u64 {
+            return Err("file too large for FAT (4 GiB limit)".into());
+        }
+        let (dir, name) = self.parent_and_name(path)?;
+        if self.entries(dir)?.iter().any(|e| e.is_dir && e.name.eq_ignore_ascii_case(name)) {
+            return Err("is a directory".into());
+        }
+        let n = (size as usize).div_ceil(self.cluster_bytes as usize);
+        let chain = if n > 0 { self.alloc_chain(n)? } else { Vec::new() };
+        self.dev.flush()?;
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.pending.insert(h, (path.to_string(), chain, size));
+        Ok(h)
+    }
+
+    /// Write part of a file started with `create`.
+    pub fn write_at(&mut self, h: u64, off: u64, data: &[u8]) -> Result<(), String> {
+        let (_, chain, size) = self.pending.get(&h).ok_or("no such file being written")?;
+        if off + data.len() as u64 > *size {
+            return Err("write past the end of the file".into());
+        }
+        let cb = self.cluster_bytes as u64;
+        let chain = chain.clone();
+        let mut done = 0usize;
+        while done < data.len() {
+            let pos = off + done as u64;
+            let i = (pos / cb) as usize;
+            // as many bytes as the run of consecutive clusters from here holds
+            let mut run = 1;
+            while i + run < chain.len() && chain[i + run] == chain[i] + run as u32 && run < 256 {
+                run += 1;
+            }
+            let room = run as u64 * cb - pos % cb;
+            let n = (room as usize).min(data.len() - done);
+            self.dev.write_at(self.cluster_offset(chain[i]) + pos % cb, &data[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Give up a file started with `create`: its clusters are freed, nothing else changes.
+    pub fn abort(&mut self, h: u64) {
+        if let Some((_, chain, _)) = self.pending.remove(&h) {
+            if let Some(&first) = chain.first() {
+                let _ = self.free_chain(first);
+                let _ = self.dev.flush();
+            }
+        }
+    }
+
+    /// Finish a file started with `create`: its entry is written (or updated, and the old
+    /// contents freed).
+    pub fn close(&mut self, h: u64) -> Result<(), String> {
+        let (path, chain, size) = self.pending.remove(&h).ok_or("no such file being written")?;
+        self.chain_cache = None;
+        let r = self.close_inner(&path, &chain, size);
+        if r.is_err() {
+            if let Some(&first) = chain.first() {
+                let _ = self.free_chain(first);
+            }
+        }
         let f = self.dev.flush();
         r.and(f)
     }
 
-    fn write_inner(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
-        self.check_writable()?;
-        if data.len() > u32::MAX as usize {
-            return Err("file too large for FAT (4 GiB limit)".into());
+    fn close_inner(&mut self, path: &str, chain: &[u32], size: u64) -> Result<(), String> {
+        // the rest of the last cluster is zeroed
+        let cb = self.cluster_bytes as u64;
+        if let Some(&last) = chain.last() {
+            let used = size - (chain.len() as u64 - 1) * cb;
+            if used < cb {
+                self.dev.write_at(self.cluster_offset(last) + used, &vec![0u8; (cb - used) as usize])?;
+            }
         }
+        let first = chain.first().copied().unwrap_or(0);
         let (dir, name) = self.parent_and_name(path)?;
         let existing = self.entries(dir)?.into_iter().find(|e| e.name.eq_ignore_ascii_case(name));
-        let first = self.write_data(data)?;
+        let data_len = size as u32;
         match existing {
-            Some(e) if e.is_dir => {
-                if first != 0 {
-                    self.free_chain(first)?;
-                }
-                Err("is a directory".into())
-            }
+            Some(e) if e.is_dir => Err("is a directory".into()),
             Some(e) => {
                 let offs = self.dir_slot_offsets(dir)?;
                 let off = offs[e.slot_last];
@@ -788,7 +849,7 @@ impl<D: ByteIo> FatFs<D> {
                 self.dev.read_at(off, &mut s)?;
                 s[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
                 s[26..28].copy_from_slice(&(first as u16).to_le_bytes());
-                s[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                s[28..32].copy_from_slice(&data_len.to_le_bytes());
                 s[22..24].copy_from_slice(&time.to_le_bytes());
                 s[24..26].copy_from_slice(&date.to_le_bytes());
                 s[18..20].copy_from_slice(&date.to_le_bytes());
@@ -799,12 +860,70 @@ impl<D: ByteIo> FatFs<D> {
                 }
                 Ok(())
             }
-            None => self.create_entry(dir, name, 0x20, first, data.len() as u32).inspect_err(|_| {
-                if first != 0 {
-                    let _ = self.free_chain(first);
-                }
-            }),
+            None => self.create_entry(dir, name, 0x20, first, data_len),
         }
+    }
+
+    /// Change bytes inside a file without moving it (an attached disk image): the file's size
+    /// and clusters stay as they are.
+    pub fn write_in_place(&mut self, path: &str, off: u64, data: &[u8]) -> Result<(), String> {
+        self.check_writable()?;
+        let e = match self.resolve(path)? {
+            (_, Some(e)) if !e.is_dir => e,
+            _ => return Err("is a directory".into()),
+        };
+        if off + data.len() as u64 > e.size as u64 {
+            return Err("write past the end of the file".into());
+        }
+        if self.chain_cache.as_ref().is_none_or(|(f, _)| *f != e.cluster) {
+            let c = self.chain(e.cluster)?;
+            self.chain_cache = Some((e.cluster, c));
+        }
+        let chain = self.chain_cache.as_ref().unwrap().1.clone();
+        let cb = self.cluster_bytes as u64;
+        let mut done = 0usize;
+        while done < data.len() {
+            let pos = off + done as u64;
+            let i = (pos / cb) as usize;
+            let c = *chain.get(i).ok_or("file is truncated (cluster chain too short)")?;
+            let n = ((cb - pos % cb) as usize).min(data.len() - done);
+            self.dev.write_at(self.cluster_offset(c) + pos % cb, &data[done..done + n])?;
+            done += n;
+        }
+        self.dev.flush()
+    }
+
+    /// Read part of a file: up to `buf.len()` bytes from `off` (0 at the end).
+    pub fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let e = match self.resolve(path)? {
+            (_, Some(e)) if !e.is_dir => e,
+            _ => return Err("is a directory".into()),
+        };
+        let size = e.size as u64;
+        if off >= size || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = (size - off).min(buf.len() as u64) as usize;
+        if self.chain_cache.as_ref().is_none_or(|(f, _)| *f != e.cluster) {
+            let c = self.chain(e.cluster)?;
+            self.chain_cache = Some((e.cluster, c));
+        }
+        let chain = self.chain_cache.as_ref().unwrap().1.clone();
+        let cb = self.cluster_bytes as u64;
+        let mut done = 0usize;
+        while done < want {
+            let pos = off + done as u64;
+            let i = (pos / cb) as usize;
+            let Some(&c) = chain.get(i) else { return Err("file is truncated (cluster chain too short)".into()) };
+            let mut run = 1;
+            while i + run < chain.len() && chain[i + run] == chain[i] + run as u32 && run < 256 {
+                run += 1;
+            }
+            let n = ((run as u64 * cb - pos % cb) as usize).min(want - done);
+            self.dev.read_at(self.cluster_offset(c) + pos % cb, &mut buf[done..done + n])?;
+            done += n;
+        }
+        Ok(want)
     }
 
     pub fn mkdir(&mut self, path: &str) -> Result<(), String> {

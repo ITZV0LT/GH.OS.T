@@ -39,60 +39,20 @@ pub fn paste(sys: &mut Sys, dir: &str) {
         Clip::Cut(p) => (p, true),
     };
     let paths: Vec<String> = all.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
-    if paths.len() > 1 {
-        let n = transfer(sys, &paths, dir, !cut);
-        if cut {
-            sys.clipboard = None;
-        }
-        if n > 0 && crate::settings::on("notif_files") {
-            sys.notify(if cut { "Moved" } else { "Copied" }, &format!("{n} items"), Level::Success);
-        }
-        return;
-    }
-    let src = all;
-    if !sys.vfs.exists(&src) {
+    if paths.len() == 1 && !sys.vfs.exists(&paths[0]) {
         sys.clipboard = None;
         return sys.notify("Nothing to paste", "The copied item no longer exists.", Level::Warning);
     }
-    let name = unique_name(sys, dir, fs::file_name(&src));
-    let dest = fs::join(dir, &name);
-    if dest.starts_with(&format!("{src}/")) {
-        return sys.notify("Can't paste", "A folder can't be pasted inside itself.", Level::Warning);
-    }
-    let r = if cut { sys.vfs.rename(&src, &dest) } else { sys.vfs.copy(&src, &dest) };
-    match r {
-        Ok(()) => {
-            if cut {
-                sys.clipboard = None;
-            }
-            if crate::settings::on("notif_files") {
-                sys.notify(if cut { "Moved" } else { "Copied" }, &name, Level::Success);
-            }
-        }
-        Err(e) => sys.notify("Paste failed", &e.msg(), Level::Warning),
+    // copied in the background (progress in the Transfers window)
+    if transfer(sys, &paths, dir, !cut) > 0 && cut {
+        sys.clipboard = None;
     }
 }
 
-/// Copy or move `paths` into `dir` (drag and drop, multi-item paste). Returns how many worked.
+/// Copy or move `paths` into `dir` (paste, drag and drop) in the background. Returns how many
+/// items were queued.
 pub fn transfer(sys: &mut Sys, paths: &[String], dir: &str, copy: bool) -> usize {
-    let mut done = 0;
-    for src in paths {
-        if !sys.vfs.exists(src) || fs::parent(src) == fs::normalize(dir) && !copy {
-            continue;
-        }
-        let name = unique_name(sys, dir, fs::file_name(src));
-        let dest = fs::join(dir, &name);
-        if dest == *src || dest.starts_with(&format!("{src}/")) {
-            sys.notify("Can't do that", "A folder can't be put inside itself.", Level::Warning);
-            continue;
-        }
-        let r = if copy { sys.vfs.copy(src, &dest) } else { sys.vfs.rename(src, &dest) };
-        match r {
-            Ok(()) => done += 1,
-            Err(e) => sys.notify(if copy { "Copy failed" } else { "Move failed" }, &format!("{}: {}", fs::file_name(src), e.msg()), Level::Warning),
-        }
-    }
-    done
+    super::transfers::enqueue(sys, paths, dir, copy)
 }
 
 pub fn rename(sys: &mut Sys, from: &str, new_name: &str) {

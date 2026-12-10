@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 use super::fat::ByteIo;
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -77,6 +78,14 @@ pub struct ExFat<D: ByteIo> {
     used: u32,
     /// A write to the device failed during this change: leave VolumeDirty set.
     broken: bool,
+    /// Changes under way (files being written in pieces count until they're closed): the
+    /// volume is clean again only when none are left.
+    changes: u32,
+    /// Files being written in pieces: handle -> (path, clusters, size).
+    pending: BTreeMap<u64, (String, Vec<u32>, u64)>,
+    next_handle: u64,
+    /// The last FAT chain read for a ranged read: (first cluster, chain).
+    chain_cache: Option<(u32, Vec<u32>)>,
 }
 
 fn le16(d: &[u8], o: usize) -> u16 {
@@ -221,6 +230,10 @@ impl<D: ByteIo> ExFat<D> {
             bitmap_dirty: None,
             used: 0,
             broken: false,
+            changes: 0,
+            pending: BTreeMap::new(),
+            next_handle: 1,
+            chain_cache: None,
         };
         if fs.heap_offset + fs.clusters as u64 * fs.cluster_bytes > fs.dev.size() {
             return Err("exFAT volume is larger than its partition".into());
@@ -538,6 +551,10 @@ impl<D: ByteIo> ExFat<D> {
             self.bitmap_clusters = cl;
             self.used = (0..self.clusters).filter(|&i| self.bitmap[(i / 8) as usize] & (1 << (i % 8)) != 0).count() as u32;
         }
+        self.changes += 1;
+        if self.changes > 1 {
+            return Ok(());
+        }
         self.broken = false;
         self.set_flags(self.flags | FLAG_DIRTY)?;
         self.dev.flush()
@@ -550,7 +567,8 @@ impl<D: ByteIo> ExFat<D> {
             let pct = (self.used as u64 * 100 / self.clusters.max(1) as u64) as u8;
             self.put(112, &[pct])?;
             self.dev.flush()?;
-            if !self.broken {
+            self.changes = self.changes.saturating_sub(1);
+            if self.changes == 0 && !self.broken {
                 self.set_flags(self.flags & !FLAG_DIRTY)?;
                 self.dev.flush()?;
             }
@@ -643,6 +661,7 @@ impl<D: ByteIo> ExFat<D> {
     }
 
     fn free(&mut self, cl: &[u32]) {
+        self.chain_cache = None;
         for &c in cl {
             if self.valid_cluster(c) {
                 self.mark(c, false);
@@ -652,6 +671,7 @@ impl<D: ByteIo> ExFat<D> {
 
     /// Write the FAT chain for clusters (consecutive FAT slots in one write).
     fn link(&mut self, cl: &[u32]) -> Result<(), String> {
+        self.chain_cache = None;
         let mut i = 0;
         while i < cl.len() {
             let mut buf = Vec::new();
@@ -884,8 +904,105 @@ impl<D: ByteIo> ExFat<D> {
     // ------------------------------------------------------------ writing: operations
 
     pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        let h = self.create(path, data.len() as u64)?;
+        if let Err(e) = self.write_at(h, 0, data) {
+            self.abort(h);
+            return Err(e);
+        }
+        self.close(h)
+    }
+
+    /// Start writing a file of `size` bytes in pieces (`write_at`, then `close`). Its clusters
+    /// are set aside now; the entry appears (or the old contents go) only at `close`, so the old
+    /// file survives anything that goes wrong before then.
+    pub fn create(&mut self, path: &str, size: u64) -> Result<u64, String> {
         if self.read_only {
             return Err("read-only filesystem".into());
+        }
+        let (parent, name) = split(path)?;
+        Self::check_name(&name)?;
+        let dir = self.dir_of(&parent)?;
+        let (_, raw) = self.dir_raw(dir.r)?;
+        if self.parse(&raw).iter().any(|e| e.is_dir && self.name_eq(&e.name, &name)) {
+            return Err("is a directory".into());
+        }
+        self.begin()?;
+        let n = size.div_ceil(self.cluster_bytes) as usize;
+        let cl = match self.alloc(n) {
+            Ok(cl) => cl,
+            Err(e) => {
+                let _ = self.finish(Ok(()));
+                return Err(e);
+            }
+        };
+        if let Err(e) = (|| {
+            if !Self::is_run(&cl) {
+                self.link(&cl)?;
+            }
+            self.flush_bitmap()
+        })() {
+            self.free(&cl);
+            let _ = self.finish(Ok(()));
+            return Err(e);
+        }
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.pending.insert(h, (path.to_string(), cl, size));
+        Ok(h)
+    }
+
+    /// Write part of a file started with `create`.
+    pub fn write_at(&mut self, h: u64, off: u64, data: &[u8]) -> Result<(), String> {
+        let (_, cl, size) = self.pending.get(&h).ok_or("no such file being written")?;
+        if off + data.len() as u64 > *size {
+            return Err("write past the end of the file".into());
+        }
+        let cl = cl.clone();
+        let cb = self.cluster_bytes;
+        let mut done = 0usize;
+        while done < data.len() {
+            let pos = off + done as u64;
+            let i = (pos / cb) as usize;
+            let mut run = 1;
+            while i + run < cl.len() && cl[i + run] == cl[i] + run as u32 {
+                run += 1;
+            }
+            let n = ((run as u64 * cb - pos % cb) as usize).min(data.len() - done);
+            let at = self.cluster_offset(cl[i]) + pos % cb;
+            self.put(at, &data[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Give up a file started with `create`: its clusters are freed, nothing else changes.
+    pub fn abort(&mut self, h: u64) {
+        if let Some((_, cl, _)) = self.pending.remove(&h) {
+            self.free(&cl);
+            let _ = self.finish(Ok(()));
+        }
+    }
+
+    /// Finish a file started with `create`: its entry set is written (or updated, and the old
+    /// clusters freed).
+    pub fn close(&mut self, h: u64) -> Result<(), String> {
+        let (path, cl, size) = self.pending.remove(&h).ok_or("no such file being written")?;
+        let r = self.close_inner(&path, &cl, size);
+        if r.is_err() {
+            self.free(&cl);
+        }
+        self.finish(r)
+    }
+
+    fn close_inner(&mut self, path: &str, cl: &[u32], size: u64) -> Result<(), String> {
+        // the rest of the last cluster is zeroed
+        let cb = self.cluster_bytes;
+        if let Some(&last) = cl.last() {
+            let used = size - (cl.len() as u64 - 1) * cb;
+            if used < cb {
+                let at = self.cluster_offset(last) + used;
+                self.put(at, &vec![0u8; (cb - used) as usize])?;
+            }
         }
         let (parent, name) = split(path)?;
         let units = Self::check_name(&name)?;
@@ -895,60 +1012,107 @@ impl<D: ByteIo> ExFat<D> {
         if existing.as_ref().is_some_and(|e| e.is_dir) {
             return Err("is a directory".into());
         }
-        // the old clusters, found before any FAT entry changes
-        let old_cl = match &existing {
-            Some(e) => self.chain(e.cluster, Some(e.size), e.contiguous)?,
-            None => Vec::new(),
-        };
-        self.begin()?;
-        let r = (|| {
-            let n = data.len().div_ceil(self.cluster_bytes as usize);
-            // new clusters first, so the old contents survive a failure; if both don't fit,
-            // let the old ones go first
-            let cl = match self.alloc(n) {
-                Ok(cl) => cl,
-                Err(e) => {
-                    if existing.is_none() {
-                        return Err(e);
+        let contiguous = Self::is_run(cl);
+        let first = cl.first().copied().unwrap_or(0);
+        match &existing {
+            Some(e) => {
+                let old_cl = self.chain(e.cluster, Some(e.size), e.contiguous)?;
+                let keep: Vec<u16> = e.name.encode_utf16().collect();
+                let set = self.make_set(&keep, le16(&e.set, 4) | ATTR_ARCHIVE, first, size, contiguous, Some(&e.set), false);
+                let (dcl, draw) = self.dir_raw(dir.r)?;
+                let old_count = e.set.len() / 32;
+                if set.len() / 32 <= old_count {
+                    self.put_set(&dcl, e.slot, &set)?;
+                    let extra = old_count - set.len() / 32;
+                    if extra > 0 {
+                        self.delete_slots(&dcl, e.slot + set.len() / 32, extra, &draw)?;
                     }
-                    self.free(&old_cl);
-                    self.alloc(n)?
-                }
-            };
-            let contiguous = Self::is_run(&cl);
-            if !contiguous {
-                self.link(&cl)?;
-            }
-            self.write_data(&cl, data)?;
-            self.flush_bitmap()?;
-            let first = cl.first().copied().unwrap_or(0);
-            match &existing {
-                Some(e) => {
-                    let keep: Vec<u16> = e.name.encode_utf16().collect();
-                    let set = self.make_set(&keep, le16(&e.set, 4) | ATTR_ARCHIVE, first, data.len() as u64, contiguous, Some(&e.set), false);
-                    let (dcl, draw) = self.dir_raw(dir.r)?;
-                    let old_count = e.set.len() / 32;
-                    if set.len() / 32 <= old_count {
-                        self.put_set(&dcl, e.slot, &set)?;
-                        let extra = old_count - set.len() / 32;
-                        if extra > 0 {
-                            self.delete_slots(&dcl, e.slot + set.len() / 32, extra, &draw)?;
-                        }
-                    } else {
-                        self.delete_slots(&dcl, e.slot, old_count, &draw)?;
-                        self.insert(&mut dir, &set)?;
-                    }
-                    let oc: Vec<u32> = old_cl.iter().copied().filter(|c| !cl.contains(c)).collect();
-                    self.free(&oc);
-                }
-                None => {
-                    let set = self.make_set(&units, ATTR_ARCHIVE, first, data.len() as u64, contiguous, None, false);
+                } else {
+                    self.delete_slots(&dcl, e.slot, old_count, &draw)?;
                     self.insert(&mut dir, &set)?;
                 }
+                let oc: Vec<u32> = old_cl.into_iter().filter(|c| !cl.contains(c)).collect();
+                self.free(&oc);
             }
-            Ok(())
-        })();
-        self.finish(r)
+            None => {
+                let set = self.make_set(&units, ATTR_ARCHIVE, first, size, contiguous, None, false);
+                self.insert(&mut dir, &set)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Change bytes inside a file without moving it (an attached disk image).
+    pub fn write_in_place(&mut self, path: &str, off: u64, data: &[u8]) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let e = match self.lookup(path)? {
+            Some((_, e)) if !e.is_dir => e,
+            _ => return Err("is a directory".into()),
+        };
+        if off + data.len() as u64 > e.valid.min(e.size) {
+            return Err("write past the written part of the file".into());
+        }
+        let cl = self.chain(e.cluster, Some(e.size), e.contiguous)?;
+        let cb = self.cluster_bytes;
+        let mut done = 0usize;
+        while done < data.len() {
+            let pos = off + done as u64;
+            let c = *cl.get((pos / cb) as usize).ok_or("corrupt exFAT: file is shorter than its size")?;
+            let n = ((cb - pos % cb) as usize).min(data.len() - done);
+            let at = self.cluster_offset(c) + pos % cb;
+            self.put(at, &data[done..done + n])?;
+            done += n;
+        }
+        self.dev.flush()
+    }
+
+    /// Read part of a file: up to `buf.len()` bytes from `off` (0 at the end).
+    pub fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let e = match self.lookup(path)? {
+            Some((_, e)) if !e.is_dir => e,
+            _ => return Err("is a directory".into()),
+        };
+        if off >= e.size || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = (e.size - off).min(buf.len() as u64) as usize;
+        let valid = e.valid.min(e.size);
+        let cb = self.cluster_bytes;
+        let cl = if e.contiguous {
+            Vec::new()
+        } else {
+            if self.chain_cache.as_ref().is_none_or(|(f, _)| *f != e.cluster) {
+                let c = self.chain(e.cluster, Some(e.size), false)?;
+                self.chain_cache = Some((e.cluster, c));
+            }
+            self.chain_cache.as_ref().unwrap().1.clone()
+        };
+        let mut done = 0usize;
+        while done < want {
+            let pos = off + done as u64;
+            if pos >= valid {
+                // past ValidDataLength: zeros
+                buf[done..want].fill(0);
+                break;
+            }
+            let i = (pos / cb) as usize;
+            let (c, run) = if e.contiguous {
+                (e.cluster + i as u32, (e.size.div_ceil(cb) as usize).saturating_sub(i))
+            } else {
+                let Some(&c) = cl.get(i) else { return Err("corrupt exFAT: file is shorter than its size".into()) };
+                let mut run = 1;
+                while i + run < cl.len() && cl[i + run] == cl[i] + run as u32 {
+                    run += 1;
+                }
+                (c, run)
+            };
+            let n = ((run as u64 * cb - pos % cb) as usize).min(want - done).min((valid - pos) as usize);
+            self.dev.read_at(self.cluster_offset(c) + pos % cb, &mut buf[done..done + n])?;
+            done += n;
+        }
+        Ok(want)
     }
 
     pub fn mkdir(&mut self, path: &str) -> Result<(), String> {

@@ -272,6 +272,7 @@ fn main() -> Status {
         last_explorer_dir: String::new(),
         pinned: Vec::new(),
         desktop_entries: Vec::new(),
+        transfers: Default::default(),
     };
     let mut desktop = ui::Desktop::new(fb, sys);
     desktop.offer_volumes(new_volumes, true);

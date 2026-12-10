@@ -49,6 +49,59 @@ pub trait Fs: Send {
     fn writable(&self) -> bool {
         false
     }
+    /// Read part of a file: up to `buf.len()` bytes from `off` (0 at the end).
+    fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let d = self.read(path)?;
+        let s = (off as usize).min(d.len());
+        let n = (d.len() - s).min(buf.len());
+        buf[..n].copy_from_slice(&d[s..s + n]);
+        Ok(n)
+    }
+    /// Files can be written in pieces.
+    fn streams(&self) -> bool {
+        false
+    }
+    fn create(&mut self, _path: &str, _size: u64) -> Result<u64, String> {
+        Err("read-only filesystem".into())
+    }
+    fn write_at(&mut self, _h: u64, _off: u64, _data: &[u8]) -> Result<(), String> {
+        Err("read-only filesystem".into())
+    }
+    fn close(&mut self, _h: u64) -> Result<(), String> {
+        Err("read-only filesystem".into())
+    }
+    fn abort(&mut self, _h: u64) {}
+    /// Change bytes inside an existing file without moving it (attached disk images).
+    fn write_in_place(&mut self, _path: &str, _off: u64, _data: &[u8]) -> Result<(), String> {
+        Err("read-only filesystem".into())
+    }
+}
+
+/// The streaming calls of a driver that has them.
+macro_rules! streams {
+    ($t:ty) => {
+        fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+            <$t>::read_at(self, path, off, buf)
+        }
+        fn streams(&self) -> bool {
+            true
+        }
+        fn create(&mut self, path: &str, size: u64) -> Result<u64, String> {
+            <$t>::create(self, path, size)
+        }
+        fn write_at(&mut self, h: u64, off: u64, data: &[u8]) -> Result<(), String> {
+            <$t>::write_at(self, h, off, data)
+        }
+        fn close(&mut self, h: u64) -> Result<(), String> {
+            <$t>::close(self, h)
+        }
+        fn abort(&mut self, h: u64) {
+            <$t>::abort(self, h)
+        }
+        fn write_in_place(&mut self, path: &str, off: u64, data: &[u8]) -> Result<(), String> {
+            <$t>::write_in_place(self, path, off, data)
+        }
+    };
 }
 
 pub struct Driver(pub Box<dyn Fs>);
@@ -113,6 +166,7 @@ impl Fs for FatFs<PartIo> {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
         FatFs::rename(self, from, to)
     }
+    streams!(FatFs<PartIo>);
     fn can_write(&self) -> bool {
         true
     }
@@ -156,6 +210,7 @@ impl Fs for ExFat<PartIo> {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
         ExFat::rename(self, from, to)
     }
+    streams!(ExFat<PartIo>);
     fn can_write(&self) -> bool {
         true
     }
@@ -202,6 +257,7 @@ impl Fs for Ext4<PartIo> {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
         Ext4::rename(self, from, to)
     }
+    streams!(Ext4<PartIo>);
     fn can_write(&self) -> bool {
         true
     }
@@ -248,6 +304,7 @@ impl Fs for Ntfs<PartIo> {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
         Ntfs::rename(self, from, to)
     }
+    streams!(Ntfs<PartIo>);
     fn can_write(&self) -> bool {
         true
     }
@@ -294,6 +351,7 @@ impl Fs for HfsPlus<PartIo> {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
         HfsPlus::rename(self, from, to)
     }
+    streams!(HfsPlus<PartIo>);
     fn can_write(&self) -> bool {
         true
     }
@@ -327,6 +385,9 @@ impl Fs for Apfs<PartIo> {
     }
     fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
         Apfs::read_head(self, path, max)
+    }
+    fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        Apfs::read_at(self, path, off, buf)
     }
 }
 
@@ -441,5 +502,28 @@ impl FileSystem for DiskMount {
     fn rename(&mut self, from: &str, to: &str) -> FsResult<()> {
         let (a, b) = (self.p(from), self.p(to));
         self.fs.lock().fs().rename(&a, &b).map_err(err)
+    }
+    fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> FsResult<usize> {
+        let p = self.p(path);
+        self.fs.lock().fs().read_at(&p, off, buf).map_err(err)
+    }
+    fn streams(&self) -> bool {
+        self.fs.lock().fs().streams()
+    }
+    fn create(&mut self, path: &str, size: u64) -> FsResult<u64> {
+        let p = self.p(path);
+        self.fs.lock().fs().create(&p, size).map_err(err)
+    }
+    fn write_at(&mut self, h: u64, off: u64, data: &[u8]) -> FsResult<()> {
+        self.fs.lock().fs().write_at(h, off, data).map_err(err)
+    }
+    fn close(&mut self, h: u64) -> FsResult<()> {
+        self.fs.lock().fs().close(h).map_err(err)
+    }
+    fn abort(&mut self, h: u64) {
+        self.fs.lock().fs().abort(h)
+    }
+    fn shared(&self) -> Option<(Shared, String)> {
+        Some((self.fs.clone(), self.prefix.clone()))
     }
 }

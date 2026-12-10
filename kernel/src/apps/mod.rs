@@ -15,6 +15,7 @@ pub mod run;
 pub mod settings_app;
 pub mod taskmgr;
 pub mod terminal;
+pub mod transfers;
 pub mod watchdog_app;
 
 use crate::drivers::Registry;
@@ -46,6 +47,8 @@ pub enum AppId {
     Music,
     Recorder,
     DeviceManager,
+    /// Copy and move progress.
+    Transfers,
 }
 
 pub const ALL_APPS: &[AppId] = &[
@@ -83,6 +86,7 @@ impl AppId {
             AppId::Music => "music",
             AppId::Recorder => "recorder",
             AppId::DeviceManager => "devmgr",
+            AppId::Transfers => "transfers",
         }
     }
     pub fn from_key(k: &str) -> Option<AppId> {
@@ -105,6 +109,7 @@ impl AppId {
             AppId::Music => "Music",
             AppId::Recorder => "Sound Recorder",
             AppId::DeviceManager => "Device Manager",
+            AppId::Transfers => "Transfers",
         }
     }
     pub fn icon(self) -> Icon {
@@ -124,6 +129,7 @@ impl AppId {
             AppId::Music => Icon::Music,
             AppId::Recorder => Icon::Mic,
             AppId::DeviceManager => Icon::Chip,
+            AppId::Transfers => Icon::Forward,
         }
     }
     pub fn keywords(self) -> &'static str {
@@ -143,6 +149,7 @@ impl AppId {
             AppId::Music => "music songs mp3 flac audio player",
             AppId::Recorder => "sound recorder microphone voice memo record",
             AppId::DeviceManager => "device manager hardware ids pci usb vendor drivers serial number devmgmt system information",
+            AppId::Transfers => "copy move transfer progress",
         }
     }
 }
@@ -170,6 +177,7 @@ pub fn create(id: AppId, arg: Option<String>, sys: &mut Sys) -> Box<dyn App> {
         AppId::Music => Box::new(music::Music::new(arg, sys)),
         AppId::Recorder => Box::new(recorder::Recorder::new(sys)),
         AppId::DeviceManager => Box::new(devmgr::DeviceManager::new()),
+        AppId::Transfers => Box::new(transfers::TransfersApp::new()),
     }
 }
 
@@ -197,6 +205,12 @@ pub enum Action {
     Prompt { title: String, body: String, buttons: Vec<(String, Action)> },
     Shutdown,
     Reboot,
+    /// Shut down (true) or restart now, cancelling any copy still running.
+    PowerNow(bool),
+    /// Attach a disk image file as a drive.
+    AttachImage(String),
+    /// Detach an attached disk image (by disk id).
+    DetachImage(u32),
     /// Join a Wi-Fi network (empty password = use the saved one / open network).
     WifiConnect { ssid: String, password: String },
     WifiDisconnect,
@@ -325,6 +339,8 @@ pub struct Sys {
     pub pinned: Vec<AppId>,
     /// Desktop entries that aren't files: "pc", "home", "app:<key>".
     pub desktop_entries: Vec<String>,
+    /// Copies and moves under way.
+    pub transfers: transfers::Transfers,
 }
 
 impl Sys {
@@ -355,7 +371,9 @@ impl Sys {
             }
             return;
         }
-        let data = match self.vfs.read(path) {
+        // big files are identified (and scanned) from their start, not read whole
+        let big = self.vfs.stat(path).map(|e| e.size > 64 << 20).unwrap_or(false);
+        let data = match if big { self.vfs.read_head(path, 1 << 20) } else { self.vfs.read(path) } {
             Ok(d) => d,
             Err(e) => return self.notify("Can't open file", &e.msg(), Level::Warning),
         };
@@ -380,6 +398,11 @@ impl Sys {
             Category::Image if imageview::supported(&data) => AppId::ImageViewer,
             Category::Audio if music::is_audio(path) => AppId::Music,
             Category::Archive if archive::supported(&data) => AppId::ArchiveManager,
+            // disk images open as drives, as Windows does with an ISO
+            Category::DiskImage | Category::Filesystem => {
+                self.actions.push(Action::AttachImage(path.into()));
+                return;
+            }
             Category::Executable => {
                 return self.notify(
                     "Programs can't run yet",

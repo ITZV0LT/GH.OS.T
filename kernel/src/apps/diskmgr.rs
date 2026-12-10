@@ -16,7 +16,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 const T_RESCAN: u32 = 1;
+const T_DETACH: u32 = 100; // + disk id
+const T_IMAGE: u32 = 500; // + image index
 const T_BTN: u32 = 1000; // + volume index * 4 + button
+
+type Found = Vec<(String, Vec<crate::partition::Partition>, &'static str)>;
 
 pub struct DiskManager {
     hits: Hits,
@@ -24,11 +28,14 @@ pub struct DiskManager {
     scroll: i32,
     /// Volume ids in display order, for mapping button tags.
     ids: Vec<String>,
+    /// Disk images in the home folder, found again only when files change.
+    images: Found,
+    images_at: Option<u64>,
 }
 
 impl DiskManager {
     pub fn new() -> Self {
-        DiskManager { hits: Hits::default(), hover: None, scroll: 0, ids: Vec::new() }
+        DiskManager { hits: Hits::default(), hover: None, scroll: 0, ids: Vec::new(), images: Vec::new(), images_at: None }
     }
 }
 
@@ -43,12 +50,13 @@ fn find_images(sys: &Sys) -> Vec<(String, Vec<crate::partition::Partition>, &'st
                 stack.push(p);
                 continue;
             }
-            if e.size > 64 * 1024 * 1024 {
+            if !matches!(fs::extension(&p).as_deref(), Some("img" | "iso" | "vhd" | "vhdx" | "dmg" | "raw" | "bin" | "dd")) && e.size > 64 << 20 {
                 continue;
             }
-            if let Ok(data) = sys.vfs.read(&p) {
+            if let Ok(data) = sys.vfs.read_head(&p, 1 << 20) {
                 let t = magic::identify(&data);
-                if matches!(t.category, magic::Category::DiskImage | magic::Category::Filesystem) {
+                let dmg_or_vhd = matches!(fs::extension(&p).as_deref(), Some("dmg" | "vhd"));
+                if matches!(t.category, magic::Category::DiskImage | magic::Category::Filesystem) || dmg_or_vhd {
                     let (scheme, parts) = crate::partition::parse(&data);
                     out.push((p, parts, scheme));
                 }
@@ -90,7 +98,14 @@ impl App for DiskManager {
                 _ => Icon::Disk,
             };
             icons::draw(cv, icon, Rect::new(x, y, 30, 30), th.accent);
-            font::draw_fit(cv, x + 42, y, &d.model, th.text, Style::Bold, w - 42);
+            let mut name_w = w - 42;
+            if d.bus == Bus::Image {
+                let b = Rect::new(x + w - 96, y, 96, 32);
+                self.hits.add(b, T_DETACH + d.id);
+                widgets::button(cv, th, b, "Detach", false, self.hover == Some(T_DETACH + d.id));
+                name_w -= 110;
+            }
+            font::draw_fit(cv, x + 42, y, &d.model, th.text, Style::Bold, name_w);
             let sub = format!("disk{}  ·  {}  ·  {}  ·  {}  ·  {} B sectors", d.id, d.bus.name(), fs::human_size(d.bytes), d.scheme, d.sector_size);
             font::draw_fit(cv, x + 42, y + 20, &sub, th.dim, Style::Body, w - 42);
             y += 48;
@@ -160,14 +175,25 @@ impl App for DiskManager {
             y += 16;
         }
 
-        let images = find_images(sys);
+        if self.images_at != Some(sys.vfs.version) {
+            self.images = find_images(sys);
+            self.images_at = Some(sys.vfs.version);
+        }
+        let images = self.images.clone();
         if !images.is_empty() {
             font::draw(cv, x, y, "Disk images in your files", th.text, Style::Title);
             y += 36;
         }
-        for (path, parts, scheme) in images {
-            font::draw_fit(cv, x, y, &format!("{}  -  {}", fs::file_name(&path), scheme), th.text, Style::Bold, w);
-            y += 26;
+        for (ii, (path, parts, scheme)) in images.into_iter().enumerate() {
+            let attached = crate::storage::image::attached_id(&path).is_some();
+            let label = if attached { "Attached" } else { "Attach" };
+            let b = Rect::new(x + w - 96, y - 4, 96, 30);
+            if !attached {
+                self.hits.add(b, T_IMAGE + ii as u32);
+            }
+            widgets::button(cv, th, b, label, !attached, self.hover == Some(T_IMAGE + ii as u32));
+            font::draw_fit(cv, x, y, &format!("{}  -  {}", fs::file_name(&path), scheme), th.text, Style::Bold, w - 110);
+            y += 30;
             let bar = Rect::new(x, y, w, 26);
             cv.round_rect(bar, 6, th.bg, 255);
             let total = parts.iter().map(|p| p.byte_start() + p.byte_len()).max().unwrap_or(1).max(1);
@@ -205,7 +231,16 @@ impl App for DiskManager {
             }
             Mouse::Down { x, y, .. } => {
                 match self.hits.at(x, y).map(|(t, _)| t) {
-                    Some(T_RESCAN) => volumes::mark_dirty(),
+                    Some(T_RESCAN) => {
+                        volumes::mark_dirty();
+                        self.images_at = None;
+                    }
+                    Some(t) if (T_IMAGE..T_BTN).contains(&t) => {
+                        if let Some((p, _, _)) = self.images.get((t - T_IMAGE) as usize) {
+                            sys.actions.push(Action::AttachImage(p.clone()));
+                        }
+                    }
+                    Some(t) if (T_DETACH..T_IMAGE).contains(&t) => sys.actions.push(Action::DetachImage(t - T_DETACH)),
                     Some(t) if t >= T_BTN => {
                         let vi = ((t - T_BTN) / 4) as usize;
                         let code = (t - T_BTN) % 4;

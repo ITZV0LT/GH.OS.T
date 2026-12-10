@@ -1,6 +1,7 @@
 //! Block storage: the device interface drivers implement, the disk registry, and byte-level
 //! partition access with a sector cache.
 
+pub mod image;
 pub mod volumes;
 
 use crate::fs::fat::ByteIo;
@@ -20,6 +21,8 @@ pub enum Bus {
     Virtio,
     /// SD card or eMMC.
     Sd,
+    /// A disk image file attached as a drive.
+    Image,
 }
 
 impl Bus {
@@ -30,6 +33,7 @@ impl Bus {
             Bus::Usb => "USB",
             Bus::Virtio => "Virtio",
             Bus::Sd => "SD",
+            Bus::Image => "Disk image",
         }
     }
 }

@@ -68,12 +68,14 @@ compare() { # what fstest sees vs what Linux sees
 mount_ro() {
   case $FS in
     ntfs) ntfs-3g -o ro "$IMG" /tmp/ghost-mnt ;;
+    fat) mount -o loop,ro,utf8 "$IMG" /tmp/ghost-mnt ;;
     *) mount -o loop,ro "$IMG" /tmp/ghost-mnt ;;
   esac
 }
 mount_rw() {
   case $FS in
     ntfs) ntfs-3g "$IMG" /tmp/ghost-mnt ;;
+    fat) mount -o loop,utf8 "$IMG" /tmp/ghost-mnt ;;
     *) mount -o loop "$IMG" /tmp/ghost-mnt ;;
   esac
 }
@@ -81,6 +83,7 @@ mount_rw() {
 fsck_img() {
   case $FS in
     exfat) fsck.exfat -n "$IMG" ;;
+    fat) fsck.fat -n "$IMG" ;;
     ext4) e2fsck -fn "$IMG" ;;
     ntfs) ntfsfix -n "$IMG" ;;
     hfsplus) fsck.hfsplus -fn "$IMG" ;;
@@ -93,6 +96,7 @@ rm -f "$IMG"
 truncate -s 96M "$IMG"
 case $FS in
   exfat) mkfs.exfat ${MKFS_OPTS:-} -L GHOSTX "$IMG" > /dev/null ;;
+  fat) mkfs.vfat -F 32 ${MKFS_OPTS:-} -n GHOSTFAT "$IMG" > /dev/null ;;
   ext4) mkfs.ext4 -q -F ${MKFS_OPTS:-} -L ghost-ext4 "$IMG" ;;
   ntfs) mkntfs -q -F -f -L GHOSTN "$IMG" > /dev/null ;;
   hfsplus) mkfs.hfsplus -v GhostHFS "$IMG" > /dev/null ;;

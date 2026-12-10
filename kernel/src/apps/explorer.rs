@@ -556,6 +556,12 @@ impl Explorer {
             if rw.category == Category::Image {
                 v.push(MenuItem::new("Set as desktop background", Action::SetWallpaper(p.clone())).icon(Icon::Image));
             }
+            if matches!(rw.category, Category::DiskImage | Category::Filesystem) {
+                match crate::storage::image::attached_id(&p) {
+                    Some(id) => v.push(MenuItem::new("Detach drive", Action::DetachImage(id)).icon(Icon::Disk)),
+                    None => v.push(MenuItem::new("Attach as a drive", Action::AttachImage(p.clone())).icon(Icon::Disk)),
+                }
+            }
         }
         v.push(MenuItem::sep());
         v.push(MenuItem::new("Cut", Action::Clipboard(all.join("\n"), true)).hint("Ctrl+X").enabled(!ro));

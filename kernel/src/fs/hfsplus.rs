@@ -328,6 +328,11 @@ pub struct HfsPlus<D: ByteIo> {
     // writing
     chunks: BTreeMap<u64, (Vec<u8>, bool)>,
     broken: bool,
+    /// Changes under way (files being written in pieces count until closed).
+    changes: u32,
+    /// Files being written in pieces: handle -> (path, block runs, size).
+    pending: BTreeMap<u64, (String, Vec<(u32, u32)>, u64)>,
+    next_handle: u64,
 }
 
 const CHUNK: u64 = 64 * 1024;
@@ -362,6 +367,9 @@ impl<D: ByteIo> HfsPlus<D> {
             private_dir: None,
             chunks: BTreeMap::new(),
             broken: false,
+            changes: 0,
+            pending: BTreeMap::new(),
+            next_handle: 1,
             vh,
         };
         fs.extents = fs.load_tree(Kind::Extents, EXTENTS_FILE, 192)?;
@@ -889,6 +897,10 @@ impl<D: ByteIo> HfsPlus<D> {
         if self.read_only {
             return Err("read-only filesystem".into());
         }
+        self.changes += 1;
+        if self.changes > 1 {
+            return Ok(());
+        }
         self.broken = false;
         let a = be32(&self.vh, 4);
         put32(&mut self.vh, 4, (a & !VOL_UNMOUNTED) | VOL_INCONSISTENT);
@@ -916,7 +928,8 @@ impl<D: ByteIo> HfsPlus<D> {
             put32(&mut self.vh, 68, wc.wrapping_add(1));
             self.write_vh()?;
             self.dev.flush()?;
-            if !self.broken {
+            self.changes = self.changes.saturating_sub(1);
+            if self.changes == 0 && !self.broken {
                 let a = be32(&self.vh, 4);
                 put32(&mut self.vh, 4, (a | VOL_UNMOUNTED) & !VOL_INCONSISTENT);
                 self.write_vh()?;
@@ -1492,24 +1505,11 @@ impl<D: ByteIo> HfsPlus<D> {
         r
     }
 
-    /// Store data in newly allocated blocks; returns the fork (extents past the eighth go to
-    /// the extents-overflow file).
-    fn store(&mut self, cnid: u32, data: &[u8]) -> Result<Fork, String> {
-        let n = (data.len() as u64).div_ceil(self.bs);
-        let pieces = self.alloc(n, None)?;
-        let mut pos = 0usize;
-        for &(s, l) in &pieces {
-            let len = (l as u64 * self.bs) as usize;
-            let end = (pos + len).min(data.len());
-            if end > pos {
-                self.put(s as u64 * self.bs, &data[pos..end])?;
-            }
-            if pos + len > end {
-                self.put(s as u64 * self.bs + (end.max(pos) - pos) as u64, &vec![0u8; pos + len - end.max(pos)])?;
-            }
-            pos += len;
-        }
-        let fork = Fork { size: data.len() as u64, clump: 0, blocks: n as u32, ext: pieces.clone() };
+    /// The fork for blocks already written (extents past the eighth go to the extents-overflow
+    /// file).
+    fn fork_from(&mut self, cnid: u32, pieces: &[(u32, u32)], size: u64) -> Result<Fork, String> {
+        let blocks: u32 = pieces.iter().map(|e| e.1).sum();
+        let fork = Fork { size, clump: 0, blocks, ext: pieces.to_vec() };
         if pieces.len() > 8 {
             let mut start: u32 = pieces[..8].iter().map(|e| e.1).sum();
             let mut et = self.extents.clone();
@@ -1521,10 +1521,7 @@ impl<D: ByteIo> HfsPlus<D> {
                     put32(&mut d, i * 8 + 4, l);
                 }
                 rec.extend(d);
-                if let Err(e) = self.insert(&mut et, rec) {
-                    self.free_ext(&pieces)?;
-                    return Err(e);
-                }
+                self.insert(&mut et, rec)?;
                 start += group.iter().map(|e| e.1).sum::<u32>();
             }
         }
@@ -1590,9 +1587,16 @@ impl<D: ByteIo> HfsPlus<D> {
     }
 
     pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
-        if self.read_only {
-            return Err("read-only filesystem".into());
+        let h = self.create(path, data.len() as u64)?;
+        if let Err(e) = self.write_at(h, 0, data) {
+            self.abort(h);
+            return Err(e);
         }
+        self.close(h)
+    }
+
+    /// The folder, its record, the name and any existing file for a path being written.
+    fn write_target(&mut self, path: &str) -> Result<(u32, Vec<u8>, Vec<u16>, Option<Vec<u8>>), String> {
         let (dir, prec, name) = self.parent_and_name(path)?;
         let units = Self::check_name(&name)?;
         let cat = self.cat();
@@ -1606,65 +1610,179 @@ impl<D: ByteIo> HfsPlus<D> {
                 return Err("GH.OS.T can't overwrite hard-linked or macOS-compressed files yet".into());
             }
         }
+        Ok((dir, prec, units, existing))
+    }
+
+    /// Start writing a file of `size` bytes in pieces (`write_at`, then `close`). Its blocks are
+    /// set aside now; the file appears (or the old contents go) only at `close`.
+    pub fn create(&mut self, path: &str, size: u64) -> Result<u64, String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        if size > u32::MAX as u64 * self.bs {
+            return Err("file too large".into());
+        }
+        self.write_target(path)?;
         self.begin()?;
-        let r = (|| {
-            match existing {
-                Some(r) => {
-                    let mut r = r;
-                    let kl = 2 + be16(&r, 0) as usize;
-                    let cnid = be32(&r, kl + 8);
-                    let old = r[kl + 88..kl + 168].to_vec();
-                    // the old fork's overflow records make way for the new fork's
-                    let old_fork = self.full_fork(&old, cnid, 0)?;
-                    if old_fork.ext.len() > 8 {
-                        let et = self.extents.clone();
-                        let recs = self.scan(&et, &ext_key(0, cnid, 0), |k| be32(k, 4) == cnid && k[2] == 0)?;
-                        let mut et = self.extents.clone();
-                        for x in recs {
-                            self.delete(&mut et, key_of(&x))?;
-                        }
-                    }
-                    let fork = self.store(cnid, data)?;
-                    let now = self.now_mac();
-                    {
-                        let d = &mut r[kl..];
-                        put_fork(&mut d[88..168], &fork);
-                        put32(d, 16, now);
-                        put32(d, 20, now);
-                    }
-                    let mut cat = self.cat();
-                    self.update(&mut cat, r)?;
-                    self.free_ext(&old_fork.ext)
-                }
-                None => {
-                    let cnid = self.new_cnid()?;
-                    let fork = self.store(cnid, data)?;
-                    let now = self.now_mac();
-                    let mut d = vec![0u8; 248];
-                    put16(&mut d, 0, REC_FILE);
-                    put16(&mut d, 2, THREAD_EXISTS);
-                    put32(&mut d, 8, cnid);
-                    for o in [12, 16, 20, 24] {
-                        put32(&mut d, o, now);
-                    }
-                    // owner and group from the folder, mode rw-r--r--
-                    let pd = data_of(&prec);
-                    d[32..40].copy_from_slice(&pd[32..40]);
-                    put16(&mut d, 42, 0o100644);
-                    put_fork(&mut d[88..168], &fork);
-                    let mut rec = cat_key(dir, &units);
-                    rec.extend(d);
-                    let mut cat = self.cat();
-                    self.insert(&mut cat, rec)?;
-                    let mut cat = self.cat();
-                    self.insert(&mut cat, Self::thread_rec(REC_FILE_THREAD, cnid, dir, &units))?;
-                    self.bump_folder(dir, 1, 0)?;
-                    self.vh_add(32, 1);
-                    Ok(())
-                }
+        let pieces = match self.alloc(size.div_ceil(self.bs), None) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = self.finish(Ok(()));
+                return Err(e);
             }
-        })();
+        };
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.pending.insert(h, (path.to_string(), pieces, size));
+        Ok(h)
+    }
+
+    /// Write part of a file started with `create`.
+    pub fn write_at(&mut self, h: u64, off: u64, data: &[u8]) -> Result<(), String> {
+        let (_, pieces, size) = self.pending.get(&h).ok_or("no such file being written")?;
+        if off + data.len() as u64 > *size {
+            return Err("write past the end of the file".into());
+        }
+        let f = Fork { size: *size, clump: 0, blocks: 0, ext: pieces.clone() };
+        self.write_fork(&f, off, data)
+    }
+
+    /// Give up a file started with `create`: its blocks are freed, nothing else changes.
+    pub fn abort(&mut self, h: u64) {
+        if let Some((_, pieces, _)) = self.pending.remove(&h) {
+            let _ = self.free_ext(&pieces);
+            let _ = self.finish(Ok(()));
+        }
+    }
+
+    /// Finish a file started with `create`: its catalog records are written (or the old file
+    /// gets the new blocks, and its old ones are freed).
+    pub fn close(&mut self, h: u64) -> Result<(), String> {
+        let (path, pieces, size) = self.pending.remove(&h).ok_or("no such file being written")?;
+        let mut taken = false;
+        let r = self.close_inner(&path, &pieces, size, &mut taken);
+        if r.is_err() && !taken {
+            let _ = self.free_ext(&pieces);
+        }
         self.finish(r)
+    }
+
+    fn close_inner(&mut self, path: &str, pieces: &[(u32, u32)], size: u64, taken: &mut bool) -> Result<(), String> {
+        // the rest of the last block is zeroed
+        let alloc: u64 = pieces.iter().map(|e| e.1 as u64).sum::<u64>() * self.bs;
+        if alloc > size {
+            let f = Fork { size: alloc, clump: 0, blocks: 0, ext: pieces.to_vec() };
+            self.write_fork(&f, size, &vec![0u8; (alloc - size) as usize])?;
+        }
+        let (dir, prec, units, existing) = self.write_target(path)?;
+        match existing {
+            Some(r) => {
+                let mut r = r;
+                let kl = 2 + be16(&r, 0) as usize;
+                let cnid = be32(&r, kl + 8);
+                let old = r[kl + 88..kl + 168].to_vec();
+                // the old fork's overflow records make way for the new fork's
+                let old_fork = self.full_fork(&old, cnid, 0)?;
+                if old_fork.ext.len() > 8 {
+                    let et = self.extents.clone();
+                    let recs = self.scan(&et, &ext_key(0, cnid, 0), |k| be32(k, 4) == cnid && k[2] == 0)?;
+                    let mut et = self.extents.clone();
+                    for x in recs {
+                        self.delete(&mut et, key_of(&x))?;
+                    }
+                }
+                let fork = self.fork_from(cnid, pieces, size)?;
+                let now = self.now_mac();
+                {
+                    let d = &mut r[kl..];
+                    put_fork(&mut d[88..168], &fork);
+                    put32(d, 16, now);
+                    put32(d, 20, now);
+                }
+                let mut cat = self.cat();
+                self.update(&mut cat, r)?;
+                *taken = true;
+                self.free_ext(&old_fork.ext)
+            }
+            None => {
+                let cnid = self.new_cnid()?;
+                let fork = self.fork_from(cnid, pieces, size)?;
+                let now = self.now_mac();
+                let mut d = vec![0u8; 248];
+                put16(&mut d, 0, REC_FILE);
+                put16(&mut d, 2, THREAD_EXISTS);
+                put32(&mut d, 8, cnid);
+                for o in [12, 16, 20, 24] {
+                    put32(&mut d, o, now);
+                }
+                // owner and group from the folder, mode rw-r--r--
+                let pd = data_of(&prec);
+                d[32..40].copy_from_slice(&pd[32..40]);
+                put16(&mut d, 42, 0o100644);
+                put_fork(&mut d[88..168], &fork);
+                let mut rec = cat_key(dir, &units);
+                rec.extend(d);
+                let mut cat = self.cat();
+                self.insert(&mut cat, rec)?;
+                *taken = true;
+                let mut cat = self.cat();
+                self.insert(&mut cat, Self::thread_rec(REC_FILE_THREAD, cnid, dir, &units))?;
+                self.bump_folder(dir, 1, 0)?;
+                self.vh_add(32, 1);
+                Ok(())
+            }
+        }
+    }
+
+    /// Change bytes inside a file without moving it (an attached disk image).
+    pub fn write_in_place(&mut self, path: &str, off: u64, data: &[u8]) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let (_, rec) = self.lookup(path)?;
+        let r = rec.ok_or("is a directory")?;
+        let d = data_of(&r).to_vec();
+        if be16(&d, 0) != REC_FILE || be32(&d, 48) == 0x686C_6E6B || d[41] & 0x20 != 0 {
+            return Err("GH.OS.T can't change this file in place".into());
+        }
+        let fork = self.full_fork(&d[88..168], be32(&d, 8), 0)?;
+        if off + data.len() as u64 > fork.size {
+            return Err("write past the end of the file".into());
+        }
+        self.write_fork(&fork, off, data)?;
+        self.dev.flush()
+    }
+
+    /// Read part of a file: up to `buf.len()` bytes from `off` (0 at the end).
+    pub fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let (_, rec) = self.lookup(path)?;
+        let r = rec.ok_or("is a directory")?;
+        let d = data_of(&r).to_vec();
+        if be16(&d, 0) != REC_FILE {
+            return Err("is a directory".into());
+        }
+        let (d, cnid) = match self.link_target(&d) {
+            Some((t, _)) => {
+                let c = be32(&t, 8);
+                (t, c)
+            }
+            None => (d.clone(), be32(&d, 8)),
+        };
+        if d[41] & 0x20 != 0 {
+            // compressed: decompressed whole, then the range
+            let all = self.decmpfs(cnid, off + buf.len() as u64)?;
+            let s = (off as usize).min(all.len());
+            let n = (all.len() - s).min(buf.len());
+            buf[..n].copy_from_slice(&all[s..s + n]);
+            return Ok(n);
+        }
+        let fork = self.full_fork(&d[88..168], cnid, 0)?;
+        if off >= fork.size || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = (fork.size - off).min(buf.len() as u64) as usize;
+        self.read_fork(&fork, off, &mut buf[..want])?;
+        Ok(want)
     }
 
     pub fn mkdir(&mut self, path: &str) -> Result<(), String> {

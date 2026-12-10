@@ -233,6 +233,13 @@ pub struct Ext4<D: ByteIo> {
     refusal: Option<String>,
     pub read_only: bool,
     broken: bool,
+    /// Changes under way (files being written in pieces count until closed).
+    changes: u32,
+    /// Files being written in pieces: handle -> (path, block runs, size).
+    pending: BTreeMap<u64, (String, Vec<(u64, u64)>, u64)>,
+    next_handle: u64,
+    /// The last file mapped for ranged reads: (inode, generation, extents).
+    map_cache: Option<(u32, u32, Vec<(u64, u64, u64)>)>,
 }
 
 fn split(path: &str) -> Result<(String, String), String> {
@@ -313,6 +320,10 @@ impl<D: ByteIo> Ext4<D> {
             refusal: None,
             read_only: true,
             broken: false,
+            changes: 0,
+            pending: BTreeMap::new(),
+            next_handle: 1,
+            map_cache: None,
             sb,
         };
         // every group descriptor, kept in memory
@@ -850,6 +861,11 @@ impl<D: ByteIo> Ext4<D> {
         if self.read_only {
             return Err("read-only filesystem".into());
         }
+        self.map_cache = None;
+        self.changes += 1;
+        if self.changes > 1 {
+            return Ok(());
+        }
         self.broken = false;
         self.free_blocks = (0..self.groups).map(|g| self.gd_get(g, 0x0C, 0x2C, 2)).sum();
         self.free_inodes = (0..self.groups).map(|g| self.gd_get(g, 0x0E, 0x2E, 2)).sum();
@@ -888,7 +904,8 @@ impl<D: ByteIo> Ext4<D> {
                 self.put(off, &d)?;
             }
             self.dev.flush()?;
-            if !self.broken {
+            self.changes = self.changes.saturating_sub(1);
+            if self.changes == 0 && !self.broken {
                 let st = le16(&self.sb, 58);
                 put16(&mut self.sb, 58, st | 1);
             }
@@ -1546,13 +1563,20 @@ impl<D: ByteIo> Ext4<D> {
     // ------------------------------------------------------------ writing: operations
 
     pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
-        if self.read_only {
-            return Err("read-only filesystem".into());
+        let h = self.create(path, data.len() as u64)?;
+        if let Err(e) = self.write_at(h, 0, data) {
+            self.abort(h);
+            return Err(e);
         }
+        self.close(h)
+    }
+
+    /// The parent folder (inode number and inode) and existing file for a path being written.
+    fn write_target(&mut self, path: &str) -> Result<(u32, Inode, String, Option<Inode>), String> {
         let (parent, name) = split(path)?;
         Self::check_name(&name)?;
         let pino = self.lookup(&parent)?;
-        let mut pdir = self.inode(pino)?;
+        let pdir = self.inode(pino)?;
         if !pdir.is_dir() {
             return Err("not a directory".into());
         }
@@ -1567,57 +1591,219 @@ impl<D: ByteIo> Ext4<D> {
         if old.as_ref().is_some_and(|o| o.mode() & 0xF000 != S_IFREG) {
             return Err("only regular files can be overwritten".into());
         }
+        Ok((pino, pdir, name, old))
+    }
+
+    /// Start writing a file of `size` bytes in pieces (`write_at`, then `close`). Its blocks are
+    /// set aside now; the file appears (or the old contents go) only at `close`.
+    pub fn create(&mut self, path: &str, size: u64) -> Result<u64, String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let (pino, _, _, _) = self.write_target(path)?;
         self.begin()?;
-        let r = (|| {
-            let n = (data.len() as u64).div_ceil(self.bs);
-            let goal = (pino - 1) / self.ipg;
-            let runs = self.alloc_blocks(n, goal)?;
-            let blocks: Vec<u64> = runs.iter().flat_map(|&(s, l)| s..s + l).collect();
-            let exts = Self::runs_to_extents(&runs, 0);
-            // on failure, give back what this write took
-            let step = (|| {
-                self.write_runs(&runs, data)?;
-                match &old {
-                    Some(f) => {
-                        let mut f = f.clone();
-                        let (od, om) = self.file_blocks(&f)?;
-                        self.set_extents(&mut f, &exts, goal)?;
-                        f.set_size(data.len() as u64);
-                        f.touch((self.now)());
-                        self.put_inode(&mut f)?;
-                        self.free_blocks_list(&od)?;
-                        self.free_blocks_list(&om)?;
-                        Ok(None)
-                    }
-                    None => {
-                        let mut f = self.new_inode(S_IFREG | 0o644, &pdir, false)?;
-                        f.set_links(1);
-                        if let Err(e) = self.set_extents(&mut f, &exts, goal) {
-                            self.free_inode(f.ino, false)?;
-                            return Err(e);
-                        }
-                        f.set_size(data.len() as u64);
-                        self.put_inode(&mut f)?;
-                        Ok(Some(f))
-                    }
+        let goal = (pino - 1) / self.ipg;
+        let runs = match self.alloc_blocks(size.div_ceil(self.bs), goal) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self.finish(Ok(()));
+                return Err(e);
+            }
+        };
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.pending.insert(h, (path.to_string(), runs, size));
+        Ok(h)
+    }
+
+    /// Write part of a file started with `create`.
+    pub fn write_at(&mut self, h: u64, off: u64, data: &[u8]) -> Result<(), String> {
+        let (_, runs, size) = self.pending.get(&h).ok_or("no such file being written")?;
+        if off + data.len() as u64 > *size {
+            return Err("write past the end of the file".into());
+        }
+        let runs = runs.clone();
+        let mut done = 0usize;
+        let mut base = 0u64; // first file byte of the current run
+        for (s, l) in runs {
+            let len = l * self.bs;
+            while done < data.len() {
+                let pos = off + done as u64;
+                if pos >= base + len {
+                    break;
                 }
-            })();
-            let made = match step {
-                Ok(m) => m,
-                Err(e) => {
-                    self.free_blocks_list(&blocks)?;
-                    return Err(e);
+                let n = ((base + len - pos) as usize).min(data.len() - done);
+                self.put(s * self.bs + (pos - base), &data[done..done + n])?;
+                done += n;
+            }
+            base += len;
+            if done == data.len() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give up a file started with `create`: its blocks are freed, nothing else changes.
+    pub fn abort(&mut self, h: u64) {
+        if let Some((_, runs, _)) = self.pending.remove(&h) {
+            let blocks: Vec<u64> = runs.iter().flat_map(|&(s, l)| s..s + l).collect();
+            let _ = self.free_blocks_list(&blocks);
+            let _ = self.finish(Ok(()));
+        }
+    }
+
+    /// Finish a file started with `create`: the inode and folder entry are written (or the old
+    /// inode gets the new blocks, and its old ones are freed).
+    pub fn close(&mut self, h: u64) -> Result<(), String> {
+        let (path, runs, size) = self.pending.remove(&h).ok_or("no such file being written")?;
+        let blocks: Vec<u64> = runs.iter().flat_map(|&(s, l)| s..s + l).collect();
+        // once an inode holds the new blocks they are its to keep (or to free)
+        let mut taken = false;
+        let r = (|| {
+            // the rest of the last block is zeroed
+            if let Some(&(s, l)) = runs.last() {
+                let used = size % self.bs;
+                if used != 0 {
+                    self.put((s + l - 1) * self.bs + used, &vec![0u8; (self.bs - used) as usize])?;
+                }
+            }
+            let (pino, mut pdir, name, old) = self.write_target(&path)?;
+            let goal = (pino - 1) / self.ipg;
+            let exts = Self::runs_to_extents(&runs, 0);
+            let made = match &old {
+                Some(f) => {
+                    let mut f = f.clone();
+                    let (od, om) = self.file_blocks(&f)?;
+                    self.set_extents(&mut f, &exts, goal)?;
+                    f.set_size(size);
+                    f.touch((self.now)());
+                    self.put_inode(&mut f)?;
+                    taken = true;
+                    self.free_blocks_list(&od)?;
+                    self.free_blocks_list(&om)?;
+                    None
+                }
+                None => {
+                    let mut f = self.new_inode(S_IFREG | 0o644, &pdir, false)?;
+                    f.set_links(1);
+                    if let Err(e) = self.set_extents(&mut f, &exts, goal) {
+                        self.free_inode(f.ino, false)?;
+                        return Err(e);
+                    }
+                    f.set_size(size);
+                    self.put_inode(&mut f)?;
+                    taken = true;
+                    Some(f)
                 }
             };
             if let Some(mut f) = made {
                 if let Err(e) = self.dir_add(&mut pdir, &name, f.ino, 1) {
+                    // the inode goes, and with it the blocks it now holds
                     self.discard(&mut f, false)?;
                     return Err(e);
                 }
             }
             Ok(())
         })();
+        if r.is_err() && !taken {
+            let _ = self.free_blocks_list(&blocks);
+        }
+        self.map_cache = None;
         self.finish(r)
+    }
+
+    /// A file's extents as (first logical block, first physical block or 0 for a hole, blocks).
+    fn extent_map(&mut self, ino: &Inode) -> Result<Vec<(u64, u64, u64)>, String> {
+        if let Some((n, g, m)) = &self.map_cache {
+            if *n == ino.ino && *g == ino.generation() {
+                return Ok(m.clone());
+            }
+        }
+        let mut out: Vec<(u64, u64, u64)> = Vec::new();
+        if ino.flags() & FL_EXTENTS != 0 {
+            let mut exts = Vec::new();
+            let ib = ino.iblock().to_vec();
+            self.walk_extents(&ib, &mut exts, None, 0)?;
+            exts.sort_by_key(|e| e.logical);
+            for e in exts {
+                out.push((e.logical as u64, if e.unwritten { 0 } else { e.phys }, e.len as u64));
+            }
+        } else {
+            let map = self.block_map(ino)?;
+            for (i, &b) in map.iter().enumerate() {
+                match out.last_mut() {
+                    Some(l) if l.1 != 0 && b == l.1 + l.2 && l.0 + l.2 == i as u64 => l.2 += 1,
+                    _ => out.push((i as u64, b, 1)),
+                }
+            }
+        }
+        self.map_cache = Some((ino.ino, ino.generation(), out.clone()));
+        Ok(out)
+    }
+
+    /// Change bytes inside a file without moving it (an attached disk image). Holes and
+    /// unwritten extents are refused: filling them would need new blocks.
+    pub fn write_in_place(&mut self, path: &str, off: u64, data: &[u8]) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let ino = self.lookup(path)?;
+        let i = self.inode(ino)?;
+        if i.is_dir() {
+            return Err("is a directory".into());
+        }
+        if off + data.len() as u64 > i.size() {
+            return Err("write past the end of the file".into());
+        }
+        let map = self.extent_map(&i)?;
+        let mut done = 0usize;
+        while done < data.len() {
+            let pos = off + done as u64;
+            let lb = pos / self.bs;
+            let Some(&(l0, pb, n)) = map.iter().find(|&&(l, _, n)| lb >= l && lb < l + n) else {
+                return Err("that part of the file has no blocks yet".into());
+            };
+            if pb == 0 {
+                return Err("that part of the file has no blocks yet".into());
+            }
+            let end = (l0 + n) * self.bs;
+            let len = ((end - pos) as usize).min(data.len() - done);
+            self.put((pb + lb - l0) * self.bs + pos % self.bs, &data[done..done + len])?;
+            done += len;
+        }
+        self.dev.flush()
+    }
+
+    /// Read part of a file: up to `buf.len()` bytes from `off` (0 at the end).
+    pub fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let ino = self.lookup(path)?;
+        let i = self.inode(ino)?;
+        if i.is_dir() {
+            return Err("is a directory".into());
+        }
+        let size = i.size();
+        if off >= size || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = (size - off).min(buf.len() as u64) as usize;
+        if i.flags() & FL_INLINE != 0 || (i.mode() & 0xF000 == S_IFLNK && size < 60 && i.flags() & FL_EXTENTS == 0) {
+            let d = self.data(&i, u64::MAX)?;
+            buf[..want].copy_from_slice(&d[off as usize..off as usize + want]);
+            return Ok(want);
+        }
+        let map = self.extent_map(&i)?;
+        buf[..want].fill(0); // holes and unwritten extents read as zeros
+        for (lb, pb, n) in map {
+            let (s, e) = (lb * self.bs, (lb + n) * self.bs);
+            let (a, b) = (s.max(off), e.min(off + want as u64));
+            if a >= b || pb == 0 {
+                continue;
+            }
+            let at = pb * self.bs + (a - s);
+            self.dev.read_at(at, &mut buf[(a - off) as usize..(b - off) as usize])?;
+        }
+        Ok(want)
     }
 
     pub fn mkdir(&mut self, path: &str) -> Result<(), String> {

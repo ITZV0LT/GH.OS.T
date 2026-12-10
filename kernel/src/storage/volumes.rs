@@ -261,6 +261,15 @@ pub fn mount_subdir(vfs: &mut Vfs, id: &str, prefix: &str, point: &str) -> Resul
 pub fn unmount(vfs: &mut Vfs, id: &str) -> Result<(), String> {
     let v = find(id).ok_or("volume not found")?;
     let shared = STATE.lock().open.iter().find(|(i, _)| *i == id).map(|(_, s)| s.clone());
+    // disk images stored on this volume are detached first
+    if let Some(s) = &shared {
+        for img in super::image::backed_by(Arc::as_ptr(s) as usize) {
+            for iv in volumes().into_iter().filter(|x| x.disk_id == img && x.mount.is_some()) {
+                let _ = unmount(vfs, &iv.id);
+            }
+            super::image::detach(img);
+        }
+    }
     if let Some(s) = &shared {
         vfs.mounts.retain(|m| !m.fs_ptr_eq(s));
     } else if let Some(m) = &v.mount {

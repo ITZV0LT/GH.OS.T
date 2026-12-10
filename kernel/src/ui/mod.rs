@@ -592,9 +592,11 @@ impl Desktop {
                     return;
                 }
                 self.toasts.push(Notice { title, body, level, born: crate::time::uptime_ms(), buttons: Vec::new(), check: None, input: None, then: None });
-                // Drop the oldest plain notification first; prompts with buttons stay until answered.
+                // Drop the oldest plain notification first (never the one just added); prompts
+                // with buttons stay until answered.
                 while self.toasts.len() > 5 {
-                    match self.toasts.iter().position(|t| t.buttons.is_empty()) {
+                    let older = self.toasts.len() - 1;
+                    match self.toasts[..older].iter().position(|t| t.buttons.is_empty()) {
                         Some(i) => {
                             self.toasts.remove(i);
                         }
@@ -605,8 +607,39 @@ impl Desktop {
             Action::Prompt { title, body, buttons } => {
                 self.modal = Some(Notice { title, body, level: Level::Info, born: 0, buttons, check: None, input: None, then: None });
             }
-            Action::Shutdown => self.power(true),
-            Action::Reboot => self.power(false),
+            Action::Shutdown | Action::Reboot => {
+                let off = matches!(a, Action::Shutdown);
+                if !self.sys.transfers.busy() {
+                    self.power(off);
+                }
+                self.sys.actions.push(Action::Prompt {
+                    title: "Files are still being copied".into(),
+                    body: format!("If you {} now, the copy stops and the unfinished files are left out (nothing else on the drives is affected).", if off { "shut down" } else { "restart" }),
+                    buttons: alloc::vec![(if off { "Shut down anyway" } else { "Restart anyway" }.into(), Action::PowerNow(off)), ("Keep copying".into(), Action::Nothing)],
+                });
+            }
+            Action::AttachImage(path) => match crate::storage::image::attach(&self.sys.vfs, &path) {
+                Ok(_) => self.sys.notify("Disk image attached", &format!("{}: its drives appear like any other. Detach it in Disk Manager.", crate::fs::file_name(&path)), Level::Success),
+                Err(e) => {
+                    crate::klog!("image: can't attach {path}: {e}");
+                    self.sys.notify("Couldn't attach the disk image", &e, Level::Warning)
+                }
+            },
+            Action::DetachImage(disk) => {
+                for v in crate::storage::volumes::volumes().into_iter().filter(|v| v.disk_id == disk && v.mount.is_some()) {
+                    let _ = crate::storage::volumes::unmount(&mut self.sys.vfs, &v.id);
+                }
+                crate::storage::image::detach(disk);
+                self.sys.notify("Disk image detached", "", Level::Info);
+            }
+            Action::PowerNow(off) => {
+                for j in self.sys.transfers.jobs.iter_mut() {
+                    j.cancelled = true;
+                }
+                // let the cancelled jobs give back what they set aside
+                crate::apps::transfers::step(&mut self.sys, 50);
+                self.power(off)
+            }
             Action::CheckUpdates(manual) => self.check_updates(manual),
             Action::WriteMedia(disk) => {
                 let name = crate::bootmaker::usb_drives().into_iter().find(|d| d.0 == disk).map(|d| d.1).unwrap_or_else(|| "the drive".into());
@@ -2187,6 +2220,7 @@ impl Desktop {
             self.sys.notify(&t, &b, l);
         }
         self.update_tick();
+        crate::apps::transfers::step(&mut self.sys, 12);
         // Keep a copy of the system log on the boot drive (\GHOST\config\boot-log.txt, or
         // \GHOST\logs on an installation stick) so problems on real hardware can be read
         // afterwards from another computer.

@@ -463,6 +463,50 @@ impl<D: ByteIo> Apfs<D> {
         self.stream(&v, stream, size, max as u64)
     }
 
+    /// Read part of a file: up to `buf.len()` bytes from `off` (0 at the end).
+    pub fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let (vi, rest) = self.split_vol(path)?;
+        let v = self.vols[vi].clone();
+        let (id, ino) = self.lookup(&v, rest)?;
+        let mode = le16(&ino, 80) & 0xF000;
+        if mode == 0x4000 {
+            return Err("is a directory".into());
+        }
+        if mode == 0xA000 || le32(&ino, 68) & 0x20 != 0 {
+            // symlinks and compressed files: whole, then the range
+            let all = self.read_head(path, (off + buf.len() as u64) as usize)?;
+            let s = (off as usize).min(all.len());
+            let n = (all.len() - s).min(buf.len());
+            buf[..n].copy_from_slice(&all[s..s + n]);
+            return Ok(n);
+        }
+        let size = Self::inode_size(&ino);
+        if off >= size || buf.is_empty() {
+            return Ok(0);
+        }
+        if v.encrypted {
+            return Err("this volume is encrypted with FileVault; GH.OS.T can't unlock it yet".into());
+        }
+        if v.sealed {
+            return Err("this is macOS's sealed system volume; GH.OS.T can list it but not open its files yet".into());
+        }
+        let want = (size - off).min(buf.len() as u64) as usize;
+        buf[..want].fill(0);
+        let stream = le64(&ino, 8);
+        for (k, val) in self.records(&v, stream, T_FILE_EXTENT)? {
+            let logical = le64(&k, 8);
+            let len = le64(&val, 0) & 0x00FF_FFFF_FFFF_FFFF;
+            let phys = le64(&val, 8);
+            let (a, b) = (logical.max(off), (logical + len).min(off + want as u64));
+            if a >= b || phys == 0 {
+                continue;
+            }
+            self.dev.read_at(phys * self.bs + (a - logical), &mut buf[(a - off) as usize..(b - off) as usize])?;
+        }
+        let _ = id;
+        Ok(want)
+    }
+
     fn decmpfs(&mut self, v: &Vol, id: u64, max: u64) -> Result<Vec<u8>, String> {
         let h = self.xattr(v, id, "com.apple.decmpfs")?.ok_or("compressed file without its header")?;
         if h.len() < 16 || &h[0..4] != b"fpmc" {

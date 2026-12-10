@@ -70,6 +70,21 @@ fn clock() -> (u64, i32) {
     (now(), 0)
 }
 
+fn fat_clock() -> (u32, u32, u32, u32, u32, u32) {
+    let s = now();
+    let days = (s / 86400) as i64 + 719468;
+    let era = days.div_euclid(146097);
+    let doe = days - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = (yoe + era * 400 + (m <= 2) as i64) as u32;
+    let r = (s % 86400) as u32;
+    (y, m, d, r / 3600, r / 60 % 60, r % 60)
+}
+
 struct Node {
     name: String,
     is_dir: bool,
@@ -105,6 +120,83 @@ trait Fs {
     fn check(&mut self) -> Option<Vec<String>> {
         None
     }
+    /// Files can be written in pieces and read in ranges.
+    fn streams(&self) -> bool {
+        false
+    }
+    fn read_at(&mut self, p: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let d = self.read(p)?;
+        let s = (off as usize).min(d.len());
+        let n = (d.len() - s).min(buf.len());
+        buf[..n].copy_from_slice(&d[s..s + n]);
+        Ok(n)
+    }
+    fn create(&mut self, _p: &str, _size: u64) -> Result<u64, String> {
+        Err("no streaming".into())
+    }
+    fn write_at(&mut self, _h: u64, _off: u64, _d: &[u8]) -> Result<(), String> {
+        Err("no streaming".into())
+    }
+    fn close(&mut self, _h: u64) -> Result<(), String> {
+        Err("no streaming".into())
+    }
+    fn abort(&mut self, _h: u64) {}
+}
+
+/// The streaming calls of a driver that has them.
+macro_rules! streams {
+    ($t:ty) => {
+        fn streams(&self) -> bool {
+            true
+        }
+        fn read_at(&mut self, p: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+            <$t>::read_at(self, p, off, buf)
+        }
+        fn create(&mut self, p: &str, size: u64) -> Result<u64, String> {
+            <$t>::create(self, p, size)
+        }
+        fn write_at(&mut self, h: u64, off: u64, d: &[u8]) -> Result<(), String> {
+            <$t>::write_at(self, h, off, d)
+        }
+        fn close(&mut self, h: u64) -> Result<(), String> {
+            <$t>::close(self, h)
+        }
+        fn abort(&mut self, h: u64) {
+            <$t>::abort(self, h)
+        }
+    };
+}
+
+impl Fs for fat::FatFs<Img> {
+    fn kind(&self) -> String {
+        format!("{:?}", self.kind)
+    }
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
+        Ok(fat::FatFs::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size as u64 }).collect())
+    }
+    fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
+        fat::FatFs::read(self, p)
+    }
+    fn want_write(&mut self) -> Result<(), String> {
+        self.read_only = false;
+        Ok(())
+    }
+    fn write(&mut self, p: &str, d: &[u8]) -> Result<(), String> {
+        fat::FatFs::write(self, p, d)
+    }
+    fn mkdir(&mut self, p: &str) -> Result<(), String> {
+        fat::FatFs::mkdir(self, p)
+    }
+    fn remove(&mut self, p: &str) -> Result<(), String> {
+        fat::FatFs::remove(self, p)
+    }
+    fn rename(&mut self, a: &str, b: &str) -> Result<(), String> {
+        fat::FatFs::rename(self, a, b)
+    }
+    streams!(fat::FatFs<Img>);
 }
 
 impl Fs for exfat::ExFat<Img> {
@@ -135,6 +227,7 @@ impl Fs for exfat::ExFat<Img> {
     fn rename(&mut self, a: &str, b: &str) -> Result<(), String> {
         exfat::ExFat::rename(self, a, b)
     }
+    streams!(exfat::ExFat<Img>);
 }
 
 impl Fs for ntfs::Ntfs<Img> {
@@ -165,6 +258,7 @@ impl Fs for ntfs::Ntfs<Img> {
     fn rename(&mut self, a: &str, b: &str) -> Result<(), String> {
         ntfs::Ntfs::rename(self, a, b)
     }
+    streams!(ntfs::Ntfs<Img>);
     fn check(&mut self) -> Option<Vec<String>> {
         Some(ntfs::Ntfs::check(self))
     }
@@ -198,6 +292,7 @@ impl Fs for hfsplus::HfsPlus<Img> {
     fn rename(&mut self, a: &str, b: &str) -> Result<(), String> {
         hfsplus::HfsPlus::rename(self, a, b)
     }
+    streams!(hfsplus::HfsPlus<Img>);
     fn case_sensitive(&self) -> bool {
         self.hfsx
     }
@@ -249,6 +344,7 @@ impl Fs for ext4::Ext4<Img> {
     fn rename(&mut self, a: &str, b: &str) -> Result<(), String> {
         ext4::Ext4::rename(self, a, b)
     }
+    streams!(ext4::Ext4<Img>);
     fn case_sensitive(&self) -> bool {
         true
     }
@@ -280,6 +376,9 @@ fn open(path: &str) -> Box<dyn Fs> {
         _ => {}
     }
     if let Ok(x) = ext4::Ext4::open(img(path), now) {
+        return Box::new(x);
+    }
+    if let Ok(x) = fat::FatFs::open(img(path), true, fat_clock) {
         return Box::new(x);
     }
     die("no filesystem GH.OS.T knows")
@@ -462,7 +561,54 @@ impl Torture {
             let at = got.iter().zip(want.iter()).position(|(a, b)| a != b).unwrap_or(got.len().min(want.len()));
             return Err(format!("{p}: content differs ({} bytes, expected {}; first difference at {at})", got.len(), want.len()));
         }
+        if fs.streams() && !want.is_empty() {
+            // a few ranges, some running past the end
+            let mut r = Rng((want.len() as u64).wrapping_mul(0x9E37_79B9) | 1);
+            for _ in 0..3 {
+                let off = r.below(want.len() as u64 + 10);
+                let len = 1 + r.below(70_000) as usize;
+                let mut buf = vec![0xAAu8; len];
+                let n = fs.read_at(p, off, &mut buf).map_err(|e| format!("read_at {p} {off}+{len}: {e}"))?;
+                let s = (off as usize).min(want.len());
+                let expect = &want[s..(s + len).min(want.len())];
+                if n != expect.len() || buf[..n] != *expect {
+                    return Err(format!("{p}: read_at({off}, {len}) gave {n} bytes that differ (expected {})", expect.len()));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Write a file in pieces: shuffled chunks of random sizes.
+    fn stream_write(&mut self, fs: &mut dyn Fs, p: &str, data: &[u8]) -> Result<(), String> {
+        let h = fs.create(p, data.len() as u64)?;
+        let mut pieces = Vec::new();
+        let mut at = 0;
+        while at < data.len() {
+            let n = (1 + self.rng.below(90_000) as usize).min(data.len() - at);
+            pieces.push((at, n));
+            at += n;
+        }
+        for i in (1..pieces.len()).rev() {
+            let j = self.rng.below(i as u64 + 1) as usize;
+            pieces.swap(i, j);
+        }
+        for (at, n) in pieces {
+            if let Err(e) = fs.write_at(h, at as u64, &data[at..at + n]) {
+                fs.abort(h);
+                return Err(e);
+            }
+        }
+        fs.close(h)
+    }
+
+    /// A create, overwrite or burst write: whole, or in pieces when the driver streams.
+    fn put(&mut self, fs: &mut dyn Fs, p: &str, data: &[u8]) -> Result<(), String> {
+        if fs.streams() && self.rng.below(2) == 0 {
+            self.stream_write(fs, p, data)
+        } else {
+            fs.write(p, data)
+        }
     }
 
     fn check_all(&self, fs: &mut dyn Fs) -> Result<(), String> {
@@ -498,7 +644,7 @@ impl Torture {
                 let p = join(&d, &format!("{} burst {k}", self.name(&d)));
                 let n = self.rng.below(200) as usize;
                 let data = self.rng.bytes(n);
-                fs.write(&p, &data).map_err(|e| format!("burst create {p}: {e}"))?;
+                self.put(fs, &p, &data).map_err(|e| format!("burst create {p}: {e}"))?;
                 self.model.insert(p, M::File(data));
             }
             return Ok(format!("burst: 150 files into {d}"));
@@ -526,7 +672,7 @@ impl Torture {
                 let p = join(&d, &n);
                 let sz = self.size();
                 let data = self.rng.bytes(sz);
-                fs.write(&p, &data).map_err(|e| format!("create {p} ({sz} bytes): {e}"))?;
+                self.put(fs, &p, &data).map_err(|e| format!("create {p} ({sz} bytes): {e}"))?;
                 self.model.insert(p.clone(), M::File(data));
                 Ok(format!("create {p} {sz}"))
             }
@@ -534,7 +680,34 @@ impl Torture {
                 let Some(p) = self.rng.pick(&self.files()).cloned() else { return Ok("-".into()) };
                 let sz = self.size();
                 let data = self.rng.bytes(sz);
-                fs.write(&p, &data).map_err(|e| format!("overwrite {p} ({sz} bytes): {e}"))?;
+                if fs.streams() && self.rng.below(10) == 0 {
+                    // started and given up: the old contents must survive
+                    let h = fs.create(&p, sz as u64).map_err(|e| format!("create {p}: {e}"))?;
+                    if sz > 0 {
+                        let half = sz / 2;
+                        fs.write_at(h, 0, &data[..half]).map_err(|e| format!("write_at {p}: {e}"))?;
+                    }
+                    fs.abort(h);
+                    self.check_file(fs, &p)?;
+                    return Ok(format!("overwrite {p} {sz} abandoned"));
+                }
+                if fs.streams() && self.rng.below(8) == 0 {
+                    // two files written at once, closed in the other order
+                    if let Some(q) = self.rng.pick(&self.files()).cloned().filter(|q| *q != p) {
+                        let sz2 = self.size();
+                        let data2 = self.rng.bytes(sz2);
+                        let ha = fs.create(&p, data.len() as u64).map_err(|e| format!("create {p}: {e}"))?;
+                        let hb = fs.create(&q, data2.len() as u64).map_err(|e| format!("create {q}: {e}"))?;
+                        fs.write_at(ha, 0, &data).map_err(|e| format!("write_at {p}: {e}"))?;
+                        fs.write_at(hb, 0, &data2).map_err(|e| format!("write_at {q}: {e}"))?;
+                        fs.close(hb).map_err(|e| format!("close {q}: {e}"))?;
+                        fs.close(ha).map_err(|e| format!("close {p}: {e}"))?;
+                        self.model.insert(p.clone(), M::File(data));
+                        self.model.insert(q.clone(), M::File(data2));
+                        return Ok(format!("overwrite {p} and {q} at once"));
+                    }
+                }
+                self.put(fs, &p, &data).map_err(|e| format!("overwrite {p} ({sz} bytes): {e}"))?;
                 self.model.insert(p.clone(), M::File(data));
                 Ok(format!("overwrite {p} {sz}"))
             }

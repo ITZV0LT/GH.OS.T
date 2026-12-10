@@ -522,6 +522,18 @@ pub struct Ntfs<D: ByteIo> {
     hint: u64,
     usn: u16,
     broken: bool,
+    /// Changes under way (files being written in pieces count until closed).
+    changes: u32,
+    /// Files being written in pieces: handle -> (path, contents so far).
+    pending: BTreeMap<u64, (String, Payload)>,
+    next_handle: u64,
+}
+
+/// A file's contents on the way in: small ones in memory (they may fit in the record), the
+/// rest in clusters already set aside.
+enum Payload {
+    Inline(Vec<u8>),
+    Runs(Vec<Run>, u64),
 }
 
 /// Bytes of the cluster bitmap per cached chunk.
@@ -571,6 +583,9 @@ impl<D: ByteIo> Ntfs<D> {
             hint: 0,
             usn: 1,
             broken: false,
+            changes: 0,
+            pending: BTreeMap::new(),
+            next_handle: 1,
         };
         // the MFT maps itself: record 0 sits at the start of its first run
         fs.mft_runs = vec![Run { vcn: 0, len: (rec_size * 16).div_ceil(cs), lcn: Some(fs.mft_lcn) }];
@@ -901,11 +916,17 @@ impl<D: ByteIo> Ntfs<D> {
         if size > 1 << 31 {
             return Err("file too large to open in one piece yet".into());
         }
+        self.compressed_range(first, runs, 0, size as usize)
+    }
+
+    /// `len` bytes from `off` of a compressed attribute: only the compression units they touch
+    /// are read and decompressed.
+    fn compressed_range(&mut self, first: &Attr, runs: &[Run], off: u64, len: usize) -> Result<Vec<u8>, String> {
         let uc = 1u64 << first.comp_unit();
-        let ubytes = (uc * self.cs) as usize;
-        let mut out = Vec::with_capacity(size as usize);
-        let mut u = 0u64;
-        while (out.len() as u64) < size {
+        let ubytes = uc * self.cs;
+        let (u0, u1) = (off / ubytes, (off + len as u64).div_ceil(ubytes));
+        let mut out = Vec::with_capacity(((u1 - u0) * ubytes) as usize);
+        for u in u0..u1 {
             let (v0, v1) = (u * uc, (u + 1) * uc);
             // the allocated clusters of this unit, in order
             let mut lcns = Vec::new();
@@ -919,7 +940,7 @@ impl<D: ByteIo> Ntfs<D> {
             }
             let start = out.len();
             if lcns.is_empty() {
-                out.resize(start + ubytes, 0);
+                out.resize(start + ubytes as usize, 0);
             } else {
                 let mut buf = vec![0u8; lcns.len() * self.cs as usize];
                 for (k, &l) in lcns.iter().enumerate() {
@@ -928,14 +949,13 @@ impl<D: ByteIo> Ntfs<D> {
                 if lcns.len() as u64 == uc {
                     out.extend_from_slice(&buf);
                 } else {
-                    lznt1(&buf, &mut out, start + ubytes)?;
-                    out.resize(start + ubytes, 0);
+                    lznt1(&buf, &mut out, start + ubytes as usize)?;
+                    out.resize(start + ubytes as usize, 0);
                 }
             }
-            u += 1;
         }
-        out.truncate(size as usize);
-        Ok(out)
+        let s = (off - u0 * ubytes) as usize;
+        Ok(out[s..s + len].to_vec())
     }
 
     fn read_attr(&mut self, rec: &Rec, ty: u32, name: &[u16], max: u64) -> Result<Vec<u8>, String> {
@@ -1389,6 +1409,10 @@ impl<D: ByteIo> Ntfs<D> {
         if self.read_only {
             return Err("read-only filesystem".into());
         }
+        self.changes += 1;
+        if self.changes > 1 {
+            return Ok(());
+        }
         self.broken = false;
         if !self.log_reset {
             // like ntfs-3g: an empty $LogFile makes Windows start a fresh log
@@ -1443,7 +1467,8 @@ impl<D: ByteIo> Ntfs<D> {
                 self.mft_bitmap_dirty = false;
             }
             self.dev.flush()?;
-            if !self.broken {
+            self.changes = self.changes.saturating_sub(1);
+            if self.changes == 0 && !self.broken {
                 self.set_volume_flags(0, VOLUME_IS_DIRTY)?;
                 self.dev.flush()?;
             }
@@ -2245,110 +2270,294 @@ impl<D: ByteIo> Ntfs<D> {
     }
 
     pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        let h = self.create(path, data.len() as u64)?;
+        if let Err(e) = self.write_at(h, 0, data) {
+            self.abort(h);
+            return Err(e);
+        }
+        self.close(h)
+    }
+
+    /// Start writing a file of `size` bytes in pieces (`write_at`, then `close`). Its clusters
+    /// are set aside now (small files wait in memory: they may fit in the MFT record); the file
+    /// appears (or the old contents go) only at `close`.
+    pub fn create(&mut self, path: &str, size: u64) -> Result<u64, String> {
         if self.read_only {
             return Err("read-only filesystem".into());
         }
-        let (mut dir, name, units) = self.parent_and_name(path)?;
+        let (dir, name, units) = self.parent_and_name(path)?;
         Self::check_name(&name)?;
-        let existing = self.idx_lookup(&dir, &units)?;
-        if let Some(e) = &existing {
+        if let Some(e) = self.idx_lookup(&dir, &units)? {
             if le32(&e.key, 0x38) & FILE_ATTR_DIR_INDEX != 0 {
                 return Err("is a directory".into());
             }
         }
         self.begin()?;
-        let r = (|| {
-            match existing {
-                Some(e) => {
-                    let mut f = self.record(e.mref & 0xFFFF_FFFF_FFFF)?;
-                    let encrypted = f.get(AT_DATA, &[]).is_some_and(|a| a.flags() & 0x4000 != 0) || f.get(AT_STANDARD_INFORMATION, &[]).is_some_and(|a| le32(a.value(), 0x20) & 0x4000 != 0);
-                    if f.get(AT_ATTRIBUTE_LIST, &[]).is_some() || f.get(AT_REPARSE_POINT, &[]).is_some() || encrypted {
-                        // split over several records, a link, or EFS-encrypted (new contents
-                        // can't be encrypted here): replace it with a plain file
-                        self.unlink(&mut dir, &mut f, &key_name(&e.key))?;
-                        let mut dir = self.record(dir.num)?;
-                        return self.create(&mut dir, &units, data);
-                    }
-                    let old = match f.get(AT_DATA, &[]) {
-                        Some(a) if a.nonres() => a.runs()?,
-                        _ => Vec::new(),
-                    };
-                    let new_runs = self.set_data(&mut f, data)?;
-                    let now = filetime((self.now)());
-                    let alloc = f.get(AT_DATA, &[]).map(|a| if a.nonres() { a.alloc_size() } else { align8(data.len()) as u64 }).unwrap_or(0);
-                    if let Some(i) = f.find(AT_STANDARD_INFORMATION, &[]) {
-                        let mut v = f.attrs[i].value().to_vec();
-                        for o in [8, 0x10, 0x18] {
-                            put64(&mut v, o, now);
-                        }
-                        let a = le32(&v, 0x20) | FILE_ATTR_ARCHIVE;
-                        put32(&mut v, 0x20, a & !0x0800);
-                        f.attrs[i] = f.attrs[i].with_value(&v);
-                    }
-                    let mut key = e.key.clone();
-                    for (i, _, _) in Self::names_in(&f, dir.num) {
-                        let mut v = f.attrs[i].value().to_vec();
-                        for o in [0x10, 0x18, 0x20] {
-                            put64(&mut v, o, now);
-                        }
-                        put64(&mut v, 0x28, alloc);
-                        put64(&mut v, 0x30, data.len() as u64);
-                        // the new contents aren't compressed
-                        let fa = le32(&v, 0x38) & !0x0800;
-                        put32(&mut v, 0x38, fa);
-                        f.attrs[i] = f.attrs[i].with_value(&v);
-                        if key_name(&v) == key_name(&e.key) {
-                            key = v;
-                        }
-                    }
-                    if let Err(err) = self.write_record(&f) {
-                        self.free_runs(&new_runs)?;
-                        return Err(err);
-                    }
-                    self.free_runs(&old)?;
-                    let kn = key_name(&e.key);
-                    // the folder's copy of size and times, under each of the file's names here
-                    for (_, n, ns) in Self::names_in(&f, dir.num) {
-                        let mut k = key.clone();
-                        if n != kn {
-                            k = f.attrs.iter().find(|a| a.ty() == AT_FILE_NAME && key_name(a.value()) == n).map(|a| a.value().to_vec()).unwrap_or(k);
-                        }
-                        let _ = ns;
-                        self.idx_update(&mut dir, &n, f.mref(), &k)?;
-                    }
-                    Ok(())
+        let payload = if size <= 640 {
+            Payload::Inline(vec![0u8; size as usize])
+        } else {
+            match self.alloc(size.div_ceil(self.cs), None) {
+                Ok(pieces) => Payload::Runs(Self::to_runs(&pieces, 0), size),
+                Err(e) => {
+                    let _ = self.finish(Ok(()));
+                    return Err(e);
                 }
-                None => self.create(&mut dir, &units, data),
             }
-        })();
+        };
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.pending.insert(h, (path.to_string(), payload));
+        Ok(h)
+    }
+
+    /// Write part of a file started with `create`.
+    pub fn write_at(&mut self, h: u64, off: u64, data: &[u8]) -> Result<(), String> {
+        let (_, payload) = self.pending.get_mut(&h).ok_or("no such file being written")?;
+        match payload {
+            Payload::Inline(b) => {
+                let end = off as usize + data.len();
+                if end > b.len() {
+                    return Err("write past the end of the file".into());
+                }
+                b[off as usize..end].copy_from_slice(data);
+                Ok(())
+            }
+            Payload::Runs(runs, size) => {
+                if off + data.len() as u64 > *size {
+                    return Err("write past the end of the file".into());
+                }
+                let runs = runs.clone();
+                self.write_mapped(&runs, off, data)
+            }
+        }
+    }
+
+    /// Give up a file started with `create`: its clusters are freed, nothing else changes.
+    pub fn abort(&mut self, h: u64) {
+        if let Some((_, payload)) = self.pending.remove(&h) {
+            if let Payload::Runs(runs, _) = payload {
+                let _ = self.free_runs(&runs);
+            }
+            let _ = self.finish(Ok(()));
+        }
+    }
+
+    /// Finish a file started with `create`: its record and folder entry are written (or the
+    /// old record gets the new data and its old clusters are freed).
+    pub fn close(&mut self, h: u64) -> Result<(), String> {
+        let (path, payload) = self.pending.remove(&h).ok_or("no such file being written")?;
+        let mut taken = false;
+        let r = self.close_inner(&path, &payload, &mut taken);
+        if r.is_err() && !taken {
+            if let Payload::Runs(runs, _) = &payload {
+                let _ = self.free_runs(runs);
+            }
+        }
         self.finish(r)
     }
 
-    fn create(&mut self, dir: &mut Rec, units: &[u16], data: &[u8]) -> Result<(), String> {
+    fn close_inner(&mut self, path: &str, payload: &Payload, taken: &mut bool) -> Result<(), String> {
+        let size = match payload {
+            Payload::Inline(b) => b.len() as u64,
+            Payload::Runs(runs, size) => {
+                // the rest of the last cluster is zeroed
+                let alloc: u64 = runs.iter().map(|r| r.len).sum::<u64>() * self.cs;
+                if alloc > *size {
+                    let runs = runs.clone();
+                    self.write_mapped(&runs, *size, &vec![0u8; (alloc - size) as usize])?;
+                }
+                *size
+            }
+        };
+        let (mut dir, _, units) = self.parent_and_name(path)?;
+        let existing = self.idx_lookup(&dir, &units)?;
+        match existing {
+            Some(e) => {
+                if le32(&e.key, 0x38) & FILE_ATTR_DIR_INDEX != 0 {
+                    return Err("is a directory".into());
+                }
+                let mut f = self.record(e.mref & 0xFFFF_FFFF_FFFF)?;
+                let encrypted = f.get(AT_DATA, &[]).is_some_and(|a| a.flags() & 0x4000 != 0) || f.get(AT_STANDARD_INFORMATION, &[]).is_some_and(|a| le32(a.value(), 0x20) & 0x4000 != 0);
+                if f.get(AT_ATTRIBUTE_LIST, &[]).is_some() || f.get(AT_REPARSE_POINT, &[]).is_some() || encrypted {
+                    // split over several records, a link, or EFS-encrypted (new contents
+                    // can't be encrypted here): replace it with a plain file
+                    self.unlink(&mut dir, &mut f, &key_name(&e.key))?;
+                    let mut dir = self.record(dir.num)?;
+                    return self.make_file(&mut dir, &units, payload, size, taken);
+                }
+                let old = match f.get(AT_DATA, &[]) {
+                    Some(a) if a.nonres() => a.runs()?,
+                    _ => Vec::new(),
+                };
+                let new_runs = self.place(&mut f, payload)?;
+                let now = filetime((self.now)());
+                let alloc = f.get(AT_DATA, &[]).map(|a| if a.nonres() { a.alloc_size() } else { align8(size as usize) as u64 }).unwrap_or(0);
+                if let Some(i) = f.find(AT_STANDARD_INFORMATION, &[]) {
+                    let mut v = f.attrs[i].value().to_vec();
+                    for o in [8, 0x10, 0x18] {
+                        put64(&mut v, o, now);
+                    }
+                    let a = le32(&v, 0x20) | FILE_ATTR_ARCHIVE;
+                    put32(&mut v, 0x20, a & !0x0800);
+                    f.attrs[i] = f.attrs[i].with_value(&v);
+                }
+                let mut key = e.key.clone();
+                for (i, _, _) in Self::names_in(&f, dir.num) {
+                    let mut v = f.attrs[i].value().to_vec();
+                    for o in [0x10, 0x18, 0x20] {
+                        put64(&mut v, o, now);
+                    }
+                    put64(&mut v, 0x28, alloc);
+                    put64(&mut v, 0x30, size);
+                    // the new contents aren't compressed
+                    let fa = le32(&v, 0x38) & !0x0800;
+                    put32(&mut v, 0x38, fa);
+                    f.attrs[i] = f.attrs[i].with_value(&v);
+                    if key_name(&v) == key_name(&e.key) {
+                        key = v;
+                    }
+                }
+                if let Err(err) = self.write_record(&f) {
+                    self.free_runs(&new_runs)?;
+                    return Err(err);
+                }
+                *taken = true;
+                self.free_runs(&old)?;
+                let kn = key_name(&e.key);
+                // the folder's copy of size and times, under each of the file's names here
+                for (_, n, _) in Self::names_in(&f, dir.num) {
+                    let mut k = key.clone();
+                    if n != kn {
+                        k = f.attrs.iter().find(|a| a.ty() == AT_FILE_NAME && key_name(a.value()) == n).map(|a| a.value().to_vec()).unwrap_or(k);
+                    }
+                    self.idx_update(&mut dir, &n, f.mref(), &k)?;
+                }
+                Ok(())
+            }
+            None => self.make_file(&mut dir, &units, payload, size, taken),
+        }
+    }
+
+    /// A record's unnamed $DATA from a payload: resident if it fits, else the payload's
+    /// clusters (or, for a small payload that doesn't fit, new ones it returns).
+    fn place(&mut self, r: &mut Rec, payload: &Payload) -> Result<Vec<Run>, String> {
+        match payload {
+            Payload::Inline(d) => self.set_data(r, d),
+            Payload::Runs(runs, size) => {
+                let old = r.find(AT_DATA, &[]);
+                let id = match old {
+                    Some(i) => r.attrs[i].id(),
+                    None => r.next_id(),
+                };
+                if let Some(i) = old {
+                    r.attrs.remove(i);
+                }
+                let n: u64 = runs.iter().map(|x| x.len).sum();
+                r.insert(Attr::nonresident(AT_DATA, &[], runs, n * self.cs, *size, *size, id));
+                self.make_room(r)?;
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn make_file(&mut self, dir: &mut Rec, units: &[u16], payload: &Payload, size: u64, taken: &mut bool) -> Result<(), String> {
         let mut f = self.new_record(dir, units, false)?;
-        let runs = match self.set_data(&mut f, data) {
+        let runs = match self.place(&mut f, payload) {
             Ok(r) => r,
             Err(e) => {
                 self.set_mft_bit(f.num, false);
                 return Err(e);
             }
         };
-        let alloc = f.get(AT_DATA, &[]).map(|a| if a.nonres() { a.alloc_size() } else { align8(data.len()) as u64 }).unwrap_or(0);
+        let alloc = f.get(AT_DATA, &[]).map(|a| if a.nonres() { a.alloc_size() } else { align8(size as usize) as u64 }).unwrap_or(0);
         let fi = f.find(AT_FILE_NAME, &[]).unwrap();
         let mut v = f.attrs[fi].value().to_vec();
         put64(&mut v, 0x28, alloc);
-        put64(&mut v, 0x30, data.len() as u64);
+        put64(&mut v, 0x30, size);
         f.attrs[fi] = f.attrs[fi].with_value(&v);
         if let Err(e) = self.write_record(&f) {
             self.free_runs(&runs)?;
             self.set_mft_bit(f.num, false);
             return Err(e);
         }
+        *taken = true;
         if let Err(e) = self.idx_insert(dir, IEntry { mref: f.mref(), key: v, sub: None }) {
             self.destroy(&f)?;
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Change bytes inside a file without moving it (an attached disk image). Compressed,
+    /// sparse or in-record data is refused.
+    pub fn write_in_place(&mut self, path: &str, off: u64, data: &[u8]) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let r = self.lookup(path)?;
+        let ext = self.extents(&r, AT_DATA, &[])?;
+        let first = ext.first().cloned().ok_or("the file has no data")?;
+        if !first.nonres() || first.flags() & 0xC0FF != 0 {
+            return Err("GH.OS.T can't change compressed, sparse or encrypted files in place".into());
+        }
+        if off + data.len() as u64 > first.init_size().min(first.data_size()) {
+            return Err("write past the written part of the file".into());
+        }
+        let mut runs = Vec::new();
+        for a in &ext {
+            runs.extend(a.runs()?);
+        }
+        self.write_mapped(&runs, off, data)?;
+        self.dev.flush()
+    }
+
+    /// Read part of a file: up to `buf.len()` bytes from `off` (0 at the end).
+    pub fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        let r = self.lookup(path)?;
+        if r.is_dir() {
+            return Err("is a directory".into());
+        }
+        if let Some(rp) = r.get(AT_REPARSE_POINT, &[]) {
+            if !rp.nonres() && rp.value().len() >= 4 && le32(rp.value(), 0) == 0x8000_0017 {
+                return Err("this file is compressed by Windows (CompactOS); GH.OS.T can't read it yet".into());
+            }
+        }
+        let ext = self.extents(&r, AT_DATA, &[])?;
+        let Some(first) = ext.first().cloned() else { return Ok(0) };
+        let size = first.data_size();
+        if off >= size || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = (size - off).min(buf.len() as u64) as usize;
+        if !first.nonres() {
+            buf[..want].copy_from_slice(&first.value()[off as usize..off as usize + want]);
+            return Ok(want);
+        }
+        if first.flags() & 0x4000 != 0 {
+            return Err("this file is encrypted (EFS); GH.OS.T can't read it".into());
+        }
+        let mut runs = Vec::new();
+        for a in &ext {
+            runs.extend(a.runs()?);
+        }
+        if first.flags() & 0x00FF != 0 && first.comp_unit() != 0 {
+            let d = self.compressed_range(&first, &runs, off, want)?;
+            buf[..want].copy_from_slice(&d);
+            return Ok(want);
+        }
+        let init = first.init_size().min(size);
+        buf[..want].fill(0); // sparse runs and anything past the initialised size read as zeros
+        for run in &runs {
+            let (s, e) = (run.vcn * self.cs, (run.vcn + run.len) * self.cs);
+            let (a, b) = (s.max(off), e.min(off + want as u64).min(init));
+            if a >= b {
+                continue;
+            }
+            if let Some(l) = run.lcn {
+                self.dev.read_at(l * self.cs + (a - s), &mut buf[(a - off) as usize..(b - off) as usize])?;
+            }
+        }
+        Ok(want)
     }
 
     pub fn mkdir(&mut self, path: &str) -> Result<(), String> {
