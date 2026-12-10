@@ -256,7 +256,7 @@ impl Manager {
     fn after_scan(&mut self) {
         // join the requested network, or a known one
         let want = self.target.clone().or_else(|| {
-            self.bss.iter().find_map(|b| self.known.iter().find(|k| k.auto && k.ssid == b.ssid).cloned())
+            self.bss.iter().find_map(|b| self.known.iter().find(|k| k.auto && k.ssid == b.ssid && crate::settings::on("wifi_autoconnect")).cloned())
         });
         let Some(p) = want else { return };
         let best = self.bss.iter().filter(|b| b.ssid == p.ssid && b.security() != Security::Legacy).max_by_key(|b| b.signal as i32 + if b.freq > 5000 { 6 } else { 0 }).cloned();
@@ -678,7 +678,7 @@ impl Manager {
                 }
             }
             Phase::Idle => {
-                let want_auto = self.known.iter().any(|k| k.auto);
+                let want_auto = crate::settings::on("wifi_autoconnect") && self.known.iter().any(|k| k.auto);
                 if t >= self.retry_at && (self.target.is_some() || want_auto) && (t - self.last_scan > RESCAN_MS || self.last_scan == 0 || self.target.is_some()) {
                     let ssid = self.target.as_ref().map(|p| p.ssid.clone()).unwrap_or_default();
                     self.start_scan(&ssid);

@@ -65,6 +65,12 @@ const PORT_PRC: u32 = 1 << 21;
 const PORT_RW1C: u32 = PORT_PED | (0x7F << 17);
 
 const RING_TRBS: usize = 256;
+/// Report transfers kept queued per keyboard or mouse, so keys pressed while the system is
+/// busy drawing aren't lost; their 64-byte buffers sit at 3072 in the slot's small buffer.
+const HID_QUEUE: usize = 8;
+fn hid_buf(small: usize, k: usize) -> usize {
+    small + 3072 + k * 64
+}
 /// Bounce buffer for disk transfers: one 64 KiB block never crosses a 64 KiB boundary, so one
 /// TRB moves it.
 const XFER: usize = 65536;
@@ -196,8 +202,9 @@ enum DevKind {
     Hub { ports: u8, ss: bool, speed: u8 },
     Net,
     Wifi,
-    Keyboard { dci: u8, last: [u8; 8], set1: Set1, repeat: Option<(u8, u64)> },
-    Mouse { dci: u8, len: u32, layout: Option<crate::drivers::hid::MouseLayout>, ids: bool },
+    /// `next`: the report buffer the next completed transfer filled (HID_QUEUE of them)
+    Keyboard { dci: u8, last: [u8; 8], set1: Set1, repeat: Option<(u8, u64)>, next: usize },
+    Mouse { dci: u8, len: u32, layout: Option<crate::drivers::hid::MouseLayout>, ids: bool, next: usize },
     Other,
 }
 
@@ -851,9 +858,11 @@ impl Hc {
                 let _ = self.control(slot, 0x21, 0x0A, 0, iface, 0, None); // report only on change
                 let dci = chosen.eps.iter().find(|e| e.attr & 3 == 3 && e.addr & 0x80 != 0).ok_or("no interrupt endpoint")?.dci();
                 let small = self.mem(slot).small;
-                self.bulk_queue(slot, dci, small + 3072, 8);
+                for k in 0..HID_QUEUE {
+                    self.bulk_queue(slot, dci, hid_buf(small, k), 8);
+                }
                 crate::klog!("usb: keyboard {vid:04x}:{pid:04x} on {at}");
-                DevKind::Keyboard { dci, last: [0; 8], set1: Set1::default(), repeat: None }
+                DevKind::Keyboard { dci, last: [0; 8], set1: Set1::default(), repeat: None, next: 0 }
             }
             Class::Mouse => {
                 let ep = chosen.eps.iter().find(|e| e.attr & 3 == 3 && e.addr & 0x80 != 0).ok_or("no interrupt endpoint")?;
@@ -866,9 +875,11 @@ impl Hc {
                 }
                 let _ = self.control(slot, 0x21, 0x0A, 0, iface, 0, None);
                 let small = self.mem(slot).small;
-                self.bulk_queue(slot, dci, small + 3072, len);
+                for k in 0..HID_QUEUE {
+                    self.bulk_queue(slot, dci, hid_buf(small, k), len);
+                }
                 crate::klog!("usb: mouse {vid:04x}:{pid:04x} on {at}");
-                DevKind::Mouse { dci, len, ids: desc.uses_ids && layout.is_some(), layout }
+                DevKind::Mouse { dci, len, ids: desc.uses_ids && layout.is_some(), layout, next: 0 }
             }
             Class::Hub => {
                 let ss = speed >= 4;
@@ -1198,53 +1209,65 @@ impl Hc {
                 DevKind::Keyboard { dci, .. } | DevKind::Mouse { dci, .. } => *dci,
                 _ => continue,
             };
-            let Some(pos) = self.pending.iter().position(|e| e.slot == slot && e.ep == dci) else {
+            let mut any = false;
+            // every finished report, oldest first (completions come back in queue order)
+            while let Some(pos) = self.pending.iter().position(|e| e.slot == slot && e.ep == dci) {
+                any = true;
+                let ev = self.pending.remove(pos).unwrap();
+                let small = self.mem(slot).small;
+                let k = match &self.devs[i].kind {
+                    DevKind::Keyboard { next, .. } | DevKind::Mouse { next, .. } => *next,
+                    _ => 0,
+                };
+                let buf = hid_buf(small, k);
+                let data: Vec<u8> = unsafe { core::slice::from_raw_parts(buf as *const u8, 64) }.to_vec();
+                let ok = ev.code == CC_SUCCESS || ev.code == CC_SHORT;
+                let len = match &mut self.devs[i].kind {
+                    DevKind::Keyboard { last, set1, repeat, next, .. } => {
+                        *next = (*next + 1) % HID_QUEUE;
+                        if ok && data[2] != 1 {
+                            keyboard_report(last, set1, repeat, &data[..8], now, out);
+                        }
+                        8
+                    }
+                    DevKind::Mouse { len, layout, ids, next, .. } => {
+                        *next = (*next + 1) % HID_QUEUE;
+                        if ok {
+                            let got = (*len).saturating_sub(ev.residual) as usize;
+                            let rep = &data[..got.min(data.len())];
+                            match layout {
+                                Some(l) => {
+                                    let (rid, body) = if *ids { (rep.first().copied().unwrap_or(0), rep.get(1..).unwrap_or(&[])) } else { (0, rep) };
+                                    if rid == l.report_id {
+                                        let (dx, dy, wheel, buttons) = crate::drivers::hid::decode_mouse(l, body);
+                                        out.push(InputEvent::Mouse { dx, dy, wheel, buttons });
+                                    }
+                                }
+                                None if rep.len() >= 3 => {
+                                    let wheel = rep.get(3).map(|&w| w as i8 as i32).unwrap_or(0);
+                                    out.push(InputEvent::Mouse { dx: rep[1] as i8 as i32, dy: rep[2] as i8 as i32, wheel, buttons: rep[0] & 7 });
+                                }
+                                None => {}
+                            }
+                        }
+                        *len
+                    }
+                    _ => break,
+                };
+                if ev.code == CC_STALL {
+                    self.recover(slot, dci, 0);
+                }
+                // the buffer just read goes back to the end of the queue
+                self.bulk_queue(slot, dci, buf, len);
+            }
+            if !any {
                 if let DevKind::Keyboard { repeat: Some((code, at)), set1, .. } = &mut self.devs[i].kind {
                     if now >= *at {
                         *at = now + 33;
                         feed_usage(set1, *code, true, out);
                     }
                 }
-                continue;
-            };
-            let ev = self.pending.remove(pos).unwrap();
-            let small = self.mem(slot).small;
-            let data: Vec<u8> = unsafe { core::slice::from_raw_parts((small + 3072) as *const u8, 64) }.to_vec();
-            let ok = ev.code == CC_SUCCESS || ev.code == CC_SHORT;
-            let len = match &mut self.devs[i].kind {
-                DevKind::Keyboard { last, set1, repeat, .. } => {
-                    if ok && data[2] != 1 {
-                        keyboard_report(last, set1, repeat, &data[..8], now, out);
-                    }
-                    8
-                }
-                DevKind::Mouse { len, layout, ids, .. } => {
-                    if ok {
-                        let got = (*len).saturating_sub(ev.residual) as usize;
-                        let rep = &data[..got.min(data.len())];
-                        match layout {
-                            Some(l) => {
-                                let (rid, body) = if *ids { (rep.first().copied().unwrap_or(0), rep.get(1..).unwrap_or(&[])) } else { (0, rep) };
-                                if rid == l.report_id {
-                                    let (dx, dy, wheel, buttons) = crate::drivers::hid::decode_mouse(l, body);
-                                    out.push(InputEvent::Mouse { dx, dy, wheel, buttons });
-                                }
-                            }
-                            None if rep.len() >= 3 => {
-                                let wheel = rep.get(3).map(|&w| w as i8 as i32).unwrap_or(0);
-                                out.push(InputEvent::Mouse { dx: rep[1] as i8 as i32, dy: rep[2] as i8 as i32, wheel, buttons: rep[0] & 7 });
-                            }
-                            None => {}
-                        }
-                    }
-                    *len
-                }
-                _ => continue,
-            };
-            if ev.code == CC_STALL {
-                self.recover(slot, dci, 0);
             }
-            self.bulk_queue(slot, dci, small + 3072, len);
         }
     }
 }

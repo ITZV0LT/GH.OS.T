@@ -156,6 +156,9 @@ pub fn panel(cv: &mut Canvas, th: &Theme, r: Rect) {
     if th.shadows {
         cv.shadow(r, th.radius, 160);
     }
-    cv.round_rect(r, th.radius, th.surface, th.alpha);
+    // floating panels get a quarter of the transparency: without a blur behind them, sharp
+    // windows and text showing through look like glitches
+    let alpha = 255 - (255 - th.alpha.min(255)) / 4;
+    cv.round_rect(r, th.radius, th.surface, alpha);
     cv.round_stroke(r, th.radius, th.border, 255);
 }

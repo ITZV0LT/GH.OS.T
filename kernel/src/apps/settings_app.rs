@@ -22,9 +22,16 @@ const T_ISO: u32 = 6;
 const T_USB: u32 = 7;
 const T_TEST_SOUND: u32 = 8;
 const T_DEVMGR: u32 = 9;
+/// + index into the display mode list (0 = automatic)
+const T_MODE: u32 = 2000;
 const T_CAT: u32 = 10;
 const T_DRV: u32 = 300;
 const T_SET: u32 = 1000;
+
+/// Screen modes worth offering (the firmware also lists tiny ones).
+fn display_modes() -> Vec<(usize, usize)> {
+    crate::DISPLAY_MODES.get().cloned().unwrap_or_default().into_iter().filter(|&(w, h)| w >= 1024 && h >= 600).collect()
+}
 
 pub struct SettingsApp {
     cat: usize,
@@ -76,6 +83,10 @@ impl SettingsApp {
         (0..DEFS.len())
             .filter(|&i| {
                 let d = &DEFS[i];
+                // planned options stay out of the way unless asked for (Developer)
+                if !d.live && !settings::on("dev_show_upcoming") {
+                    return false;
+                }
                 if q.is_empty() {
                     d.cat == self.current()
                 } else {
@@ -278,6 +289,44 @@ impl SettingsApp {
                 Self::info_card(cv, th, x, y, w, "Watchdog", &rows);
             }
             Cat::Drivers => self.draw_drivers(cv, th, x, y, w, sys),
+            Cat::Display => {
+                let fb = &info.fb;
+                // anything that isn't "WIDTHxHEIGHT" means automatic (as at boot)
+                let chosen = sys.vfs.read_string("/system/config/display.txt").ok().map(|s| s.trim().to_string()).filter(|s| {
+                    s.split_once('x').is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok())
+                });
+                let rows = alloc::vec![
+                    ("Resolution".into(), format!("{} x {}", fb.width, fb.height)),
+                    ("Chosen".into(), match chosen.clone() {
+                        Some(c) if c == format!("{}x{}", fb.width, fb.height) => format!("{} (in use)", c.replace('x', " x ")),
+                        Some(c) => format!("{} (from the next start)", c.replace('x', " x ")),
+                        None => "Automatic: the largest up to 1920 x 1080".into(),
+                    }),
+                ];
+                Self::info_card(cv, th, x, y, w, "Screen", &rows);
+                font::draw(cv, x, *y, "Screen resolution (takes effect after a restart)", th.dim, Style::Small);
+                *y += 24;
+                let modes = display_modes();
+                let mut labels: Vec<(String, bool)> = alloc::vec![("Automatic".into(), chosen.is_none())];
+                for (mw, mh) in &modes {
+                    let s = format!("{mw}x{mh}");
+                    labels.push((format!("{mw} x {mh}"), chosen.as_deref() == Some(s.as_str())));
+                }
+                let (mut bx, mut by) = (x, *y);
+                for (i, (label, on)) in labels.iter().enumerate() {
+                    let bw = font::width(label, Style::Bold) + 28;
+                    if bx + bw > x + w {
+                        bx = x;
+                        by += 42;
+                    }
+                    let b = Rect::new(bx, by, bw, 34);
+                    let tag = T_MODE + i as u32;
+                    self.hits.add(b, tag);
+                    widgets::button(cv, th, b, label, *on, self.hover == Some(tag));
+                    bx += bw + 8;
+                }
+                *y = by + 54;
+            }
             Cat::Power => {
                 let bat = crate::acpi::battery();
                 let rows = alloc::vec![
@@ -320,18 +369,18 @@ impl SettingsApp {
                 let rows = alloc::vec![
                     ("System".into(), format!("GH.OS.T {} ({size})", crate::VERSION)),
                     ("Carries over".into(), if chosen.is_empty() { "nothing: a standard installation ISO".to_string() } else { chosen.join(", ") }),
-                    ("USB drives".into(), if usb.is_empty() { "none plugged in".to_string() } else { usb.iter().map(|u| u.1.clone()).collect::<Vec<_>>().join(", ") }),
+                    ("USB drives and SD cards".into(), if usb.is_empty() { "none plugged in".to_string() } else { usb.iter().map(|u| u.1.clone()).collect::<Vec<_>>().join(", ") }),
                     ("Last result".into(), crate::bootmaker::last().unwrap_or_else(|| "-".into())),
                 ];
                 Self::info_card(cv, th, x, y, w, "Bootable media", &rows);
                 let b1 = Rect::new(x, *y, 190, 36);
                 self.hits.add(b1, T_ISO);
                 widgets::button(cv, th, b1, "Save ISO file...", true, self.hover == Some(T_ISO));
-                let b2 = Rect::new(x + 202, *y, 220, 36);
+                let b2 = Rect::new(x + 202, *y, font::width("Write to a USB drive or SD card...", Style::Bold) + 32, 36);
                 if !usb.is_empty() {
                     self.hits.add(b2, T_USB);
                 }
-                widgets::button(cv, th, b2, "Write to USB drive...", false, !usb.is_empty() && self.hover == Some(T_USB));
+                widgets::button(cv, th, b2, "Write to a USB drive or SD card...", false, !usb.is_empty() && self.hover == Some(T_USB));
                 *y += 50;
                 *y += font::draw_wrapped(
                     cv,
@@ -351,31 +400,51 @@ impl SettingsApp {
         *y += font::draw_wrapped(cv, x, *y, "Each driver is an independent module. Turn one off to stop it and keep it disabled. Add drivers in kernel/src/drivers (see docs/DRIVERS.md).", th.dim, Style::Body, w) + 14;
         for (i, e) in sys.drivers.entries.iter().enumerate() {
             let m = e.driver.manifest();
-            let r = Rect::new(x, *y, w, 92);
+            // description and live details get full-width lines of their own, so they never collide
+            let text_w = w - 62 - 20;
+            let mut desc = font::wrap(m.description, text_w, Style::Body);
+            desc.truncate(2);
+            // "0 card(s)" and the like say nothing for a driver without hardware
+            let details = if e.state == State::NoDevice { String::new() } else { e.driver.details() };
+            let h = 62 + desc.len() as i32 * 20 + if details.is_empty() { 0 } else { 22 } + 8;
+            let r = Rect::new(x, *y, w, h);
             cv.round_rect(r, th.radius, th.surface2, 255);
             cv.round_stroke(r, th.radius, th.border, 255);
             icons::draw(cv, Icon::Chip, Rect::new(r.x + 18, r.y + 18, 28, 28), th.accent);
-            font::draw_fit(cv, r.x + 62, r.y + 14, m.name, th.text, Style::Bold, r.w - 260);
-            let meta = format!("{}  ·  v{}  ·  {}", m.id, m.version, m.kind.name());
-            font::draw_fit(cv, r.x + 62, r.y + 36, &meta, th.faint, Style::Body, r.w - 260);
-            font::draw_fit(cv, r.x + 62, r.y + 58, m.description, th.dim, Style::Body, r.w - 260);
             let (fg, bg) = match &e.state {
                 State::Running => (th.on_accent, th.ok),
                 State::Failed(_) => (0xFFFFFF, th.bad),
                 State::Disabled | State::Stopped => (th.text, th.hover),
                 State::NoDevice => (th.text, th.hover),
             };
-            let label = e.state.label();
+            let mut label = e.state.label();
+            if font::width(&label, Style::Body) > 220 {
+                label = String::from("Failed");
+            }
             let pw = font::width(&label, Style::Body) + 14;
+            let head_w = r.w - 62 - 100 - pw;
+            font::draw_fit(cv, r.x + 62, r.y + 14, m.name, th.text, Style::Bold, head_w);
+            let meta = format!("{}  ·  v{}  ·  {}", m.id, m.version, m.kind.name());
+            font::draw_fit(cv, r.x + 62, r.y + 36, &meta, th.faint, Style::Body, head_w);
+            let mut ly = r.y + 60;
+            for l in &desc {
+                font::draw_fit(cv, r.x + 62, ly, l, th.dim, Style::Body, text_w);
+                ly += 20;
+            }
+            if !details.is_empty() {
+                let shown = match &e.state {
+                    State::Failed(why) => format!("{why}  ·  {details}"),
+                    _ => details.clone(),
+                };
+                font::draw_fit(cv, r.x + 62, ly + 2, &shown, if matches!(e.state, State::Failed(_)) { th.bad } else { th.accent }, Style::Body, text_w);
+            } else if let State::Failed(why) = &e.state {
+                font::draw_fit(cv, r.x + 62, ly + 2, why, th.bad, Style::Body, text_w);
+            }
             widgets::pill(cv, r.right() - 90 - pw, r.y + 16, &label, fg, bg);
             let tr = Rect::new(r.right() - 70, r.y + 10, 50, 36);
             self.hits.add(tr, T_DRV + i as u32);
             widgets::toggle(cv, th, tr, e.state == State::Running, true);
-            let details = e.driver.details();
-            if !details.is_empty() {
-                font::draw_fit(cv, r.right() - 230, r.y + 58, &details, th.dim, Style::Body, 210);
-            }
-            *y += 104;
+            *y += h + 10;
         }
     }
 
@@ -477,10 +546,6 @@ impl App for SettingsApp {
                 self.scroll = (y + self.scroll - content.y - 120).max(0);
                 self.pending_scroll_to = None;
             }
-            let card = Rect::new(x, y, w, if d.desc.is_empty() { 52 } else { 66 });
-            let hl = self.highlight == Some(d.key);
-            cv.round_rect(card, th.radius, if hl { blend(th.surface2, th.accent, 40) } else { th.surface2 }, 255);
-            cv.round_stroke(card, th.radius, if hl { th.accent } else { th.border }, 255);
             // the control on the right decides how much room the label and description get
             let ctrl_w = match d.kind {
                 Kind::Toggle if d.key == "auto_update" => 280,
@@ -488,14 +553,25 @@ impl App for SettingsApp {
                 Kind::Choice(_) => 310,
                 Kind::Slider { .. } => 320,
             };
-            let pill_w = if d.live { 0 } else { font::width("coming soon", Style::Body) + 26 };
-            let text_w = card.w - ctrl_w - 30;
-            let lw = font::draw_fit(cv, card.x + 20, card.y + if d.desc.is_empty() { 17 } else { 13 }, d.label, th.text, Style::Body, text_w - pill_w);
-            if !d.live {
-                widgets::pill(cv, card.x + 32 + lw, card.y + if d.desc.is_empty() { 16 } else { 12 }, "coming soon", th.dim, th.hover);
+            let text_w = w - ctrl_w - 30;
+            // long descriptions wrap (up to three lines) instead of being cut off
+            let mut desc = if d.desc.is_empty() { Vec::new() } else { font::wrap(d.desc, text_w, Style::Body) };
+            if desc.len() > 3 {
+                desc.truncate(3);
+                let last = desc[2].clone() + " ...";
+                desc[2] = last;
             }
-            if !d.desc.is_empty() {
-                font::draw_fit(cv, card.x + 20, card.y + 36, d.desc, th.faint, Style::Body, text_w);
+            let card = Rect::new(x, y, w, if desc.is_empty() { 52 } else { 48 + desc.len() as i32 * 18 });
+            let hl = self.highlight == Some(d.key);
+            cv.round_rect(card, th.radius, if hl { blend(th.surface2, th.accent, 40) } else { th.surface2 }, 255);
+            cv.round_stroke(card, th.radius, if hl { th.accent } else { th.border }, 255);
+            let pill_w = if d.live { 0 } else { font::width("coming soon", Style::Body) + 26 };
+            let lw = font::draw_fit(cv, card.x + 20, card.y + if desc.is_empty() { 17 } else { 13 }, d.label, th.text, Style::Body, text_w - pill_w);
+            if !d.live {
+                widgets::pill(cv, card.x + 32 + lw, card.y + if desc.is_empty() { 16 } else { 12 }, "coming soon", th.dim, th.hover);
+            }
+            for (k, line) in desc.iter().enumerate() {
+                font::draw_fit(cv, card.x + 20, card.y + 36 + k as i32 * 18, line, th.faint, Style::Body, text_w);
             }
             let v = settings::get(d.key);
             let base = T_SET + i as u32 * 4;
@@ -570,6 +646,14 @@ impl App for SettingsApp {
                         Ok(d) => sys.notify("Clock synced", &if d.abs() <= 1 { "Your clock was already right.".to_string() } else { format!("Your clock was off by {} s.", d.abs()) }, crate::apps::Level::Success),
                         Err(e) => sys.notify("Couldn't sync the clock", &e, crate::apps::Level::Warning),
                     },
+                    t if (T_MODE..T_MODE + 200).contains(&t) => {
+                        let i = (t - T_MODE) as usize;
+                        let modes = display_modes();
+                        let text = if i == 0 { String::new() } else { modes.get(i - 1).map(|(mw, mh)| format!("{mw}x{mh}")).unwrap_or_default() };
+                        let ok = if text.is_empty() { sys.vfs.remove("/system/config/display.txt").is_ok() || sys.vfs.read("/system/config/display.txt").is_err() } else { sys.vfs.write("/system/config/display.txt", text.as_bytes()).is_ok() };
+                        let msg = if !ok { "Couldn't save the choice (is the boot drive read-only?)".to_string() } else if text.is_empty() { "Automatic resolution from the next start".to_string() } else { format!("{} from the next start", text.replace('x', " x ")) };
+                        sys.notify("Screen resolution", &msg, if ok { crate::apps::Level::Success } else { crate::apps::Level::Warning });
+                    }
                     T_TEST_SOUND => {
                         crate::audio::play(&crate::audio::sounds::clip(crate::audio::sounds::Sys::Startup));
                     }

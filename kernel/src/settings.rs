@@ -217,7 +217,7 @@ pub static DEFS: &[Def] = &[
     d!("net_enabled", Network, "General", "Networking", "", T, ON, false),
     d!("eth_enabled", Network, "Ethernet", "Ethernet", "Killer E2600 / Realtek / Intel / virtio.", T, ON, false),
     d!("wifi_enabled", Network, "Wi-Fi", "Wi-Fi", "Intel AX200 (needs firmware module).", T, ON, false),
-    d!("wifi_autoconnect", Network, "Wi-Fi", "Connect to known networks", "", T, ON, false),
+    d!("wifi_autoconnect", Network, "Wi-Fi", "Connect to known networks", "Join saved networks automatically when they're in range.", T, ON, true),
     d!("dhcp", Network, "Addressing", "Automatic IP (DHCP)", "", T, ON, false),
     d!("ipv6", Network, "Addressing", "IPv6", "", T, ON, false),
     d!("dns", Network, "Addressing", "DNS server", "", C(&["Automatic", "Cloudflare 1.1.1.1", "Quad9 9.9.9.9", "Google 8.8.8.8"]), 0, false),
@@ -244,7 +244,7 @@ pub static DEFS: &[Def] = &[
     d!("term_history_keep", Privacy, "History", "Keep terminal history", "", T, OFF, true),
     d!("telemetry", Privacy, "Data", "Telemetry", "GH.OS.T never sends data anywhere. This cannot be turned on.", C(&["Off (always)"]), 0, true),
     d!("crash_logs", Privacy, "Data", "Save crash logs locally", "", T, ON, false),
-    d!("lock_screen", Privacy, "Lock", "Lock screen on wake", "", T, OFF, false),
+    d!("lock_on_wake", Privacy, "Lock", "Lock when the screen turns off", "Ask for the password after the lid closes or the screen turns off (accounts with a password).", T, ON, true),
     // ---------------------------------------------------------------- Date & time
     d!("timezone", DateTime, "Time zone", "Time zone", "Daylight saving time is applied automatically.", C(crate::tz::NAMES), crate::tz::UTC_INDEX, true),
     d!("rtc_local", DateTime, "Time zone", "Hardware clock uses local time", "On for PCs that also run Windows.", T, ON, true),
@@ -258,7 +258,7 @@ pub static DEFS: &[Def] = &[
     d!("sticky_keys", Accessibility, "Keyboard", "Sticky keys", "", T, OFF, false),
     d!("screen_reader", Accessibility, "Hearing", "Screen reader", "Needs audio drivers.", T, OFF, false),
     // ---------------------------------------------------------------- Power
-    d!("idle_dim", Power, "Screen", "Dim screen after", "0 = never", sl(0, 60, 1, " min"), 0, true),
+    d!("idle_dim", Power, "Screen", "Dim screen after", "Dims the screen when the computer isn't used for a while.", sl(0, 60, 1, " min"), 0, true),
     d!("power_button", Power, "Buttons", "When I press the power button", "", C(&["Ask what to do", "Shut down", "Turn off the screen and lock", "Do nothing"]), 0, true),
     d!("lid_action", Power, "Buttons", "When I close the lid", "", C(&["Turn off the screen and lock", "Do nothing", "Shut down"]), 0, true),
     d!("cpu_idle", Power, "Processor", "Idle CPU when nothing happens", "Halt the CPU between timer ticks (saves power and heat).", T, ON, true),
@@ -279,6 +279,7 @@ pub static DEFS: &[Def] = &[
     d!("term_scrollback", Terminal, "Behavior", "Scrollback", "", sl(100, 5000, 100, " lines"), 1000, true),
     // ---------------------------------------------------------------- Developer
     d!("dev_serial", Developer, "Debugging", "Mirror log to serial port", "", T, ON, true),
+    d!("dev_show_upcoming", Developer, "Settings", "Show settings that aren't available yet", "Lists planned options, marked \"coming soon\", in every category.", T, OFF, true),
     d!("dev_slow_anim", Developer, "Debugging", "Slow-motion animations", "Plays every animation 10x slower.", T, OFF, true),
     d!("dev_redraw", Developer, "Debugging", "Flash redrawn regions", "", T, OFF, true),
     d!("dev_driver_notify", Developer, "Drivers", "Allow disabling essential drivers", "Without confirmation.", T, OFF, true),
@@ -348,6 +349,7 @@ pub fn value_label(d: &Def, v: i32) -> String {
     match d.kind {
         Kind::Toggle => if v != 0 { "On" } else { "Off" }.into(),
         Kind::Choice(opts) => opts.get(v as usize).copied().unwrap_or("?").into(),
+        Kind::Slider { .. } if v == 0 && d.key == "idle_dim" => "Never".into(),
         Kind::Slider { unit, .. } => alloc::format!("{v}{unit}"),
     }
 }

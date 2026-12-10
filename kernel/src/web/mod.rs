@@ -392,15 +392,16 @@ pub fn home_page(tor: bool) -> String {
     } else {
         "<p class=t>Tor is <b>off</b>: sites see your real IP address. Turn it on with the onion button in the toolbar.</p>"
     };
+    let accent = crate::settings::ACCENTS[crate::settings::get("accent") as usize % crate::settings::ACCENTS.len()].1 & 0xFF_FFFF;
     alloc::format!(
         "<html><head><title>New tab</title><style>
 body{{background:#0b1118;color:#cfefff;margin:0;font-family:sans-serif}}
 .wrap{{max-width:640px;margin:0 auto;padding:70px 20px}}
-h1{{font-size:44px;color:#3ee6ff;margin:0 0 6px}}
+h1{{font-size:44px;color:#{accent:06x};margin:0 0 6px}}
 .sub{{color:#86a3b4;margin:0 0 28px}}
 input{{width:440px}}
 .t{{color:#86a3b4;font-size:14px;margin-top:22px}}
-a{{color:#3ee6ff}}
+a{{color:#{accent:06x}}}
 ul{{padding-left:22px}} li{{margin:6px 0}}
 </style></head><body><div class=wrap>
 <h1>GH.OS.T</h1><p class=sub>Search privately with DuckDuckGo, or type an address.</p>
@@ -421,7 +422,7 @@ ul{{padding-left:22px}} li{{margin:6px 0}}
 pub fn error_page(url: &str, why: &str) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;");
     alloc::format!(
-        "<html><head><title>Can't open this page</title><style>body{{background:#ffffff;color:#222;font-family:sans-serif;margin:0}}.w{{max-width:620px;margin:0 auto;padding:80px 20px}}h1{{font-size:28px}}.u{{color:#666}}</style></head><body><div class=w><h1>Can't open this page</h1><p class=u>{}</p><p>{}</p></div></body></html>",
+        "<html><head><title>Can't open this page</title><style>body{{background:#0b1118;color:#cfefff;font-family:sans-serif;margin:0}}.w{{max-width:620px;margin:0 auto;padding:80px 20px}}h1{{font-size:28px}}.u{{color:#86a3b4}}</style></head><body><div class=w><h1>Can't open this page</h1><p class=u>{}</p><p>{}</p></div></body></html>",
         esc(url),
         esc(why)
     )

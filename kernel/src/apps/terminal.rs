@@ -168,8 +168,9 @@ impl Session {
         let arg0 = args.first().copied().unwrap_or("");
         match cmd {
             "help" => {
+                let col = HELP.iter().map(|(c, _)| c.chars().count()).max().unwrap_or(0) + 2;
                 for (c, d) in HELP {
-                    self.out(&format!("  {c:<32} {d}"), Tone::Normal);
+                    self.out(&format!("  {c:<col$} {d}"), Tone::Normal);
                 }
             }
             "clear" | "cls" => self.lines.clear(),

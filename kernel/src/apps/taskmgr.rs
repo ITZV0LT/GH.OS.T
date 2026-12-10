@@ -765,7 +765,7 @@ impl TaskManager {
                 ("Processes".into(), format!("{}", sys.windows.len() + 1)),
                 ("Up time".into(), format!("{}:{:02}:{:02}:{:02}", up / 86400, up / 3600 % 24, up / 60 % 60, up % 60)),
                 ("Logical processors".into(), format!("{logical}")),
-                ("Virtualization".into(), if hv { "Virtual machine".into() } else { "Physical PC".into() }),
+                ("Virtualization".into(), if hv { "In a VM".into() } else { "Physical PC".into() }),
                 ("Timer interrupts".into(), format!("{}", crate::interrupts::ticks())),
                 ("Drivers running".into(), format!("{}", sys.drivers.entries.iter().filter(|e| e.state == State::Running).count())),
             ],

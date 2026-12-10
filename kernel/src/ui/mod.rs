@@ -1664,7 +1664,9 @@ impl Desktop {
         if self.screen_off {
             return;
         }
-        self.lock_if_protected();
+        if settings::on("lock_on_wake") {
+            self.lock_if_protected();
+        }
         self.screen_off = true;
         self.screen_off_at = crate::time::uptime_ms();
         self.screen_off_mods = crate::input::modifier_changes();
@@ -2017,19 +2019,43 @@ impl Desktop {
         if q.is_empty() {
             return out;
         }
+        // best first: the name starts with the query, then a word in it does, then it contains
+        // the query anywhere, then only a keyword matches
+        let rank = |name: &str, keywords: &str| -> Option<u8> {
+            let n = name.to_lowercase();
+            if n.starts_with(&q) {
+                Some(0)
+            } else if n.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&q)) {
+                Some(1)
+            } else if n.contains(&q) {
+                Some(2)
+            } else if keywords.split(' ').any(|k| k.starts_with(&q)) {
+                Some(3)
+            } else if keywords.contains(&q) {
+                Some(4)
+            } else {
+                None
+            }
+        };
+        let mut found: Vec<(u8, SearchResult)> = Vec::new();
         for &id in apps::ALL_APPS {
-            if id.name().to_lowercase().contains(&q) || id.keywords().contains(&q) {
-                out.push(SearchResult::App(id));
+            // the short name on the Home grid ("Archives", "Disks") counts as a name too
+            let r = [rank(id.name(), id.keywords()), rank(&short_name(id), "")].into_iter().flatten().min();
+            if let Some(r) = r {
+                found.push((r, SearchResult::App(id)));
             }
         }
-        for d in settings::DEFS {
-            if out.len() >= 14 {
-                break;
-            }
-            if d.label.to_lowercase().contains(&q) {
-                out.push(SearchResult::Setting(d.key, d.label));
+        found.sort_by_key(|f| f.0);
+        out.extend(found.into_iter().map(|f| f.1));
+        let mut found: Vec<(u8, SearchResult)> = Vec::new();
+        for d in settings::DEFS.iter().filter(|d| d.live || settings::on("dev_show_upcoming")) {
+            if let Some(r) = rank(d.label, "") {
+                found.push((r, SearchResult::Setting(d.key, d.label)));
             }
         }
+        found.sort_by_key(|f| f.0);
+        let room = 14usize.saturating_sub(out.len());
+        out.extend(found.into_iter().take(room).map(|f| f.1));
         if settings::on("home_search_files") {
             let mut stack = alloc::vec![String::from("/home/ghost")];
             let mut found = 0;
@@ -2446,8 +2472,8 @@ impl Desktop {
             Flyout::Calendar => self.fade_layer(fr, ft, 14, |me| me.draw_center(&th)),
             Flyout::None => {}
         }
-        // Banners wait while a flyout (notification center, network) is open.
-        if self.flyout == Flyout::None {
+        // Banners wait while the Home menu or a flyout (notification center, network) is open.
+        if self.flyout == Flyout::None && !self.home {
             self.draw_toasts(&th);
         }
         self.draw_tooltip(&th);
@@ -2456,9 +2482,11 @@ impl Desktop {
         }
         if self.menu.is_some() {
             let (w, h, t) = (self.w, self.h, self.menu_t);
+            // menus stay above the taskbar
+            let usable = h - self.taskbar_h();
             self.fade_layer(Rect::new(0, 0, w, h), t, -8, |me| {
                 if let Some(m) = &mut me.menu {
-                    m.draw(&mut me.back, &th, Rect::new(0, 0, w, h));
+                    m.draw(&mut me.back, &th, Rect::new(0, 0, w, usable));
                 }
             });
         }
@@ -3065,7 +3093,9 @@ impl Desktop {
         for (k, (r, lines)) in rects.into_iter().enumerate() {
             let i = n - 1 - k;
             let t = &self.toasts[i];
-            widgets::panel(&mut self.back, th, r);
+            // nearly opaque: the bright wallpaper title showing through looks like a glitch
+            let solid = Theme { alpha: th.alpha.max(248), ..th.clone() };
+            widgets::panel(&mut self.back, &solid, r);
             let color = match t.level {
                 Level::Info => th.accent,
                 Level::Success => th.ok,

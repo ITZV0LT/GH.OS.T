@@ -72,20 +72,43 @@ pub fn boot_info() -> &'static BootInfo {
     BOOT.get().expect("boot info not initialized")
 }
 
-/// Pick the best display mode up to 1920x1080 and return the framebuffer.
+/// Display modes the firmware offers (width, height), for Settings > Display.
+pub static DISPLAY_MODES: spin::Once<Vec<(usize, usize)>> = spin::Once::new();
+
+/// The resolution chosen in Settings > Display (\GHOST\config\display.txt, "1366x768"), read
+/// from the boot drive while the firmware can still do it.
+fn wanted_mode() -> Option<(usize, usize)> {
+    let sfs = boot::get_image_file_system(boot::image_handle()).ok()?;
+    let mut fs = uefi::fs::FileSystem::new(sfs);
+    let d = fs.read(uefi::cstr16!("GHOST\\config\\display.txt")).ok()?;
+    let s = core::str::from_utf8(&d).ok()?.trim();
+    let (w, h) = s.split_once('x')?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// Pick the display mode (the one chosen in Settings, else the largest up to 1920x1080) and
+/// return the framebuffer.
 fn setup_display() -> Option<FrameBuffer> {
+    let want = wanted_mode();
     let handle = boot::get_handle_for_protocol::<GraphicsOutput>().ok()?;
     let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(handle).ok()?;
-    let best = gop
-        .modes()
-        .filter(|m| {
-            let (w, h) = m.info().resolution();
-            w <= 1920 && h <= 1080 && matches!(m.info().pixel_format(), PixelFormat::Rgb | PixelFormat::Bgr)
-        })
-        .max_by_key(|m| {
-            let (w, h) = m.info().resolution();
-            w * h
-        });
+    let usable = |m: &uefi::proto::console::gop::Mode| matches!(m.info().pixel_format(), PixelFormat::Rgb | PixelFormat::Bgr);
+    let mut modes: Vec<(usize, usize)> = gop.modes().filter(usable).map(|m| m.info().resolution()).collect();
+    modes.sort_unstable();
+    modes.dedup();
+    DISPLAY_MODES.call_once(|| modes);
+    let chosen = want.and_then(|w| gop.modes().filter(usable).find(|m| m.info().resolution() == w));
+    let best = chosen.or_else(|| {
+        gop.modes()
+            .filter(|m| {
+                let (w, h) = m.info().resolution();
+                w <= 1920 && h <= 1080 && usable(m)
+            })
+            .max_by_key(|m| {
+                let (w, h) = m.info().resolution();
+                w * h
+            })
+    });
     if let Some(m) = best {
         let _ = gop.set_mode(&m);
     }

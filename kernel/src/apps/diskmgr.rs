@@ -82,7 +82,7 @@ impl App for DiskManager {
         let palette = [th.accent, 0xA97CFF, 0x3DFFB0, 0xFFB547, 0xFF6B9A, 0x7FB2FF];
         let disks = volumes::disks();
         if disks.is_empty() {
-            y += font::draw_wrapped(cv, x, y, "No disks found. Storage drivers: Settings > Drivers (AHCI, NVMe; USB next).", th.dim, Style::Body, w) + 10;
+            y += font::draw_wrapped(cv, x, y, "No disks found. The storage drivers are in Settings > Drivers.", th.dim, Style::Body, w) + 10;
         }
         for (d, vols) in &disks {
             let icon = match d.bus {
@@ -110,9 +110,23 @@ impl App for DiskManager {
                 let row = Rect::new(x, y, w, 52);
                 cv.round_rect(row, th.radius.min(8), th.surface2, 255);
                 cv.round_rect(Rect::new(row.x + 12, row.y + 21, 10, 10), 2, palette[k % palette.len()], 255);
+                let buttons: Vec<(&str, u32, bool)> = if v.mount.is_some() {
+                    if v.is_boot { alloc::vec![("Open", 0, true)] } else { alloc::vec![("Unmount", 3, false), ("Open", 0, true)] }
+                } else if v.fs_type.is_some() {
+                    let mut b = alloc::vec![("Read-only", 2, false)];
+                    if v.can_write {
+                        b.push(("Mount", 1, true));
+                    }
+                    b
+                } else {
+                    Vec::new()
+                };
+                // the text gets whatever the buttons leave
+                let buttons_w: i32 = buttons.iter().map(|b| font::width(b.0, Style::Bold) + 34).sum();
+                let text_w = row.w - 34 - 16 - buttons_w;
                 let fs_name = v.fs_type.or(v.part.fs).unwrap_or("Unknown / raw");
                 let title = format!("{}  ·  {}  ·  {}", v.display_name(), fs_name, fs::human_size(v.part.byte_len()));
-                font::draw_fit(cv, row.x + 34, row.y + 8, &title, th.text, Style::Bold, row.w - 380);
+                font::draw_fit(cv, row.x + 34, row.y + 8, &title, th.text, Style::Bold, text_w);
                 let mut status = format!("#{} {}", v.part.index, v.part.type_name);
                 if v.part.system {
                     status.push_str("  ·  system partition");
@@ -126,19 +140,8 @@ impl App for DiskManager {
                     None => status.push_str("  ·  not mounted"),
                 }
                 let sc = if v.mount.is_some() { th.ok } else { th.dim };
-                font::draw_fit(cv, row.x + 34, row.y + 29, &status, sc, Style::Body, row.w - 380);
+                font::draw_fit(cv, row.x + 34, row.y + 29, &status, sc, Style::Body, text_w);
                 let mut bx = row.right() - 12;
-                let buttons: Vec<(&str, u32, bool)> = if v.mount.is_some() {
-                    if v.is_boot { alloc::vec![("Open", 0, true)] } else { alloc::vec![("Unmount", 3, false), ("Open", 0, true)] }
-                } else if v.fs_type.is_some() {
-                    let mut b = alloc::vec![("Read-only", 2, false)];
-                    if v.can_write {
-                        b.push(("Mount", 1, true));
-                    }
-                    b
-                } else {
-                    Vec::new()
-                };
                 for (label, code, primary) in buttons {
                     let bw = font::width(label, Style::Bold) + 26;
                     bx -= bw;

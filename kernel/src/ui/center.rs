@@ -155,7 +155,9 @@ impl Desktop {
             font::draw(&mut self.back, card.right() - tw - 40, card.y + 11, &t, th.faint, Style::Small);
             let lines = font::wrap(&h.body, card.w - 56, Style::Small);
             for (j, l) in lines.iter().take(2).enumerate() {
-                font::draw_fit(&mut self.back, card.x + 42, card.y + 32 + j as i32 * 17, l, th.dim, Style::Small, card.w - 56);
+                // more than fits: end the second line with an ellipsis
+                let l = if j == 1 && lines.len() > 2 { alloc::format!("{l} ...") } else { l.clone() };
+                font::draw_fit(&mut self.back, card.x + 42, card.y + 32 + j as i32 * 17, &l, th.dim, Style::Small, card.w - 56);
             }
             let xb = Rect::new(card.right() - 32, card.y + 6, 26, 26);
             let tag = T_NOTE_X + i as u32;

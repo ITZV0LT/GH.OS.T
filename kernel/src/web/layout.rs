@@ -639,6 +639,8 @@ impl Ctx<'_> {
                 Align::Right => (w - used).max(0),
                 Align::Left => 0,
             };
+            // underline the spaces between words of one link too: (end x, underline y, color, link)
+            let mut prev_ul: Option<(i32, i32, u32, Option<String>)> = None;
             for (px, p) in line.drain(..) {
                 match p {
                     Piece::Word { text, w: ww, st, link, .. } => {
@@ -650,6 +652,17 @@ impl Ctx<'_> {
                         }
                         if let Some(l) = &link {
                             me.page.links.push((Rect::new(tx, *cy, ww + 4, h), l.clone()));
+                        }
+                        let uy = ty + f.height() + 1;
+                        if st.underline {
+                            if let Some((ex, py, pc, pl)) = &prev_ul {
+                                if *py == uy && *pc == st.color && *pl == link && tx > *ex && tx - *ex < 40 {
+                                    me.page.items.push(Item::Fill { r: Rect::new(*ex, uy, tx - *ex, 1), color: st.color, radius: 0 });
+                                }
+                            }
+                            prev_ul = Some((tx + ww, uy, st.color, link.clone()));
+                        } else {
+                            prev_ul = None;
                         }
                         me.page.items.push(Item::Text { x: tx, y: ty, text, color: st.color, font: f, underline: st.underline, strike: st.strike });
                     }

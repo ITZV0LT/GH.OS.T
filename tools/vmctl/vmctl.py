@@ -3,8 +3,9 @@
     python tools/vmctl/vmctl.py shot out.png [scale] [x,y,w,h]   screenshot (PNG, optional crop)
     python tools/vmctl/vmctl.py type "text"                     type text (PS/2 or USB keyboard)
     python tools/vmctl/vmctl.py keys ret meta_l-s ...           press keys (QEMU key names)
-    python tools/vmctl/vmctl.py click X Y [right|double]        absolute pointer click (1920x1080)
+    python tools/vmctl/vmctl.py click X Y [right|double]        absolute pointer click (screen pixels; set VMCTL_SCREEN=1360x768 for other modes)
     python tools/vmctl/vmctl.py move X Y                        absolute pointer move
+    python tools/vmctl/vmctl.py wheel X Y N                     scroll N notches (negative: up)
     python tools/vmctl/vmctl.py mouse DX DY                     relative mouse move
     python tools/vmctl/vmctl.py cmd "monitor command"           e.g. cmd quit
 """
@@ -89,7 +90,11 @@ def ppm_to_png(src, dst, scale=1, crop=None):
 
 KEYMAP = {" ": "spc", "\n": "ret", "-": "minus", "=": "equal", ".": "dot", ",": "comma", "/": "slash",
           ";": "semicolon", "'": "apostrophe", "[": "bracket_left", "]": "bracket_right", "\\": "backslash",
-          ":": "shift-semicolon", "_": "shift-minus", "~": "shift-grave_accent", "`": "grave_accent"}
+          ":": "shift-semicolon", "_": "shift-minus", "~": "shift-grave_accent", "`": "grave_accent",
+          "!": "shift-1", "@": "shift-2", "#": "shift-3", "$": "shift-4", "%": "shift-5", "^": "shift-6",
+          "&": "shift-7", "*": "shift-8", "(": "shift-9", ")": "shift-0", "+": "shift-equal",
+          "{": "shift-bracket_left", "}": "shift-bracket_right", "|": "shift-backslash",
+          "\"": "shift-apostrophe", "<": "shift-comma", ">": "shift-dot", "?": "shift-slash"}
 
 
 def keyname(ch):
@@ -101,8 +106,9 @@ def keyname(ch):
 
 
 def abs_events(x, y):
-    return [{"type": "abs", "data": {"axis": "x", "value": x * 0x7FFF // 1920}},
-            {"type": "abs", "data": {"axis": "y", "value": y * 0x7FFF // 1080}}]
+    sw, sh = (int(v) for v in os.environ.get("VMCTL_SCREEN", "1920x1080").split("x"))
+    return [{"type": "abs", "data": {"axis": "x", "value": x * 0x7FFF // sw}},
+            {"type": "abs", "data": {"axis": "y", "value": y * 0x7FFF // sh}}]
 
 
 def button(b, down):
@@ -132,6 +138,14 @@ def main(a):
         ev = [abs_events(int(a[1]), int(a[2])), "sleep"]
         for _ in range(n):
             ev += [button(b, True), "sleep", button(b, False), "sleep"]
+        qmp(ev)
+    elif op == "wheel":
+        # wheel X Y N: N notches down (negative: up) with the pointer at X, Y
+        n = int(a[3])
+        b = "wheel-down" if n > 0 else "wheel-up"
+        ev = [abs_events(int(a[1]), int(a[2])), "sleep"]
+        for _ in range(abs(n)):
+            ev += [button(b, True), button(b, False), "sleep"]
         qmp(ev)
     elif op == "mouse":
         dx, dy = int(a[1]), int(a[2])
