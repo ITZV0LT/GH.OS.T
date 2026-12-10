@@ -1,8 +1,8 @@
 {
-  "version": "0.3.1",
-  "file": "ghost-0.3.1.efi",
-  "size": 7104512,
-  "sha256": "160ea644039dcbce34dbcb43d8bb7f20d80b2f11a33c2cd6540e09b27afecc0c",
-  "signature": "491dafa2c6318c5d5834641955499bc7f09baa6d0a266ccf9550dd1c33e0c98fbc5e5ac446838087b40f260e35e7501137cc721cc60913b6051deea153b76108",
-  "notes": "Wi-Fi for Realtek RTL8188EE, USB flash drives, keyboards and mice, I2C precision touchpads, battery in the taskbar, Settings > Create bootable media (ISO file or USB stick, with your settings if you want), a Run dialog (Win+R), Win+S and Win+F, type the date and time in setup, and a steadier clock."
+  "version": "0.3.2",
+  "file": "ghost-0.3.2.efi",
+  "size": 7825408,
+  "sha256": "1e7a9e5d92ed43f6aa1236ae0ccdbbe3970ff6c732fa265255ee5b3e3c71c23b",
+  "signature": "c9da294df8957e216f5d527ebd01e3894b71a73f90f8f01e70cc4507e6efbc7a0b39adcfcd22435de60ad96ee6f26f8af4813390e927e34307c531020b6d2d03",
+  "notes": "Sound (Intel HD Audio) with volume, system sounds, a Music player and a Sound Recorder; USB hubs, phone tethering and USB Ethernet; Realtek RTL8188EU USB Wi-Fi dongles; SD cards and eMMC (SDHCI and Realtek card readers); laptop power button, lid, brightness keys and temperatures; Device Manager with every hardware ID; a screen resolution setting; virtio for VMs; faster, more reliable USB keyboards; and many layout fixes on laptop screens."
 }
