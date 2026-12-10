@@ -7,6 +7,8 @@ pub mod diskfs;
 pub mod exfat;
 pub mod ext4;
 pub mod fat;
+pub mod hfsplus;
+pub mod hfsuni;
 pub mod magic;
 pub mod ntfs;
 pub mod media;

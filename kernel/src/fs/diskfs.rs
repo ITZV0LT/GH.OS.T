@@ -4,6 +4,7 @@
 use super::exfat::ExFat;
 use super::ext4::Ext4;
 use super::fat::FatFs;
+use super::hfsplus::HfsPlus;
 use super::ntfs::Ntfs;
 use super::{DirEntry, FileSystem, FsError, FsResult, normalize};
 use crate::storage::PartIo;
@@ -260,6 +261,52 @@ impl Fs for Ntfs<PartIo> {
     }
 }
 
+impl Fs for HfsPlus<PartIo> {
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn type_name(&self) -> &'static str {
+        if self.hfsx { "HFSX" } else { "HFS+" }
+    }
+    fn list(&mut self, path: &str) -> Result<Vec<DirEntry>, String> {
+        Ok(HfsPlus::list(self, path)?.into_iter().map(|e| DirEntry { name: e.name, is_dir: e.is_dir, size: e.size, modified: e.mtime }).collect())
+    }
+    fn stat(&mut self, path: &str) -> Result<DirEntry, String> {
+        let e = HfsPlus::stat(self, path)?;
+        Ok(DirEntry { name: name_of(path), is_dir: e.is_dir, size: e.size, modified: e.mtime })
+    }
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        HfsPlus::read(self, path)
+    }
+    fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        HfsPlus::read_head(self, path, max)
+    }
+    fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        HfsPlus::write(self, path, data)
+    }
+    fn mkdir(&mut self, path: &str) -> Result<(), String> {
+        HfsPlus::mkdir(self, path)
+    }
+    fn remove(&mut self, path: &str) -> Result<(), String> {
+        HfsPlus::remove(self, path)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        HfsPlus::rename(self, from, to)
+    }
+    fn can_write(&self) -> bool {
+        true
+    }
+    fn write_refusal(&self) -> Option<String> {
+        HfsPlus::write_refusal(self).map(|s| s.to_string())
+    }
+    fn set_read_only(&mut self, ro: bool) {
+        HfsPlus::set_read_only(self, ro);
+    }
+    fn writable(&self) -> bool {
+        !self.read_only
+    }
+}
+
 impl Driver {
     /// Try each filesystem driver on the partition.
     pub fn open(io: impl Fn() -> PartIo, read_only: bool) -> Result<Driver, String> {
@@ -268,6 +315,8 @@ impl Driver {
         } else if let Ok(x) = ExFat::open(io(), exfat_clock) {
             Box::new(x)
         } else if let Ok(x) = Ntfs::open(io(), unix_now) {
+            Box::new(x)
+        } else if let Ok(x) = HfsPlus::open(io(), unix_now) {
             Box::new(x)
         } else {
             Box::new(FatFs::open(io(), read_only, fat_clock).map_err(|_| "no supported filesystem".to_string())?)

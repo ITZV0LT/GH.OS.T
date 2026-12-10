@@ -21,6 +21,10 @@ mod ext4;
 mod fat;
 #[path = "../../../kernel/src/fs/ntfs.rs"]
 mod ntfs;
+#[path = "../../../kernel/src/fs/hfsplus.rs"]
+mod hfsplus;
+#[path = "../../../kernel/src/fs/hfsuni.rs"]
+mod hfsuni;
 
 use fat::ByteIo;
 use std::collections::BTreeMap;
@@ -164,6 +168,39 @@ impl Fs for ntfs::Ntfs<Img> {
     }
 }
 
+impl Fs for hfsplus::HfsPlus<Img> {
+    fn kind(&self) -> String {
+        if self.hfsx { "HFSX".into() } else { "HFS+".into() }
+    }
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
+        Ok(hfsplus::HfsPlus::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+    }
+    fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
+        hfsplus::HfsPlus::read(self, p)
+    }
+    fn want_write(&mut self) -> Result<(), String> {
+        if self.set_read_only(false) { Ok(()) } else { Err(self.write_refusal().unwrap_or("refused").to_string()) }
+    }
+    fn write(&mut self, p: &str, d: &[u8]) -> Result<(), String> {
+        hfsplus::HfsPlus::write(self, p, d)
+    }
+    fn mkdir(&mut self, p: &str) -> Result<(), String> {
+        hfsplus::HfsPlus::mkdir(self, p)
+    }
+    fn remove(&mut self, p: &str) -> Result<(), String> {
+        hfsplus::HfsPlus::remove(self, p)
+    }
+    fn rename(&mut self, a: &str, b: &str) -> Result<(), String> {
+        hfsplus::HfsPlus::rename(self, a, b)
+    }
+    fn case_sensitive(&self) -> bool {
+        self.hfsx
+    }
+}
+
 impl Fs for ext4::Ext4<Img> {
     fn kind(&self) -> String {
         self.version.into()
@@ -210,6 +247,11 @@ fn open(path: &str) -> Box<dyn Fs> {
     match ntfs::Ntfs::open(img(path), now) {
         Ok(x) => return Box::new(x),
         Err(e) if !e.starts_with("not an NTFS") => die(&format!("NTFS: {e}")),
+        _ => {}
+    }
+    match hfsplus::HfsPlus::open(img(path), now) {
+        Ok(x) => return Box::new(x),
+        Err(e) if !e.starts_with("not an HFS+") => die(&format!("HFS+: {e}")),
         _ => {}
     }
     if let Ok(x) = ext4::Ext4::open(img(path), now) {
