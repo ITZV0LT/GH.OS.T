@@ -431,7 +431,7 @@ impl Explorer {
         if settings::on("confirm_delete") {
             sys.actions.push(Action::Prompt {
                 title: if p.len() == 1 { "Delete this item?".into() } else { format!("Delete {} items?", p.len()) },
-                body: format!("{what} will be permanently deleted."),
+                body: crate::apps::recycle::fate(&what),
                 buttons: alloc::vec![("Delete".into(), Action::DeletePaths(p)), ("Cancel".into(), Action::Nothing)],
             });
         } else {
@@ -572,7 +572,7 @@ impl Explorer {
         }
         v.push(MenuItem::new("Delete", Action::Prompt {
             title: if multi { format!("Delete {} items?", all.len()) } else { "Delete this item?".into() },
-            body: if multi { "They will be permanently deleted.".into() } else { format!("\"{}\" will be permanently deleted.", rw.name) },
+            body: if multi { crate::apps::recycle::fate("They") } else { crate::apps::recycle::fate(&format!("\"{}\"", rw.name)) },
             buttons: alloc::vec![("Delete".into(), Action::DeletePaths(all.clone())), ("Cancel".into(), Action::Nothing)],
         }).hint("Del").enabled(!ro));
         v.push(MenuItem::sep());

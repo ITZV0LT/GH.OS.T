@@ -11,6 +11,7 @@ pub mod imageview;
 pub mod installer;
 pub mod music;
 pub mod recorder;
+pub mod recycle;
 pub mod run;
 pub mod settings_app;
 pub mod taskmgr;
@@ -49,6 +50,7 @@ pub enum AppId {
     DeviceManager,
     /// Copy and move progress.
     Transfers,
+    RecycleBin,
 }
 
 pub const ALL_APPS: &[AppId] = &[
@@ -65,6 +67,7 @@ pub const ALL_APPS: &[AppId] = &[
     AppId::ImageViewer,
     AppId::Music,
     AppId::Recorder,
+    AppId::RecycleBin,
 ];
 
 impl AppId {
@@ -87,6 +90,7 @@ impl AppId {
             AppId::Recorder => "recorder",
             AppId::DeviceManager => "devmgr",
             AppId::Transfers => "transfers",
+            AppId::RecycleBin => "recycle",
         }
     }
     pub fn from_key(k: &str) -> Option<AppId> {
@@ -110,6 +114,7 @@ impl AppId {
             AppId::Recorder => "Sound Recorder",
             AppId::DeviceManager => "Device Manager",
             AppId::Transfers => "Transfers",
+            AppId::RecycleBin => "Recycle Bin",
         }
     }
     pub fn icon(self) -> Icon {
@@ -130,6 +135,7 @@ impl AppId {
             AppId::Recorder => Icon::Mic,
             AppId::DeviceManager => Icon::Chip,
             AppId::Transfers => Icon::Forward,
+            AppId::RecycleBin => Icon::Trash,
         }
     }
     pub fn keywords(self) -> &'static str {
@@ -150,6 +156,7 @@ impl AppId {
             AppId::Recorder => "sound recorder microphone voice memo record",
             AppId::DeviceManager => "device manager hardware ids pci usb vendor drivers serial number devmgmt system information",
             AppId::Transfers => "copy move transfer progress",
+            AppId::RecycleBin => "recycle bin trash deleted restore undelete",
         }
     }
 }
@@ -178,6 +185,7 @@ pub fn create(id: AppId, arg: Option<String>, sys: &mut Sys) -> Box<dyn App> {
         AppId::Recorder => Box::new(recorder::Recorder::new(sys)),
         AppId::DeviceManager => Box::new(devmgr::DeviceManager::new()),
         AppId::Transfers => Box::new(transfers::TransfersApp::new()),
+        AppId::RecycleBin => Box::new(recycle::RecycleBin::new()),
     }
 }
 
@@ -207,6 +215,8 @@ pub enum Action {
     Reboot,
     /// Shut down (true) or restart now, cancelling any copy still running.
     PowerNow(bool),
+    /// Delete everything in every drive's Recycle Bin for good.
+    EmptyRecycleBin,
     /// Attach a disk image file as a drive.
     AttachImage(String),
     /// Detach an attached disk image (by disk id).

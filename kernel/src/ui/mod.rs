@@ -187,6 +187,8 @@ pub struct Desktop {
     update_boot_done: bool,
     wifi_gen: u64,
     log_saved_ms: u64,
+    /// When the Recycle Bins are next checked for things past 30 days.
+    recycle_purge_at: u64,
     log_saved_total: u64,
     hits: Hits,
     hover: Option<u32>,
@@ -285,6 +287,7 @@ impl Desktop {
             update_boot_done: false,
             wifi_gen: 0,
             log_saved_ms: 0,
+            recycle_purge_at: 60_000,
             log_saved_total: 0,
             hits: Hits::default(),
             hover: None,
@@ -668,14 +671,23 @@ impl Desktop {
             Action::DeletePaths(paths) => {
                 let mut n = 0;
                 for p in &paths {
-                    match self.sys.vfs.remove_all(p) {
+                    match crate::apps::recycle::delete(&mut self.sys, p) {
                         Ok(()) => n += 1,
                         Err(e) => self.sys.notify("Delete failed", &format!("{}: {}", p, e.msg()), Level::Warning),
                     }
                 }
                 if settings::on("notif_files") {
-                    self.sys.notify("Deleted", &format!("{n} item(s) deleted"), Level::Success);
+                    if crate::apps::recycle::enabled() {
+                        self.sys.notify("Moved to the Recycle Bin", &format!("{n} item(s)"), Level::Success);
+                    } else {
+                        self.sys.notify("Deleted", &format!("{n} item(s) deleted"), Level::Success);
+                    }
                 }
+            }
+            Action::EmptyRecycleBin => {
+                let all = crate::apps::recycle::items(&self.sys);
+                let n = all.iter().filter(|it| self.sys.vfs.remove_all(&it.slot).is_ok()).count();
+                self.sys.notify("Recycle Bin emptied", &format!("{n} item(s) deleted for good"), Level::Success);
             }
             Action::SetSetting(k, v) => {
                 if k == "__reset__" {
@@ -888,7 +900,7 @@ impl Desktop {
     }
 
     fn confirm_delete(&mut self, path: String) {
-        let body = format!("\"{}\" will be permanently deleted.", fileops::display_name(crate::fs::file_name(&path)));
+        let body = crate::apps::recycle::fate(&format!("\"{}\"", fileops::display_name(crate::fs::file_name(&path))));
         self.run_action(Action::Prompt {
             title: "Delete this item?".into(),
             body,
@@ -1034,7 +1046,7 @@ impl Desktop {
                 v.push(MenuItem::new("Rename", Action::Ask { title: "Rename".into(), body: "New name:".into(), initial: crate::fs::file_name(&p).into(), ok: "Rename".into(), then: AskThen::Rename(p.clone()) }).hint("F2"));
                 v.push(MenuItem::new("Delete", Action::Prompt {
                     title: "Delete this item?".into(),
-                    body: format!("\"{}\" will be permanently deleted.", item.name),
+                    body: crate::apps::recycle::fate(&format!("\"{}\"", item.name)),
                     buttons: alloc::vec![("Delete".into(), Action::DeletePaths(alloc::vec![p.clone()])), ("Cancel".into(), Action::Nothing)],
                 }).hint("Del"));
                 v.push(MenuItem::sep());
@@ -2221,6 +2233,14 @@ impl Desktop {
         }
         self.update_tick();
         crate::apps::transfers::step(&mut self.sys, 12);
+        // things kept in a Recycle Bin for 30 days go for good: a minute after start, then hourly
+        if now >= self.recycle_purge_at {
+            self.recycle_purge_at = now + 3_600_000;
+            let n = crate::apps::recycle::purge(&mut self.sys);
+            if n > 0 {
+                crate::klog!("recycle bin: {n} item(s) older than 30 days deleted");
+            }
+        }
         // Keep a copy of the system log on the boot drive (\GHOST\config\boot-log.txt, or
         // \GHOST\logs on an installation stick) so problems on real hardware can be read
         // afterwards from another computer.

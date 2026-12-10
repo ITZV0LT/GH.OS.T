@@ -187,6 +187,7 @@ pub static DEFS: &[Def] = &[
     d!("unlock_remember", Storage, "Encryption", "Remember unlocked volumes until shutdown", "", T, OFF, false),
     // ---------------------------------------------------------------- Files
     d!("show_hidden", Files, "View", "Show hidden files", "Files starting with a dot.", T, OFF, true),
+    d!("delete_to_bin", Files, "Deleting", "When you delete files", "The Recycle Bin keeps deleted files for 30 days on the drive they were on, then deletes them for good.", C(&["Delete them permanently", "Move them to the Recycle Bin (kept 30 days)"]), 0, true),
     d!("show_ext", Files, "View", "Show file extensions", "", T, ON, true),
     d!("content_type", Files, "View", "Identify files by content", "Type column comes from the file's real contents.", T, ON, true),
     d!("explorer_layout", Files, "View", "Layout", "Ctrl + mouse wheel also changes it.", C(&["Extra large icons", "Large icons", "Medium icons", "Small icons", "List", "Details", "Tiles", "Content"]), 5, true),
