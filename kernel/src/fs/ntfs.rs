@@ -1,0 +1,2519 @@
+//! NTFS: reads Windows drives (attribute lists, compressed and sparse files, every folder index)
+//! and writes them: create, overwrite, mkdir, delete, rename and move. Self-contained like
+//! `fat.rs` so host tools can test it.
+//!
+//! Writing follows what ntfs-3g has done safely for years. GH.OS.T only writes a volume that
+//! Windows shut down fully (not hibernated, no Fast Startup, nothing waiting in $LogFile, not
+//! marked dirty). On the first change it empties $LogFile so Windows starts a fresh log, it
+//! marks the volume dirty while a change is under way, and it keeps $MFTMirr in step. Folder
+//! indexes are B-trees: a name is added or removed in place when its node has room, and the
+//! index is rebuilt otherwise.
+
+// Shared with host tools, which use parts the kernel does not.
+#![allow(dead_code)]
+
+use super::fat::ByteIo;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+
+/// Wall clock for timestamps: Unix seconds (UTC).
+pub type Now = fn() -> u64;
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// Last modified, Unix seconds (UTC).
+    pub mtime: u64,
+    pub mft: u64,
+}
+
+const AT_STANDARD_INFORMATION: u32 = 0x10;
+const AT_ATTRIBUTE_LIST: u32 = 0x20;
+const AT_FILE_NAME: u32 = 0x30;
+const AT_SECURITY_DESCRIPTOR: u32 = 0x50;
+const AT_VOLUME_NAME: u32 = 0x60;
+const AT_VOLUME_INFORMATION: u32 = 0x70;
+const AT_DATA: u32 = 0x80;
+const AT_INDEX_ROOT: u32 = 0x90;
+const AT_INDEX_ALLOCATION: u32 = 0xA0;
+const AT_BITMAP: u32 = 0xB0;
+const AT_REPARSE_POINT: u32 = 0xC0;
+const AT_END: u32 = 0xFFFF_FFFF;
+
+const MFT_RECORD_IN_USE: u16 = 1;
+const MFT_RECORD_IS_DIR: u16 = 2;
+const FILE_ATTR_ARCHIVE: u32 = 0x20;
+const FILE_ATTR_DIR_INDEX: u32 = 0x1000_0000;
+const VOLUME_IS_DIRTY: u16 = 1;
+/// First MFT record GH.OS.T hands out (below are system files and Windows' reserved ones).
+const FIRST_USER_RECORD: u64 = 64;
+const NS_POSIX: u8 = 0;
+const NS_DOS: u8 = 2;
+const I30: [u16; 4] = [b'$' as u16, b'I' as u16, b'3' as u16, b'0' as u16];
+/// Seconds between 1601-01-01 and 1970-01-01.
+const EPOCH_DIFF: u64 = 11_644_473_600;
+
+fn le16(d: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([d[o], d[o + 1]])
+}
+fn le32(d: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
+}
+fn le64(d: &[u8], o: usize) -> u64 {
+    le32(d, o) as u64 | (le32(d, o + 4) as u64) << 32
+}
+fn put16(d: &mut [u8], o: usize, v: u16) {
+    d[o..o + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn put32(d: &mut [u8], o: usize, v: u32) {
+    d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(d: &mut [u8], o: usize, v: u64) {
+    d[o..o + 8].copy_from_slice(&v.to_le_bytes());
+}
+fn align8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+fn filetime(unix: u64) -> u64 {
+    (unix + EPOCH_DIFF) * 10_000_000
+}
+fn unix_time(ft: u64) -> u64 {
+    (ft / 10_000_000).saturating_sub(EPOCH_DIFF)
+}
+
+fn utf16_name(units: &[u16]) -> String {
+    char::decode_utf16(units.iter().copied()).map(|r| r.unwrap_or('\u{FFFD}')).collect()
+}
+
+/// A run of an attribute: `len` clusters from `vcn`, at `lcn` (None = sparse).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Run {
+    vcn: u64,
+    len: u64,
+    lcn: Option<u64>,
+}
+
+fn signed(b: &[u8]) -> i64 {
+    let mut v: i64 = if b.last().is_some_and(|&x| x & 0x80 != 0) { -1 } else { 0 };
+    for &x in b.iter().rev() {
+        v = (v << 8) | x as i64;
+    }
+    v
+}
+
+fn sbytes(v: i64) -> Vec<u8> {
+    let mut n = 1;
+    while n < 8 {
+        let lim = 1i64 << (8 * n - 1);
+        if v >= -lim && v < lim {
+            break;
+        }
+        n += 1;
+    }
+    v.to_le_bytes()[..n].to_vec()
+}
+
+fn decode_runs(d: &[u8], start_vcn: u64) -> Result<Vec<Run>, String> {
+    let mut out = Vec::new();
+    let mut p = 0;
+    let mut vcn = start_vcn;
+    let mut lcn: i64 = 0;
+    while p < d.len() && d[p] != 0 {
+        let h = d[p];
+        let (ls, os) = ((h & 0xF) as usize, (h >> 4) as usize);
+        p += 1;
+        if ls == 0 || ls > 8 || os > 8 || p + ls + os > d.len() {
+            return Err("corrupt NTFS runlist".into());
+        }
+        let len = signed(&d[p..p + ls]);
+        p += ls;
+        if len <= 0 {
+            return Err("corrupt NTFS runlist".into());
+        }
+        if os == 0 {
+            out.push(Run { vcn, len: len as u64, lcn: None });
+        } else {
+            lcn += signed(&d[p..p + os]);
+            p += os;
+            if lcn < 0 {
+                return Err("corrupt NTFS runlist".into());
+            }
+            out.push(Run { vcn, len: len as u64, lcn: Some(lcn as u64) });
+        }
+        vcn += len as u64;
+    }
+    Ok(out)
+}
+
+fn encode_runs(runs: &[Run]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut prev: i64 = 0;
+    for r in runs {
+        let lb = sbytes(r.len as i64);
+        match r.lcn {
+            None => {
+                out.push(lb.len() as u8);
+                out.extend(lb);
+            }
+            Some(l) => {
+                let ob = sbytes(l as i64 - prev);
+                out.push(lb.len() as u8 | (ob.len() as u8) << 4);
+                out.extend(lb);
+                out.extend(ob);
+                prev = l as i64;
+            }
+        }
+    }
+    out.push(0);
+    out
+}
+
+/// Merge neighbouring runs that continue each other.
+fn merge_runs(runs: &mut Vec<Run>) {
+    let mut out: Vec<Run> = Vec::with_capacity(runs.len());
+    for r in runs.drain(..) {
+        if let Some(l) = out.last_mut() {
+            let follows = match (l.lcn, r.lcn) {
+                (Some(a), Some(b)) => a + l.len == b,
+                (None, None) => true,
+                _ => false,
+            };
+            if follows && l.vcn + l.len == r.vcn {
+                l.len += r.len;
+                continue;
+            }
+        }
+        out.push(r);
+    }
+    *runs = out;
+}
+
+/// LZNT1 (NTFS compression): decompress chunks into `out` until it holds `want` bytes.
+fn lznt1(src: &[u8], out: &mut Vec<u8>, want: usize) -> Result<(), String> {
+    let mut p = 0;
+    while p + 2 <= src.len() && out.len() < want {
+        let h = le16(src, p);
+        if h == 0 {
+            break;
+        }
+        let end = (p + (h & 0x0FFF) as usize + 3).min(src.len());
+        let start = out.len();
+        if h & 0x8000 == 0 {
+            out.extend_from_slice(&src[p + 2..end]);
+        } else {
+            let mut q = p + 2;
+            'chunk: while q < end {
+                let flags = src[q];
+                q += 1;
+                for bit in 0..8 {
+                    if q >= end || out.len() - start >= 4096 {
+                        break 'chunk;
+                    }
+                    if flags & (1 << bit) == 0 {
+                        out.push(src[q]);
+                        q += 1;
+                    } else {
+                        if q + 2 > end {
+                            break 'chunk;
+                        }
+                        let t = le16(src, q) as usize;
+                        q += 2;
+                        let pos = out.len() - start;
+                        if pos == 0 {
+                            return Err("corrupt compressed NTFS data".into());
+                        }
+                        let mut lg = 0;
+                        let mut i = pos - 1;
+                        while i >= 0x10 {
+                            lg += 1;
+                            i >>= 1;
+                        }
+                        let off = (t >> (12 - lg)) + 1;
+                        let len = (t & (0xFFF >> lg)) + 3;
+                        if off > pos {
+                            return Err("corrupt compressed NTFS data".into());
+                        }
+                        for _ in 0..len {
+                            let b = out[out.len() - off];
+                            out.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        // every chunk stands for 4096 bytes; a short one ends in zeros (as ntfs-3g reads it)
+        if out.len() - start < 4096 {
+            out.resize(start + 4096, 0);
+        }
+        p = end;
+    }
+    Ok(())
+}
+
+/// An attribute as stored in an MFT record (kept as raw bytes, so unchanged ones are written
+/// back exactly as they were).
+#[derive(Clone, Debug)]
+struct Attr {
+    raw: Vec<u8>,
+}
+
+impl Attr {
+    fn ty(&self) -> u32 {
+        le32(&self.raw, 0)
+    }
+    fn nonres(&self) -> bool {
+        self.raw[8] != 0
+    }
+    fn name(&self) -> Vec<u16> {
+        let (n, o) = (self.raw[9] as usize, le16(&self.raw, 10) as usize);
+        (0..n).map(|i| le16(&self.raw, o + i * 2)).collect()
+    }
+    fn flags(&self) -> u16 {
+        le16(&self.raw, 0x0C)
+    }
+    fn id(&self) -> u16 {
+        le16(&self.raw, 0x0E)
+    }
+    fn value(&self) -> &[u8] {
+        let (len, off) = (le32(&self.raw, 0x10) as usize, le16(&self.raw, 0x14) as usize);
+        &self.raw[off.min(self.raw.len())..(off + len).min(self.raw.len())]
+    }
+    fn start_vcn(&self) -> u64 {
+        le64(&self.raw, 0x10)
+    }
+    fn alloc_size(&self) -> u64 {
+        le64(&self.raw, 0x28)
+    }
+    fn data_size(&self) -> u64 {
+        if self.nonres() { le64(&self.raw, 0x30) } else { le32(&self.raw, 0x10) as u64 }
+    }
+    fn init_size(&self) -> u64 {
+        le64(&self.raw, 0x38)
+    }
+    fn comp_unit(&self) -> u16 {
+        le16(&self.raw, 0x22)
+    }
+    fn runs(&self) -> Result<Vec<Run>, String> {
+        let o = le16(&self.raw, 0x20) as usize;
+        if o >= self.raw.len() {
+            return Err("corrupt NTFS attribute".into());
+        }
+        decode_runs(&self.raw[o..], self.start_vcn())
+    }
+
+    fn resident(ty: u32, name: &[u16], value: &[u8], id: u16, indexed: bool) -> Attr {
+        let voff = align8(0x18 + name.len() * 2);
+        let len = align8(voff + value.len());
+        let mut r = vec![0u8; len];
+        put32(&mut r, 0, ty);
+        put32(&mut r, 4, len as u32);
+        r[9] = name.len() as u8;
+        put16(&mut r, 10, 0x18);
+        put16(&mut r, 0x0E, id);
+        put32(&mut r, 0x10, value.len() as u32);
+        put16(&mut r, 0x14, voff as u16);
+        r[0x16] = indexed as u8;
+        for (i, &c) in name.iter().enumerate() {
+            put16(&mut r, 0x18 + i * 2, c);
+        }
+        r[voff..voff + value.len()].copy_from_slice(value);
+        Attr { raw: r }
+    }
+
+    fn nonresident(ty: u32, name: &[u16], runs: &[Run], alloc: u64, size: u64, init: u64, id: u16) -> Attr {
+        let mp = encode_runs(runs);
+        let moff = align8(0x40 + name.len() * 2);
+        let len = align8(moff + mp.len());
+        let mut r = vec![0u8; len];
+        put32(&mut r, 0, ty);
+        put32(&mut r, 4, len as u32);
+        r[8] = 1;
+        r[9] = name.len() as u8;
+        put16(&mut r, 10, 0x40);
+        put16(&mut r, 0x0E, id);
+        let last = runs.last().map(|r| r.vcn + r.len).unwrap_or(0);
+        put64(&mut r, 0x10, 0);
+        put64(&mut r, 0x18, last.wrapping_sub(1));
+        put16(&mut r, 0x20, moff as u16);
+        put64(&mut r, 0x28, alloc);
+        put64(&mut r, 0x30, size);
+        put64(&mut r, 0x38, init);
+        for (i, &c) in name.iter().enumerate() {
+            put16(&mut r, 0x40 + i * 2, c);
+        }
+        r[moff..moff + mp.len()].copy_from_slice(&mp);
+        Attr { raw: r }
+    }
+
+    fn with_value(&self, value: &[u8]) -> Attr {
+        let mut a = Attr::resident(self.ty(), &self.name(), value, self.id(), self.raw[0x16] != 0);
+        put16(&mut a.raw, 0x0C, self.flags());
+        a
+    }
+}
+
+/// An MFT record: its header bytes and attributes.
+#[derive(Clone, Debug)]
+struct Rec {
+    num: u64,
+    hdr: Vec<u8>,
+    attrs: Vec<Attr>,
+}
+
+impl Rec {
+    fn flags(&self) -> u16 {
+        le16(&self.hdr, 0x16)
+    }
+    fn seq(&self) -> u16 {
+        le16(&self.hdr, 0x10)
+    }
+    fn mref(&self) -> u64 {
+        self.num | (self.seq() as u64) << 48
+    }
+    fn in_use(&self) -> bool {
+        self.flags() & MFT_RECORD_IN_USE != 0
+    }
+    fn is_dir(&self) -> bool {
+        self.flags() & MFT_RECORD_IS_DIR != 0
+    }
+    fn base(&self) -> u64 {
+        le64(&self.hdr, 0x20) & 0xFFFF_FFFF_FFFF
+    }
+    fn find(&self, ty: u32, name: &[u16]) -> Option<usize> {
+        self.attrs.iter().position(|a| a.ty() == ty && a.name() == name)
+    }
+    fn get(&self, ty: u32, name: &[u16]) -> Option<&Attr> {
+        self.find(ty, name).map(|i| &self.attrs[i])
+    }
+    fn next_id(&mut self) -> u16 {
+        let id = le16(&self.hdr, 0x28);
+        let used = |id: u16| self.attrs.iter().any(|a| a.id() == id);
+        let mut id = id;
+        while used(id) {
+            id = id.wrapping_add(1);
+        }
+        put16(&mut self.hdr, 0x28, id.wrapping_add(1));
+        id
+    }
+    /// Add an attribute in type order.
+    fn insert(&mut self, a: Attr) {
+        let at = self.attrs.iter().position(|x| x.ty() > a.ty()).unwrap_or(self.attrs.len());
+        self.attrs.insert(at, a);
+    }
+    /// Windows counts every name, the 8.3 twin of a long name included.
+    fn links(&self) -> u16 {
+        self.attrs.iter().filter(|a| a.ty() == AT_FILE_NAME).count() as u16
+    }
+}
+
+/// One entry of a folder index: the file and its $FILE_NAME (the key).
+#[derive(Clone, Debug)]
+struct IEntry {
+    mref: u64,
+    key: Vec<u8>,
+    sub: Option<u64>,
+}
+
+fn key_name(key: &[u8]) -> Vec<u16> {
+    let n = key.get(0x40).copied().unwrap_or(0) as usize;
+    (0..n).filter(|i| 0x42 + i * 2 + 2 <= key.len()).map(|i| le16(key, 0x42 + i * 2)).collect()
+}
+
+/// A folder index node: its entries and the child after the last one.
+#[derive(Clone, Debug)]
+struct Node {
+    vcn: Option<u64>,
+    entries: Vec<IEntry>,
+    end_sub: Option<u64>,
+}
+
+fn ser_entries(entries: &[IEntry], end_sub: Option<u64>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for e in entries {
+        let base = align8(0x10 + e.key.len());
+        let len = base + if e.sub.is_some() { 8 } else { 0 };
+        let mut b = vec![0u8; len];
+        put64(&mut b, 0, e.mref);
+        put16(&mut b, 8, len as u16);
+        put16(&mut b, 0x0A, e.key.len() as u16);
+        put16(&mut b, 0x0C, e.sub.is_some() as u16);
+        b[0x10..0x10 + e.key.len()].copy_from_slice(&e.key);
+        if let Some(v) = e.sub {
+            put64(&mut b, len - 8, v);
+        }
+        out.extend(b);
+    }
+    let len = 0x10 + if end_sub.is_some() { 8 } else { 0 };
+    let mut b = vec![0u8; len];
+    put16(&mut b, 8, len as u16);
+    put16(&mut b, 0x0C, 2 | end_sub.is_some() as u16);
+    if let Some(v) = end_sub {
+        put64(&mut b, len - 8, v);
+    }
+    out.extend(b);
+    out
+}
+
+fn entry_len(e: &IEntry) -> usize {
+    align8(0x10 + e.key.len()) + if e.sub.is_some() { 8 } else { 0 }
+}
+
+fn parse_entries(d: &[u8], start: usize, end: usize) -> Result<(Vec<IEntry>, Option<u64>), String> {
+    let mut p = start;
+    let mut out = Vec::new();
+    let end = end.min(d.len());
+    loop {
+        if p + 0x10 > end {
+            return Err("corrupt NTFS index".into());
+        }
+        let len = le16(d, p + 8) as usize;
+        let klen = le16(d, p + 0x0A) as usize;
+        let flags = le16(d, p + 0x0C);
+        if len < 0x10 || p + len > end || 0x10 + klen > len {
+            return Err("corrupt NTFS index".into());
+        }
+        let sub = if flags & 1 != 0 { Some(le64(d, p + len - 8)) } else { None };
+        if flags & 2 != 0 {
+            return Ok((out, sub));
+        }
+        out.push(IEntry { mref: le64(d, p), key: d[p + 0x10..p + 0x10 + klen].to_vec(), sub });
+        p += len;
+    }
+}
+
+fn split(path: &str) -> Result<(String, String), String> {
+    let p = path.trim_end_matches('/');
+    match p.rsplit_once('/') {
+        Some((parent, name)) if !name.is_empty() => Ok((parent.to_string(), name.to_string())),
+        None if !p.is_empty() => Ok((String::new(), p.to_string())),
+        _ => Err("invalid name".into()),
+    }
+}
+
+pub struct Ntfs<D: ByteIo> {
+    dev: D,
+    cs: u64,
+    clusters: u64,
+    rec_size: u64,
+    mft_lcn: u64,
+    mirr_lcn: u64,
+    mft_runs: Vec<Run>,
+    /// Bytes of $MFT in use (its data size); records past it aren't formatted yet.
+    mft_size: u64,
+    upcase: Vec<u16>,
+    pub label: String,
+    pub version: (u8, u8),
+    now: Now,
+    refusal: Option<String>,
+    pub read_only: bool,
+    // writing
+    log_reset: bool,
+    bitmap_runs: Vec<Run>,
+    chunks: BTreeMap<u64, (Vec<u8>, bool)>,
+    mft_bitmap: Vec<u8>,
+    mft_bitmap_dirty: bool,
+    hint: u64,
+    usn: u16,
+    broken: bool,
+}
+
+/// Bytes of the cluster bitmap per cached chunk.
+const CHUNK: u64 = 64 * 1024;
+
+impl<D: ByteIo> Ntfs<D> {
+    /// Open read-only; `set_read_only(false)` asks for write access.
+    pub fn open(mut dev: D, now: Now) -> Result<Self, String> {
+        let mut b = [0u8; 512];
+        dev.read_at(0, &mut b)?;
+        if &b[3..11] != b"NTFS    " {
+            return Err("not an NTFS volume".into());
+        }
+        let bps = le16(&b, 0x0B) as u64;
+        let spc = b[0x0D] as u64;
+        let spc = if spc > 0x80 { 1u64 << (256 - spc) } else { spc };
+        let cs = bps * spc;
+        if !(256..=4096).contains(&bps) || cs == 0 || cs > 2 << 20 {
+            return Err("unsupported NTFS geometry".into());
+        }
+        let size_of = |v: u8| -> u64 { if v >= 0x80 { 1u64 << (256 - v as u64) } else { v as u64 * cs } };
+        let rec_size = size_of(b[0x40]);
+        if !(512..=65536).contains(&rec_size) {
+            return Err("unsupported NTFS record size".into());
+        }
+        let clusters = le64(&b, 0x28) * bps / cs;
+        let mut fs = Ntfs {
+            dev,
+            cs,
+            clusters,
+            rec_size,
+            mft_lcn: le64(&b, 0x30),
+            mirr_lcn: le64(&b, 0x38),
+            mft_runs: Vec::new(),
+            mft_size: 0,
+            upcase: Vec::new(),
+            label: String::new(),
+            version: (0, 0),
+            now,
+            refusal: None,
+            read_only: true,
+            log_reset: false,
+            bitmap_runs: Vec::new(),
+            chunks: BTreeMap::new(),
+            mft_bitmap: Vec::new(),
+            mft_bitmap_dirty: false,
+            hint: 0,
+            usn: 1,
+            broken: false,
+        };
+        // the MFT maps itself: record 0 sits at the start of its first run
+        fs.mft_runs = vec![Run { vcn: 0, len: (rec_size * 16).div_ceil(cs), lcn: Some(fs.mft_lcn) }];
+        let r0 = fs.record(0)?;
+        // with an attribute list, the first extent (in record 0 itself) maps the extension records
+        if let Some(a) = r0.attrs.iter().find(|a| a.ty() == AT_DATA && a.name().is_empty() && a.nonres() && a.start_vcn() == 0) {
+            fs.mft_runs = a.runs()?;
+        }
+        let mut runs = Vec::new();
+        for a in fs.extents(&r0, AT_DATA, &[])? {
+            if a.start_vcn() == 0 {
+                fs.mft_size = a.data_size();
+            }
+            runs.extend(a.runs()?);
+        }
+        if runs.is_empty() {
+            return Err("corrupt NTFS: $MFT has no data".into());
+        }
+        fs.mft_runs = runs;
+        // $UpCase, $Volume
+        let up = fs.record(10)?;
+        let raw = fs.read_attr(&up, AT_DATA, &[], 1 << 17)?;
+        fs.upcase = (0..65536).map(|i| if i * 2 + 2 <= raw.len() { le16(&raw, i * 2) } else { i as u16 }).collect();
+        let vol = fs.record(3)?;
+        if let Some(a) = vol.get(AT_VOLUME_NAME, &[]) {
+            let v = a.value();
+            fs.label = utf16_name(&(0..v.len() / 2).map(|i| le16(v, i * 2)).collect::<Vec<_>>());
+        }
+        let vflags = match vol.get(AT_VOLUME_INFORMATION, &[]) {
+            Some(a) if a.value().len() >= 12 => {
+                fs.version = (a.value()[8], a.value()[9]);
+                le16(a.value(), 10)
+            }
+            _ => 0,
+        };
+        fs.hint = (fs.mft_lcn + fs.clusters / 8).min(fs.clusters.saturating_sub(1));
+        fs.refusal = fs.check_writable(vflags);
+        Ok(fs)
+    }
+
+    fn check_writable(&mut self, vflags: u16) -> Option<String> {
+        if self.hibernated() {
+            return Some("Windows is hibernated or used Fast Startup on this drive, so GH.OS.T only reads it. Start Windows and choose Restart (or Shift + Shut down), then GH.OS.T can write to it.".into());
+        }
+        if !self.logfile_clean() {
+            return Some("Windows didn't shut down cleanly: $LogFile still has changes to replay. Start Windows once (or run chkdsk), then GH.OS.T can write to this drive.".into());
+        }
+        if vflags & VOLUME_IS_DIRTY != 0 {
+            return Some("Windows marked this drive as needing a check. Run chkdsk on it in Windows, then GH.OS.T can write to it.".into());
+        }
+        if self.version.0 != 3 {
+            return Some(format!("NTFS {}.{} is read-only in GH.OS.T (it writes NTFS 3.x).", self.version.0, self.version.1));
+        }
+        None
+    }
+
+    /// hiberfil.sys starts with "hibr": Windows is hibernated (or Fast Startup) on this volume.
+    fn hibernated(&mut self) -> bool {
+        let Ok(root) = self.record(5) else { return true };
+        let name: Vec<u16> = "hiberfil.sys".encode_utf16().collect();
+        let Ok(Some(e)) = self.idx_lookup(&root, &name) else { return false };
+        let Ok(r) = self.record(e.mref & 0xFFFF_FFFF_FFFF) else { return true };
+        match self.read_attr(&r, AT_DATA, &[], 4) {
+            Ok(d) if d.len() >= 4 => d[..4].eq_ignore_ascii_case(b"hibr"),
+            _ => false,
+        }
+    }
+
+    /// $LogFile's newest restart area says the volume was shut down cleanly (or it is empty).
+    fn logfile_clean(&mut self) -> bool {
+        let Ok(log) = self.record(2) else { return false };
+        let Ok(d) = self.read_attr(&log, AT_DATA, &[], 8192) else { return false };
+        if d.iter().all(|&b| b == 0xFF) {
+            return true;
+        }
+        let mut best: Option<(u64, bool)> = None;
+        for page in [0usize, 4096] {
+            if page + 512 > d.len() || &d[page..page + 4] != b"RSTR" {
+                continue;
+            }
+            let psize = (le32(&d, page + 0x10) as usize).clamp(512, 4096).min(d.len() - page);
+            let mut p = d[page..page + psize].to_vec();
+            if Self::unfix(&mut p).is_err() {
+                continue;
+            }
+            let ra = le16(&p, 0x18) as usize;
+            if ra + 0x10 > p.len() {
+                continue;
+            }
+            let lsn = le64(&p, ra);
+            let in_use = le16(&p, ra + 0x0C);
+            let flags = le16(&p, ra + 0x0E);
+            let clean = in_use == 0xFFFF || flags & 2 != 0;
+            if best.is_none_or(|(l, _)| lsn > l) {
+                best = Some((lsn, clean));
+            }
+        }
+        best.is_some_and(|(_, c)| c)
+    }
+
+    /// Why this volume can't be written (None = it can).
+    pub fn write_refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
+    /// Ask for read-only or write access; writing is refused on unsafe volumes.
+    pub fn set_read_only(&mut self, ro: bool) -> bool {
+        self.read_only = ro || self.refusal.is_some();
+        self.read_only == ro
+    }
+
+    // ------------------------------------------------------------ records
+
+    /// Undo the update sequence fixups of a multi-sector record.
+    fn unfix(b: &mut [u8]) -> Result<(), String> {
+        let (uo, uc) = (le16(b, 4) as usize, le16(b, 6) as usize);
+        if uc == 0 || uo + uc * 2 > b.len() || (uc - 1) * 512 > b.len() {
+            return Err("corrupt NTFS record (fixups)".into());
+        }
+        let usn = le16(b, uo);
+        for i in 1..uc {
+            let end = i * 512 - 2;
+            if le16(b, end) != usn {
+                return Err("corrupt NTFS record (torn write)".into());
+            }
+            let v = le16(b, uo + i * 2);
+            put16(b, end, v);
+        }
+        Ok(())
+    }
+
+    fn fix(&mut self, b: &mut [u8]) {
+        let (uo, uc) = (le16(b, 4) as usize, le16(b, 6) as usize);
+        self.usn = self.usn.wrapping_add(1);
+        if self.usn == 0 || self.usn == 0xFFFF {
+            self.usn = 1;
+        }
+        put16(b, uo, self.usn);
+        for i in 1..uc {
+            let end = i * 512 - 2;
+            let v = le16(b, end);
+            put16(b, uo + i * 2, v);
+            put16(b, end, self.usn);
+        }
+    }
+
+    /// Byte offset of an MFT record on the volume.
+    fn record_offset(&self, n: u64) -> Result<u64, String> {
+        let byte = n * self.rec_size;
+        let vcn = byte / self.cs;
+        for r in &self.mft_runs {
+            if vcn >= r.vcn && vcn < r.vcn + r.len {
+                let lcn = r.lcn.ok_or("corrupt NTFS: sparse $MFT")?;
+                return Ok((lcn + vcn - r.vcn) * self.cs + byte % self.cs);
+            }
+        }
+        Err("MFT record past the end of $MFT".into())
+    }
+
+    fn record_count(&self) -> u64 {
+        self.mft_size / self.rec_size
+    }
+
+    fn read_raw_record(&mut self, n: u64) -> Result<Vec<u8>, String> {
+        let mut b = vec![0u8; self.rec_size as usize];
+        // a record can straddle runs when clusters are smaller than records
+        if self.rec_size <= self.cs {
+            let off = self.record_offset(n)?;
+            self.dev.read_at(off, &mut b)?;
+        } else {
+            for k in 0..(self.rec_size / 512) {
+                let byte = n * self.rec_size + k * 512;
+                let vcn = byte / self.cs;
+                let r = self.mft_runs.iter().find(|r| vcn >= r.vcn && vcn < r.vcn + r.len).ok_or("MFT record past the end of $MFT")?;
+                let off = (r.lcn.ok_or("corrupt NTFS: sparse $MFT")? + vcn - r.vcn) * self.cs + byte % self.cs;
+                self.dev.read_at(off, &mut b[(k * 512) as usize..(k * 512 + 512) as usize])?;
+            }
+        }
+        Ok(b)
+    }
+
+    fn record(&mut self, n: u64) -> Result<Rec, String> {
+        let mut b = self.read_raw_record(n)?;
+        if &b[0..4] != b"FILE" {
+            return Err(format!("corrupt NTFS: MFT record {n} is damaged"));
+        }
+        Self::unfix(&mut b)?;
+        let first = le16(&b, 0x14) as usize;
+        let used = (le32(&b, 0x18) as usize).min(b.len());
+        if first < 0x18 || first >= used {
+            return Err(format!("corrupt NTFS: MFT record {n}"));
+        }
+        let mut attrs = Vec::new();
+        let mut p = first;
+        while p + 8 <= used {
+            let ty = le32(&b, p);
+            if ty == AT_END {
+                break;
+            }
+            let len = le32(&b, p + 4) as usize;
+            if len < 0x18 || p + len > used || len % 8 != 0 {
+                return Err(format!("corrupt NTFS: attribute in MFT record {n}"));
+            }
+            attrs.push(Attr { raw: b[p..p + len].to_vec() });
+            p += len;
+        }
+        Ok(Rec { num: n, hdr: b[..first].to_vec(), attrs })
+    }
+
+    fn serialize(&mut self, r: &Rec) -> Result<Vec<u8>, String> {
+        let mut b = vec![0u8; self.rec_size as usize];
+        let first = r.hdr.len();
+        b[..first].copy_from_slice(&r.hdr);
+        put16(&mut b, 0x14, first as u16);
+        let mut p = first;
+        for a in &r.attrs {
+            if p + a.raw.len() + 8 > b.len() {
+                return Err("MFT record full".into());
+            }
+            b[p..p + a.raw.len()].copy_from_slice(&a.raw);
+            p += a.raw.len();
+        }
+        put32(&mut b, p, AT_END);
+        put32(&mut b, 0x18, (p + 8) as u32);
+        put32(&mut b, 0x1C, self.rec_size as u32);
+        put16(&mut b, 0x12, r.links().max(if r.is_dir() || !r.in_use() { 1 } else { 0 }));
+        if !r.in_use() {
+            put16(&mut b, 0x12, 0);
+        }
+        put32(&mut b, 0x2C, r.num as u32);
+        self.fix(&mut b);
+        Ok(b)
+    }
+
+    fn fits(&self, r: &Rec) -> bool {
+        r.hdr.len() + r.attrs.iter().map(|a| a.raw.len()).sum::<usize>() + 8 <= self.rec_size as usize
+    }
+
+    fn write_record(&mut self, r: &Rec) -> Result<(), String> {
+        let b = self.serialize(r)?;
+        if self.rec_size <= self.cs {
+            let off = self.record_offset(r.num)?;
+            self.put(off, &b)?;
+        } else {
+            for k in 0..(self.rec_size / 512) {
+                let byte = r.num * self.rec_size + k * 512;
+                let vcn = byte / self.cs;
+                let run = *self.mft_runs.iter().find(|x| vcn >= x.vcn && vcn < x.vcn + x.len).ok_or("MFT record past the end of $MFT")?;
+                let off = (run.lcn.ok_or("corrupt NTFS: sparse $MFT")? + vcn - run.vcn) * self.cs + byte % self.cs;
+                self.put(off, &b[(k * 512) as usize..(k * 512 + 512) as usize])?;
+            }
+        }
+        // $MFTMirr keeps the first records
+        let mirrored = (4 * self.rec_size).max(self.cs) / self.rec_size;
+        if r.num < mirrored {
+            let off = self.mirr_lcn * self.cs + r.num * self.rec_size;
+            self.put(off, &b)?;
+        }
+        Ok(())
+    }
+
+    /// Every extent of an attribute: from the record itself or through its attribute list.
+    fn extents(&mut self, rec: &Rec, ty: u32, name: &[u16]) -> Result<Vec<Attr>, String> {
+        let Some(list) = rec.get(AT_ATTRIBUTE_LIST, &[]).cloned() else {
+            return Ok(rec.attrs.iter().filter(|a| a.ty() == ty && a.name() == name).cloned().collect());
+        };
+        let data = if list.nonres() { self.read_nonres(&list, &list.runs()?, u64::MAX)? } else { list.value().to_vec() };
+        let mut out: Vec<Attr> = Vec::new();
+        let mut cache: BTreeMap<u64, Rec> = BTreeMap::new();
+        let mut p = 0;
+        while p + 0x1A <= data.len() {
+            let len = le16(&data, p + 4) as usize;
+            if len < 0x1A || p + len > data.len() {
+                break;
+            }
+            let ety = le32(&data, p);
+            let (nl, no) = (data[p + 6] as usize, data[p + 7] as usize);
+            let ename: Vec<u16> = (0..nl).filter(|i| p + no + i * 2 + 2 <= data.len()).map(|i| le16(&data, p + no + i * 2)).collect();
+            if ety == ty && ename == name {
+                let mref = le64(&data, p + 0x10) & 0xFFFF_FFFF_FFFF;
+                let id = le16(&data, p + 0x18);
+                let r = if mref == rec.num {
+                    rec.clone()
+                } else {
+                    if !cache.contains_key(&mref) {
+                        let r = self.record(mref)?;
+                        cache.insert(mref, r);
+                    }
+                    cache[&mref].clone()
+                };
+                if let Some(a) = r.attrs.iter().find(|a| a.ty() == ty && a.id() == id && a.name() == name) {
+                    out.push(a.clone());
+                }
+            }
+            p += len;
+        }
+        out.sort_by_key(|a| if a.nonres() { a.start_vcn() } else { 0 });
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------ data
+
+    fn read_nonres(&mut self, first: &Attr, runs: &[Run], max: u64) -> Result<Vec<u8>, String> {
+        let size = first.data_size().min(max);
+        let init = first.init_size().min(size);
+        if size > 1 << 31 {
+            return Err("file too large to open in one piece yet".into());
+        }
+        let mut out = vec![0u8; size as usize];
+        for r in runs {
+            let start = r.vcn * self.cs;
+            if start >= init {
+                break;
+            }
+            let end = ((r.vcn + r.len) * self.cs).min(init);
+            if let Some(l) = r.lcn {
+                if l + r.len > self.clusters + 1 {
+                    return Err("corrupt NTFS: run past the end of the volume".into());
+                }
+                self.dev.read_at(l * self.cs, &mut out[start as usize..end as usize])?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_compressed(&mut self, first: &Attr, runs: &[Run], max: u64) -> Result<Vec<u8>, String> {
+        let size = first.data_size().min(max);
+        if size > 1 << 31 {
+            return Err("file too large to open in one piece yet".into());
+        }
+        let uc = 1u64 << first.comp_unit();
+        let ubytes = (uc * self.cs) as usize;
+        let mut out = Vec::with_capacity(size as usize);
+        let mut u = 0u64;
+        while (out.len() as u64) < size {
+            let (v0, v1) = (u * uc, (u + 1) * uc);
+            // the allocated clusters of this unit, in order
+            let mut lcns = Vec::new();
+            for r in runs {
+                let (a, b) = (r.vcn.max(v0), (r.vcn + r.len).min(v1));
+                if a < b {
+                    if let Some(l) = r.lcn {
+                        lcns.extend((a..b).map(|v| l + v - r.vcn));
+                    }
+                }
+            }
+            let start = out.len();
+            if lcns.is_empty() {
+                out.resize(start + ubytes, 0);
+            } else {
+                let mut buf = vec![0u8; lcns.len() * self.cs as usize];
+                for (k, &l) in lcns.iter().enumerate() {
+                    self.dev.read_at(l * self.cs, &mut buf[k * self.cs as usize..(k + 1) * self.cs as usize])?;
+                }
+                if lcns.len() as u64 == uc {
+                    out.extend_from_slice(&buf);
+                } else {
+                    lznt1(&buf, &mut out, start + ubytes)?;
+                    out.resize(start + ubytes, 0);
+                }
+            }
+            u += 1;
+        }
+        out.truncate(size as usize);
+        Ok(out)
+    }
+
+    fn read_attr(&mut self, rec: &Rec, ty: u32, name: &[u16], max: u64) -> Result<Vec<u8>, String> {
+        let ext = self.extents(rec, ty, name)?;
+        let Some(first) = ext.first().cloned() else { return Err("not found".into()) };
+        if !first.nonres() {
+            let v = first.value();
+            return Ok(v[..v.len().min(max as usize)].to_vec());
+        }
+        let mut runs = Vec::new();
+        for a in &ext {
+            runs.extend(a.runs()?);
+        }
+        if first.flags() & 0x4000 != 0 {
+            return Err("this file is encrypted (EFS); GH.OS.T can't read it".into());
+        }
+        if first.flags() & 0x00FF != 0 && first.comp_unit() != 0 {
+            return self.read_compressed(&first, &runs, max);
+        }
+        self.read_nonres(&first, &runs, max)
+    }
+
+    // ------------------------------------------------------------ folder indexes (read)
+
+    fn collate(&self, a: &[u16], b: &[u16]) -> Ordering {
+        let up = |x: &[u16]| -> Vec<u16> { x.iter().map(|&c| self.upcase[c as usize]).collect() };
+        up(a).cmp(&up(b)).then_with(|| a.cmp(b))
+    }
+
+    fn same_name(&self, a: &[u16], b: &[u16]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| self.upcase[x as usize] == self.upcase[y as usize])
+    }
+
+    fn root_node(&self, dir: &Rec) -> Result<(Node, Vec<u8>), String> {
+        let a = dir.get(AT_INDEX_ROOT, &I30).ok_or("not a directory")?;
+        let v = a.value();
+        if v.len() < 0x20 {
+            return Err("corrupt NTFS index root".into());
+        }
+        let eo = 0x10 + le32(v, 0x10) as usize;
+        let il = 0x10 + le32(v, 0x14) as usize;
+        let (entries, end_sub) = parse_entries(v, eo, il)?;
+        Ok((Node { vcn: None, entries, end_sub }, v[..0x10].to_vec()))
+    }
+
+    /// (index block size, bytes per VCN) of a folder.
+    fn index_geometry(&self, dir: &Rec) -> Result<(u64, u64), String> {
+        let a = dir.get(AT_INDEX_ROOT, &I30).ok_or("not a directory")?;
+        let ib = le32(a.value(), 8) as u64;
+        if !(512..=65536).contains(&ib) {
+            return Err("corrupt NTFS index root".into());
+        }
+        Ok((ib, if ib >= self.cs { self.cs } else { 512 }))
+    }
+
+    fn alloc_runs(&mut self, dir: &Rec) -> Result<Vec<Run>, String> {
+        let mut runs = Vec::new();
+        for a in self.extents(dir, AT_INDEX_ALLOCATION, &I30)? {
+            runs.extend(a.runs()?);
+        }
+        Ok(runs)
+    }
+
+    /// Byte offset on the volume of a position inside a non-resident attribute.
+    fn map(&self, runs: &[Run], byte: u64) -> Result<u64, String> {
+        let vcn = byte / self.cs;
+        let r = runs.iter().find(|r| vcn >= r.vcn && vcn < r.vcn + r.len).ok_or("corrupt NTFS: position not mapped")?;
+        Ok((r.lcn.ok_or("corrupt NTFS: sparse index")? + vcn - r.vcn) * self.cs + byte % self.cs)
+    }
+
+    fn read_mapped(&mut self, runs: &[Run], byte: u64, buf: &mut [u8]) -> Result<(), String> {
+        let mut done = 0;
+        while done < buf.len() {
+            let off = self.map(runs, byte + done as u64)?;
+            let n = ((self.cs - (byte + done as u64) % self.cs) as usize).min(buf.len() - done);
+            self.dev.read_at(off, &mut buf[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn write_mapped(&mut self, runs: &[Run], byte: u64, buf: &[u8]) -> Result<(), String> {
+        let mut done = 0;
+        while done < buf.len() {
+            let off = self.map(runs, byte + done as u64)?;
+            let n = ((self.cs - (byte + done as u64) % self.cs) as usize).min(buf.len() - done);
+            self.put(off, &buf[done..done + n])?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn load_node(&mut self, dir: &Rec, runs: &[Run], vcn: u64) -> Result<Node, String> {
+        let (ib, unit) = self.index_geometry(dir)?;
+        let mut b = vec![0u8; ib as usize];
+        self.read_mapped(runs, vcn * unit, &mut b)?;
+        if &b[0..4] != b"INDX" {
+            return Err("corrupt NTFS index block".into());
+        }
+        Self::unfix(&mut b)?;
+        let eo = 0x18 + le32(&b, 0x18) as usize;
+        let il = 0x18 + le32(&b, 0x1C) as usize;
+        let (entries, end_sub) = parse_entries(&b, eo, il)?;
+        Ok(Node { vcn: Some(vcn), entries, end_sub })
+    }
+
+    /// Every entry of a folder (in index order).
+    fn idx_all(&mut self, dir: &Rec) -> Result<Vec<IEntry>, String> {
+        let (root, _) = self.root_node(dir)?;
+        let runs = self.alloc_runs(dir)?;
+        let mut out = Vec::new();
+        self.walk(dir, &runs, &root, &mut out, 0)?;
+        Ok(out)
+    }
+
+    fn walk(&mut self, dir: &Rec, runs: &[Run], n: &Node, out: &mut Vec<IEntry>, depth: u32) -> Result<(), String> {
+        if depth > 16 {
+            return Err("corrupt NTFS index (too deep)".into());
+        }
+        for e in &n.entries {
+            if let Some(v) = e.sub {
+                let c = self.load_node(dir, runs, v)?;
+                self.walk(dir, runs, &c, out, depth + 1)?;
+            }
+            out.push(IEntry { mref: e.mref, key: e.key.clone(), sub: None });
+        }
+        if let Some(v) = n.end_sub {
+            let c = self.load_node(dir, runs, v)?;
+            self.walk(dir, runs, &c, out, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Find a name in a folder (case-insensitively, as Windows does).
+    fn idx_lookup(&mut self, dir: &Rec, name: &[u16]) -> Result<Option<IEntry>, String> {
+        let (mut node, _) = self.root_node(dir)?;
+        let runs = self.alloc_runs(dir)?;
+        for _ in 0..32 {
+            let mut next = node.end_sub;
+            for e in &node.entries {
+                let k = key_name(&e.key);
+                if self.same_name(&k, name) && e.key.get(0x41) != Some(&NS_DOS) {
+                    return Ok(Some(e.clone()));
+                }
+                if self.collate(&k, name) == Ordering::Greater {
+                    next = e.sub;
+                    break;
+                }
+            }
+            match next {
+                Some(v) => node = self.load_node(dir, &runs, v)?,
+                None => break,
+            }
+        }
+        // a DOS-only match or a differently cased POSIX twin: fall back to a full walk
+        let all = self.idx_all(dir)?;
+        Ok(all.into_iter().find(|e| e.key.get(0x41) != Some(&NS_DOS) && self.same_name(&key_name(&e.key), name)))
+    }
+
+    fn lookup(&mut self, path: &str) -> Result<Rec, String> {
+        let mut cur = self.record(5)?;
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            if !cur.is_dir() {
+                return Err("not a directory".into());
+            }
+            let name: Vec<u16> = part.encode_utf16().collect();
+            let e = self.idx_lookup(&cur, &name)?.ok_or_else(|| "not found".to_string())?;
+            cur = self.record(e.mref & 0xFFFF_FFFF_FFFF)?;
+            if !cur.in_use() || cur.seq() != (e.mref >> 48) as u16 {
+                return Err("corrupt NTFS: folder entry points to a reused record".into());
+            }
+        }
+        Ok(cur)
+    }
+
+    fn entry_of(&self, e: &IEntry) -> Entry {
+        let k = &e.key;
+        Entry {
+            name: utf16_name(&key_name(k)),
+            is_dir: le32(k, 0x38) & FILE_ATTR_DIR_INDEX != 0,
+            size: le64(k, 0x30),
+            mtime: unix_time(le64(k, 0x10)),
+            mft: e.mref & 0xFFFF_FFFF_FFFF,
+        }
+    }
+
+    pub fn list(&mut self, path: &str) -> Result<Vec<Entry>, String> {
+        let dir = self.lookup(path)?;
+        if !dir.is_dir() {
+            return Err("not a directory".into());
+        }
+        let is_root = dir.num == 5;
+        Ok(self
+            .idx_all(&dir)?
+            .into_iter()
+            .filter(|e| e.key.len() > 0x41 && e.key[0x41] != NS_DOS && !(is_root && (e.mref & 0xFFFF_FFFF_FFFF) < 16))
+            .map(|e| self.entry_of(&e))
+            .collect())
+    }
+
+    fn data_size(&mut self, r: &Rec) -> u64 {
+        match self.extents(r, AT_DATA, &[]) {
+            Ok(e) => e.first().map(|a| a.data_size()).unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+
+    pub fn stat(&mut self, path: &str) -> Result<Entry, String> {
+        let r = self.lookup(path)?;
+        let is_dir = r.is_dir();
+        let size = if is_dir { 0 } else { self.data_size(&r) };
+        let mtime = r.get(AT_STANDARD_INFORMATION, &[]).map(|a| unix_time(le64(a.value(), 8))).unwrap_or(0);
+        Ok(Entry { name: path.rsplit('/').next().unwrap_or("").to_string(), is_dir, size, mtime, mft: r.num })
+    }
+
+    pub fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        self.read_head(path, usize::MAX)
+    }
+
+    /// The first `max` bytes of a file (all of it if it is smaller).
+    pub fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        let r = self.lookup(path)?;
+        if r.is_dir() {
+            return Err("is a directory".into());
+        }
+        if let Some(rp) = r.get(AT_REPARSE_POINT, &[]) {
+            if !rp.nonres() && rp.value().len() >= 4 && le32(rp.value(), 0) == 0x8000_0017 {
+                return Err("this file is compressed by Windows (CompactOS); GH.OS.T can't read it yet".into());
+            }
+        }
+        match self.read_attr(&r, AT_DATA, &[], max as u64) {
+            Err(e) if e == "not found" => Ok(Vec::new()),
+            x => x,
+        }
+    }
+
+    // ------------------------------------------------------------ checking
+
+    /// A read-only consistency check, like `chkdsk` without /f: every cluster claimed once and
+    /// matching $Bitmap, the MFT bitmap matching the records in use, every folder index in
+    /// order and B-tree shaped with its block bitmap right, names and link counts agreeing
+    /// between records and indexes. Returns the problems found (empty = clean).
+    pub fn check(&mut self) -> Vec<String> {
+        let mut p: Vec<String> = Vec::new();
+        let r0 = match self.record(0) {
+            Ok(r) => r,
+            Err(e) => return vec![e],
+        };
+        let mft_bm = self.read_attr(&r0, AT_BITMAP, &[], u64::MAX).unwrap_or_default();
+        let bit = |bm: &[u8], i: u64| bm.get((i / 8) as usize).is_some_and(|b| b & (1 << (i % 8)) != 0);
+        let mut claimed = vec![0u8; self.clusters.div_ceil(8) as usize];
+        let mut names: Vec<(u64, Vec<u16>, u64, u8)> = Vec::new(); // (parent, name, file mref, namespace)
+        let mut indexed: Vec<(u64, Vec<u16>, u64)> = Vec::new(); // (folder, name, file mref)
+        let mut seqs: BTreeMap<u64, u16> = BTreeMap::new();
+        for n in 0..self.record_count() {
+            let rec = match self.record(n) {
+                Ok(r) => r,
+                Err(e) => {
+                    if bit(&mft_bm, n) {
+                        p.push(format!("record {n}: {e}"));
+                    }
+                    continue;
+                }
+            };
+            if n >= 24 && rec.in_use() != bit(&mft_bm, n) {
+                p.push(format!("record {n}: in use {} but the MFT bitmap says {}", rec.in_use(), bit(&mft_bm, n)));
+            }
+            if !rec.in_use() {
+                continue;
+            }
+            seqs.insert(n, rec.seq());
+            for a in &rec.attrs {
+                if !a.nonres() {
+                    continue;
+                }
+                match a.runs() {
+                    Ok(runs) => {
+                        for r in runs {
+                            let Some(l) = r.lcn else { continue };
+                            for c in l..l + r.len {
+                                if c >= self.clusters {
+                                    p.push(format!("record {n}: attribute 0x{:x} runs past the end of the volume", a.ty()));
+                                    break;
+                                }
+                                let (i, b) = ((c / 8) as usize, 1u8 << (c % 8));
+                                if claimed[i] & b != 0 && p.len() < 200 {
+                                    p.push(format!("cluster {c} is used twice (record {n}, attribute 0x{:x})", a.ty()));
+                                }
+                                claimed[i] |= b;
+                            }
+                        }
+                    }
+                    Err(e) => p.push(format!("record {n}: {e}")),
+                }
+            }
+            if rec.base() != 0 {
+                continue;
+            }
+            for a in rec.attrs.iter().filter(|a| a.ty() == AT_FILE_NAME && !a.nonres() && a.value().len() >= 0x42) {
+                names.push((le64(a.value(), 0) & 0xFFFF_FFFF_FFFF, key_name(a.value()), rec.mref(), a.value()[0x41]));
+            }
+            let hdr_links = le16(&rec.hdr, 0x12);
+            if n >= 24 && hdr_links != rec.links() && rec.get(AT_ATTRIBUTE_LIST, &[]).is_none() {
+                p.push(format!("record {n}: link count {hdr_links}, but it has {} names", rec.links()));
+            }
+            if rec.is_dir() && rec.get(AT_INDEX_ROOT, &I30).is_some() {
+                for e in self.check_index(&rec, &mut p) {
+                    indexed.push((n, key_name(&e.key), e.mref));
+                }
+            }
+        }
+        // the cluster bitmap against what the records hold
+        let b6 = self.record(6).ok();
+        let bm = b6.as_ref().and_then(|r| self.read_attr(r, AT_DATA, &[], u64::MAX).ok()).unwrap_or_default();
+        let mut wrong = 0;
+        for c in 0..self.clusters {
+            let (a, b) = (bit(&bm, c), bit(&claimed, c));
+            if a != b {
+                if wrong < 10 {
+                    p.push(format!("cluster {c}: $Bitmap says {}, but {}", if a { "used" } else { "free" }, if b { "a file uses it" } else { "nothing uses it" }));
+                }
+                wrong += 1;
+            }
+        }
+        if wrong > 10 {
+            p.push(format!("... {wrong} clusters wrong in $Bitmap"));
+        }
+        // names in records against index entries
+        for (dir, name, mref, ns) in &names {
+            if (*mref & 0xFFFF_FFFF_FFFF) == 5 {
+                continue;
+            }
+            if !indexed.iter().any(|(d, n, m)| d == dir && n == name && (*m & 0xFFFF_FFFF_FFFF) == (*mref & 0xFFFF_FFFF_FFFF)) {
+                p.push(format!("record {}: name {:?} (namespace {ns}) isn't in folder {dir}'s index", mref & 0xFFFF_FFFF_FFFF, utf16_name(name)));
+            }
+        }
+        for (dir, name, mref) in &indexed {
+            let num = mref & 0xFFFF_FFFF_FFFF;
+            match seqs.get(&num) {
+                None => p.push(format!("folder {dir}: {:?} points to record {num}, which isn't in use", utf16_name(name))),
+                Some(&s) if s != (mref >> 48) as u16 => p.push(format!("folder {dir}: {:?} points to record {num} with sequence {}, the record has {s}", utf16_name(name), mref >> 48)),
+                _ => {}
+            }
+            if !names.iter().any(|(d, n, m, _)| d == dir && n == name && (*m & 0xFFFF_FFFF_FFFF) == num) {
+                p.push(format!("folder {dir}: {:?} -> record {num}, which has no such name", utf16_name(name)));
+            }
+        }
+        p
+    }
+
+    /// Check one folder's index; returns its entries.
+    fn check_index(&mut self, dir: &Rec, p: &mut Vec<String>) -> Vec<IEntry> {
+        let n = dir.num;
+        let (root, _) = match self.root_node(dir) {
+            Ok(x) => x,
+            Err(e) => {
+                p.push(format!("folder {n}: {e}"));
+                return Vec::new();
+            }
+        };
+        let runs = self.alloc_runs(dir).unwrap_or_default();
+        let (ib, unit) = self.index_geometry(dir).unwrap_or((4096, self.cs));
+        let bm = self.read_attr(dir, AT_BITMAP, &I30, u64::MAX).unwrap_or_default();
+        let mut seen: Vec<u64> = Vec::new();
+        let mut out = Vec::new();
+        let mut leaf_depths = Vec::new();
+        // (node, lower bound, upper bound, depth)
+        let mut stack: Vec<(Node, Option<Vec<u16>>, Option<Vec<u16>>, u32)> = vec![(root, None, None, 0)];
+        while let Some((node, lo, hi, depth)) = stack.pop() {
+            if depth > 16 {
+                p.push(format!("folder {n}: index too deep"));
+                break;
+            }
+            let internal = node.end_sub.is_some();
+            if node.entries.iter().any(|e| e.sub.is_some() != internal) {
+                p.push(format!("folder {n}: index node {:?} mixes leaf and branch entries", node.vcn));
+            }
+            if !internal {
+                leaf_depths.push(depth);
+            }
+            let mut prev = lo.clone();
+            for e in &node.entries {
+                let k = key_name(&e.key);
+                if let Some(pv) = &prev {
+                    if self.collate(pv, &k) != Ordering::Less {
+                        p.push(format!("folder {n}: index out of order at {:?} (after {:?})", utf16_name(&k), utf16_name(pv)));
+                    }
+                }
+                if let Some(h) = &hi {
+                    if self.collate(&k, h) != Ordering::Less {
+                        p.push(format!("folder {n}: {:?} is in the wrong subtree", utf16_name(&k)));
+                    }
+                }
+                if let Some(v) = e.sub {
+                    match self.load_node(dir, &runs, v) {
+                        Ok(c) => stack.push((c, prev.clone(), Some(k.clone()), depth + 1)),
+                        Err(err) => p.push(format!("folder {n}: block at VCN {v}: {err}")),
+                    }
+                    seen.push(v);
+                }
+                out.push(e.clone());
+                prev = Some(k);
+            }
+            if let Some(v) = node.end_sub {
+                match self.load_node(dir, &runs, v) {
+                    Ok(c) => stack.push((c, prev.clone(), hi.clone(), depth + 1)),
+                    Err(err) => p.push(format!("folder {n}: block at VCN {v}: {err}")),
+                }
+                seen.push(v);
+            }
+        }
+        if leaf_depths.iter().any(|&d| d != leaf_depths[0]) {
+            p.push(format!("folder {n}: index leaves at different depths {leaf_depths:?}"));
+        }
+        let per = (ib / unit).max(1);
+        let mut used: Vec<u64> = Vec::new();
+        for (i, b) in bm.iter().enumerate() {
+            for k in 0..8 {
+                if b & (1 << k) != 0 {
+                    used.push((i * 8 + k) as u64 * per);
+                }
+            }
+        }
+        seen.sort_unstable();
+        if seen.windows(2).any(|w| w[0] == w[1]) {
+            p.push(format!("folder {n}: an index block is linked twice"));
+        }
+        if seen != used {
+            p.push(format!("folder {n}: index blocks in use {seen:?}, but its bitmap says {used:?}"));
+        }
+        out
+    }
+
+    // ------------------------------------------------------------ writing: plumbing
+
+    fn put(&mut self, off: u64, data: &[u8]) -> Result<(), String> {
+        self.dev.write_at(off, data).inspect_err(|_| self.broken = true)
+    }
+
+    fn set_volume_flags(&mut self, set: u16, clear: u16) -> Result<(), String> {
+        let mut vol = self.record(3)?;
+        let i = vol.find(AT_VOLUME_INFORMATION, &[]).ok_or("corrupt NTFS: no $VOLUME_INFORMATION")?;
+        let mut v = vol.attrs[i].value().to_vec();
+        let f = (le16(&v, 10) | set) & !clear;
+        put16(&mut v, 10, f);
+        vol.attrs[i] = vol.attrs[i].with_value(&v);
+        self.write_record(&vol)
+    }
+
+    fn begin(&mut self) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        self.broken = false;
+        if !self.log_reset {
+            // like ntfs-3g: an empty $LogFile makes Windows start a fresh log
+            let log = self.record(2)?;
+            let a = log.get(AT_DATA, &[]).ok_or("corrupt NTFS: $LogFile")?.clone();
+            let runs = a.runs()?;
+            let size = a.data_size();
+            let ones = vec![0xFFu8; 1 << 20];
+            let mut p = 0;
+            while p < size {
+                let n = (size - p).min(ones.len() as u64) as usize;
+                self.write_mapped(&runs, p, &ones[..n])?;
+                p += n as u64;
+            }
+            self.dev.flush()?;
+            self.log_reset = true;
+        }
+        if self.bitmap_runs.is_empty() {
+            let b = self.record(6)?;
+            self.bitmap_runs = b.get(AT_DATA, &[]).ok_or("corrupt NTFS: $Bitmap")?.runs()?;
+        }
+        if self.mft_bitmap.is_empty() {
+            let r0 = self.record(0)?;
+            self.mft_bitmap = self.read_attr(&r0, AT_BITMAP, &[], u64::MAX)?;
+        }
+        self.set_volume_flags(VOLUME_IS_DIRTY, 0)?;
+        self.dev.flush()
+    }
+
+    fn finish(&mut self, r: Result<(), String>) -> Result<(), String> {
+        let tail = (|| {
+            let dirty: Vec<u64> = self.chunks.iter().filter(|(_, (_, d))| *d).map(|(k, _)| *k).collect();
+            for k in dirty {
+                let data = self.chunks[&k].0.clone();
+                let runs = self.bitmap_runs.clone();
+                self.write_mapped(&runs, k * CHUNK, &data)?;
+                self.chunks.get_mut(&k).unwrap().1 = false;
+            }
+            if self.mft_bitmap_dirty {
+                let r0 = self.record(0)?;
+                let a = r0.get(AT_BITMAP, &[]).ok_or("corrupt NTFS: $MFT bitmap")?.clone();
+                let bm = self.mft_bitmap.clone();
+                if a.nonres() {
+                    let runs = a.runs()?;
+                    self.write_mapped(&runs, 0, &bm[..(a.data_size() as usize).min(bm.len())])?;
+                } else {
+                    let mut r0 = r0;
+                    let i = r0.find(AT_BITMAP, &[]).unwrap();
+                    r0.attrs[i] = r0.attrs[i].with_value(&bm);
+                    self.write_record(&r0)?;
+                }
+                self.mft_bitmap_dirty = false;
+            }
+            self.dev.flush()?;
+            if !self.broken {
+                self.set_volume_flags(0, VOLUME_IS_DIRTY)?;
+                self.dev.flush()?;
+            }
+            Ok(())
+        })();
+        r.and(tail)
+    }
+
+    // ------------------------------------------------------------ writing: clusters
+
+    fn chunk(&mut self, k: u64) -> Result<&mut Vec<u8>, String> {
+        if !self.chunks.contains_key(&k) {
+            let total = self.clusters.div_ceil(8);
+            let start = k * CHUNK;
+            let n = (total - start).min(CHUNK) as usize;
+            let mut b = vec![0u8; n];
+            let runs = self.bitmap_runs.clone();
+            self.read_mapped(&runs, start, &mut b)?;
+            self.chunks.insert(k, (b, false));
+        }
+        Ok(&mut self.chunks.get_mut(&k).unwrap().0)
+    }
+
+    fn used(&mut self, c: u64) -> Result<bool, String> {
+        let k = c / 8 / CHUNK;
+        let i = (c / 8 % CHUNK) as usize;
+        Ok(self.chunk(k)?[i] & (1 << (c % 8)) != 0)
+    }
+
+    fn mark(&mut self, start: u64, n: u64, used: bool) -> Result<(), String> {
+        for c in start..start + n {
+            let k = c / 8 / CHUNK;
+            let i = (c / 8 % CHUNK) as usize;
+            let b = self.chunk(k)?;
+            if used {
+                b[i] |= 1 << (c % 8);
+            } else {
+                b[i] &= !(1 << (c % 8));
+            }
+            self.chunks.get_mut(&k).unwrap().1 = true;
+        }
+        Ok(())
+    }
+
+    /// n clusters: one run if possible, otherwise the first free runs from the hint on.
+    fn alloc(&mut self, n: u64, near: Option<u64>) -> Result<Vec<(u64, u64)>, String> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let total = self.clusters;
+        let start = near.unwrap_or(self.hint) % total;
+        // pass 1: a whole run; pass 2: pieces
+        for whole in [true, false] {
+            let mut got: Vec<(u64, u64)> = Vec::new();
+            let mut left = n;
+            let mut c = start;
+            let mut scanned = 0u64;
+            while scanned < total && left > 0 {
+                if c % 8 == 0 && c + 8 <= total {
+                    let k = c / 8 / CHUNK;
+                    let i = (c / 8 % CHUNK) as usize;
+                    if self.chunk(k)?[i] == 0xFF {
+                        c = (c + 8) % total;
+                        scanned += 8;
+                        continue;
+                    }
+                }
+                if !self.used(c)? {
+                    let s = c;
+                    let mut len = 0;
+                    while c < total && len < left && !self.used(c)? {
+                        len += 1;
+                        c += 1;
+                    }
+                    scanned += len;
+                    if whole {
+                        if len >= n {
+                            got.push((s, n));
+                            left = 0;
+                            break;
+                        }
+                    } else {
+                        got.push((s, len));
+                        left -= len;
+                    }
+                    if c >= total {
+                        c = 0;
+                    }
+                    continue;
+                }
+                c = (c + 1) % total;
+                scanned += 1;
+            }
+            if left == 0 {
+                for &(s, l) in &got {
+                    self.mark(s, l, true)?;
+                }
+                self.hint = got.last().map(|&(s, l)| s + l).unwrap_or(self.hint) % total;
+                return Ok(got);
+            }
+        }
+        Err("disk full".into())
+    }
+
+    fn free_runs(&mut self, runs: &[Run]) -> Result<(), String> {
+        for r in runs {
+            if let Some(l) = r.lcn {
+                if l + r.len <= self.clusters {
+                    self.mark(l, r.len, false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn to_runs(pieces: &[(u64, u64)], mut vcn: u64) -> Vec<Run> {
+        let mut out = Vec::new();
+        for &(s, l) in pieces {
+            out.push(Run { vcn, len: l, lcn: Some(s) });
+            vcn += l;
+        }
+        out
+    }
+
+    // ------------------------------------------------------------ writing: MFT records
+
+    fn mft_bit(&self, n: u64) -> bool {
+        self.mft_bitmap.get((n / 8) as usize).is_some_and(|b| b & (1 << (n % 8)) != 0)
+    }
+
+    fn set_mft_bit(&mut self, n: u64, used: bool) {
+        let i = (n / 8) as usize;
+        if i >= self.mft_bitmap.len() {
+            return;
+        }
+        if used {
+            self.mft_bitmap[i] |= 1 << (n % 8);
+        } else {
+            self.mft_bitmap[i] &= !(1 << (n % 8));
+        }
+        self.mft_bitmap_dirty = true;
+    }
+
+    /// A free MFT record number (the MFT grows when it is full).
+    fn alloc_record(&mut self) -> Result<u64, String> {
+        for _ in 0..2 {
+            let count = self.record_count().min(self.mft_bitmap.len() as u64 * 8);
+            if let Some(n) = (FIRST_USER_RECORD..count).find(|&n| !self.mft_bit(n)) {
+                self.set_mft_bit(n, true);
+                return Ok(n);
+            }
+            self.grow_mft()?;
+        }
+        Err("the MFT is full".into())
+    }
+
+    /// Add 64 records to $MFT (and room in its bitmap).
+    fn grow_mft(&mut self) -> Result<(), String> {
+        let mut r0 = self.record(0)?;
+        if r0.get(AT_ATTRIBUTE_LIST, &[]).is_some() {
+            return Err("this volume's MFT is too fragmented for GH.OS.T to grow".into());
+        }
+        let di = r0.find(AT_DATA, &[]).ok_or("corrupt NTFS: $MFT")?;
+        let data = r0.attrs[di].clone();
+        let old_size = data.data_size();
+        let add = 64 * self.rec_size;
+        let need = (old_size + add).div_ceil(self.cs) * self.cs;
+        let mut runs = data.runs()?;
+        let mut alloc = data.alloc_size();
+        if need > alloc {
+            let n = (need - alloc) / self.cs;
+            let end = runs.last().and_then(|r| r.lcn.map(|l| l + r.len));
+            let pieces = self.alloc(n, end)?;
+            let vcn = runs.last().map(|r| r.vcn + r.len).unwrap_or(0);
+            runs.extend(Self::to_runs(&pieces, vcn));
+            merge_runs(&mut runs);
+            alloc = need;
+        }
+        let new_size = old_size + add;
+        let mut na = Attr::nonresident(AT_DATA, &[], &runs, alloc, new_size, new_size, data.id());
+        put16(&mut na.raw, 0x0C, data.flags());
+        r0.attrs[di] = na;
+        self.mft_runs = runs.clone();
+        self.mft_size = new_size;
+        // format the new records (empty, not in use)
+        let first_new = old_size / self.rec_size;
+        for n in first_new..new_size / self.rec_size {
+            let hdr = self.fresh_header(n, 0, 0);
+            let rec = Rec { num: n, hdr, attrs: Vec::new() };
+            self.write_record(&rec)?;
+        }
+        // the bitmap needs a bit per record, in whole 8-byte steps
+        let bytes = ((new_size / self.rec_size).div_ceil(64) * 8) as usize;
+        if bytes > self.mft_bitmap.len() {
+            self.mft_bitmap.resize(bytes, 0);
+            let bi = r0.find(AT_BITMAP, &[]).ok_or("corrupt NTFS: $MFT bitmap")?;
+            let ba = r0.attrs[bi].clone();
+            if ba.nonres() {
+                let mut bruns = ba.runs()?;
+                let mut balloc = ba.alloc_size();
+                if bytes as u64 > balloc {
+                    let n = (bytes as u64 - balloc).div_ceil(self.cs);
+                    let end = bruns.last().and_then(|r| r.lcn.map(|l| l + r.len));
+                    let pieces = self.alloc(n, end)?;
+                    let vcn = bruns.last().map(|r| r.vcn + r.len).unwrap_or(0);
+                    bruns.extend(Self::to_runs(&pieces, vcn));
+                    merge_runs(&mut bruns);
+                    balloc += n * self.cs;
+                    // zero the new bitmap clusters
+                    for &(s, l) in &pieces {
+                        self.put(s * self.cs, &vec![0u8; (l * self.cs) as usize])?;
+                    }
+                }
+                let mut nb = Attr::nonresident(AT_BITMAP, &[], &bruns, balloc, bytes as u64, bytes as u64, ba.id());
+                put16(&mut nb.raw, 0x0C, ba.flags());
+                r0.attrs[bi] = nb;
+            } else {
+                r0.attrs[bi] = ba.with_value(&self.mft_bitmap.clone());
+            }
+            self.mft_bitmap_dirty = true;
+        }
+        if !self.fits(&r0) {
+            return Err("this volume's MFT is too fragmented for GH.OS.T to grow".into());
+        }
+        self.write_record(&r0)
+    }
+
+    /// Header bytes of a record: magic, fixup array, sequence number, flags.
+    fn fresh_header(&self, num: u64, seq: u16, flags: u16) -> Vec<u8> {
+        let uc = (self.rec_size / 512) as usize + 1;
+        let first = align8(0x30 + uc * 2);
+        let mut h = vec![0u8; first];
+        h[0..4].copy_from_slice(b"FILE");
+        put16(&mut h, 4, 0x30);
+        put16(&mut h, 6, uc as u16);
+        put16(&mut h, 0x10, seq);
+        put16(&mut h, 0x14, first as u16);
+        put16(&mut h, 0x16, flags);
+        put32(&mut h, 0x2C, num as u32);
+        h
+    }
+
+    /// Free a record: no longer in use, and its sequence number moves on.
+    fn free_record(&mut self, r: &Rec) -> Result<(), String> {
+        let mut seq = r.seq().wrapping_add(1);
+        if seq == 0 {
+            seq = 1;
+        }
+        let mut hdr = r.hdr.clone();
+        put16(&mut hdr, 0x10, seq);
+        put16(&mut hdr, 0x16, r.flags() & !(MFT_RECORD_IN_USE | MFT_RECORD_IS_DIR));
+        let dead = Rec { num: r.num, hdr, attrs: r.attrs.clone() };
+        self.write_record(&dead)?;
+        self.set_mft_bit(r.num, false);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ writing: folder indexes
+
+    fn node_capacity(&self, ib: u64) -> usize {
+        let uc = (ib / 512) as usize + 1;
+        let eo = align8(0x28 + uc * 2);
+        ib as usize - eo
+    }
+
+    fn write_node(&mut self, dir: &Rec, runs: &[Run], node: &Node) -> Result<(), String> {
+        let (ib, unit) = self.index_geometry(dir)?;
+        let vcn = node.vcn.ok_or("internal error: root is not a block")?;
+        let uc = (ib / 512) as usize + 1;
+        let eo = align8(0x28 + uc * 2);
+        let ents = ser_entries(&node.entries, node.end_sub);
+        if eo + ents.len() > ib as usize {
+            return Err("internal error: index node overflow".into());
+        }
+        let mut b = vec![0u8; ib as usize];
+        b[0..4].copy_from_slice(b"INDX");
+        put16(&mut b, 4, 0x28);
+        put16(&mut b, 6, uc as u16);
+        put64(&mut b, 0x10, vcn);
+        put32(&mut b, 0x18, (eo - 0x18) as u32);
+        put32(&mut b, 0x1C, (eo - 0x18 + ents.len()) as u32);
+        put32(&mut b, 0x20, (ib - 0x18) as u32);
+        b[0x24] = node.end_sub.is_some() as u8;
+        b[eo..eo + ents.len()].copy_from_slice(&ents);
+        self.fix(&mut b);
+        self.write_mapped(runs, vcn * unit, &b)
+    }
+
+    /// Put a root node into the folder's record; false if the record has no room for it.
+    fn set_root(&mut self, dir: &mut Rec, node: &Node, info: &[u8]) -> Result<bool, String> {
+        let ents = ser_entries(&node.entries, node.end_sub);
+        let mut v = vec![0u8; 0x20];
+        v[..0x10].copy_from_slice(info);
+        put32(&mut v, 0x10, 0x10);
+        put32(&mut v, 0x14, (0x10 + ents.len()) as u32);
+        put32(&mut v, 0x18, (0x10 + ents.len()) as u32);
+        v[0x1C] = node.end_sub.is_some() as u8;
+        v.extend(ents);
+        let i = dir.find(AT_INDEX_ROOT, &I30).ok_or("not a directory")?;
+        let old = dir.attrs[i].clone();
+        dir.attrs[i] = old.with_value(&v);
+        if !self.fits(dir) {
+            dir.attrs[i] = old;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn store(&mut self, dir: &mut Rec, node: &Node, info: &[u8]) -> Result<bool, String> {
+        match node.vcn {
+            None => {
+                if self.set_root(dir, node, info)? {
+                    self.write_record(dir)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Some(_) => {
+                let (ib, _) = self.index_geometry(dir)?;
+                let len: usize = node.entries.iter().map(entry_len).sum::<usize>() + 0x10 + if node.end_sub.is_some() { 8 } else { 0 };
+                if len > self.node_capacity(ib) {
+                    return Ok(false);
+                }
+                let runs = self.alloc_runs(dir)?;
+                self.write_node(dir, &runs, node)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn idx_insert(&mut self, dir: &mut Rec, e: IEntry) -> Result<(), String> {
+        let name = key_name(&e.key);
+        let (mut node, info) = self.root_node(dir)?;
+        let runs = self.alloc_runs(dir)?;
+        for _ in 0..32 {
+            let pos = node.entries.iter().position(|x| self.collate(&key_name(&x.key), &name) == Ordering::Greater).unwrap_or(node.entries.len());
+            let sub = if pos < node.entries.len() { node.entries[pos].sub } else { node.end_sub };
+            match sub {
+                Some(v) => node = self.load_node(dir, &runs, v)?,
+                None => {
+                    node.entries.insert(pos, IEntry { sub: None, ..e.clone() });
+                    if self.store(dir, &node, &info)? {
+                        return Ok(());
+                    }
+                    break;
+                }
+            }
+        }
+        let mut all = self.idx_all(dir)?;
+        all.push(e);
+        self.idx_rebuild(dir, all)
+    }
+
+    /// Remove the entry for (name, file) from a folder.
+    fn idx_remove(&mut self, dir: &mut Rec, name: &[u16], mref: u64) -> Result<(), String> {
+        let (root, info) = self.root_node(dir)?;
+        let runs = self.alloc_runs(dir)?;
+        let mut node = root;
+        let num = mref & 0xFFFF_FFFF_FFFF;
+        for _ in 0..32 {
+            let mut next = node.end_sub;
+            let mut found = None;
+            for (i, e) in node.entries.iter().enumerate() {
+                let k = key_name(&e.key);
+                if (e.mref & 0xFFFF_FFFF_FFFF) == num && k == name {
+                    found = Some(i);
+                    break;
+                }
+                if self.collate(&k, name) == Ordering::Greater {
+                    next = e.sub;
+                    break;
+                }
+            }
+            if let Some(i) = found {
+                let leaf = node.entries[i].sub.is_none();
+                if leaf && (node.vcn.is_none() || node.entries.len() > 1) {
+                    node.entries.remove(i);
+                    if self.store(dir, &node, &info)? {
+                        return Ok(());
+                    }
+                }
+                break;
+            }
+            match next {
+                Some(v) => node = self.load_node(dir, &runs, v)?,
+                None => break,
+            }
+        }
+        let mut all = self.idx_all(dir)?;
+        let before = all.len();
+        all.retain(|e| !((e.mref & 0xFFFF_FFFF_FFFF) == num && key_name(&e.key) == name));
+        if all.len() == before {
+            return Err("not found".into());
+        }
+        self.idx_rebuild(dir, all)
+    }
+
+    /// Replace the key of (name, file) in place (sizes and times changed, same length).
+    fn idx_update(&mut self, dir: &mut Rec, name: &[u16], mref: u64, key: &[u8]) -> Result<(), String> {
+        let (root, info) = self.root_node(dir)?;
+        let runs = self.alloc_runs(dir)?;
+        let mut node = root;
+        let num = mref & 0xFFFF_FFFF_FFFF;
+        for _ in 0..32 {
+            let mut next = node.end_sub;
+            for i in 0..node.entries.len() {
+                let k = key_name(&node.entries[i].key);
+                if (node.entries[i].mref & 0xFFFF_FFFF_FFFF) == num && k == name {
+                    node.entries[i].key = key.to_vec();
+                    node.entries[i].mref = mref;
+                    if self.store(dir, &node, &info)? {
+                        return Ok(());
+                    }
+                    return Err("internal error: index entry grew".into());
+                }
+                if self.collate(&k, name) == Ordering::Greater {
+                    next = node.entries[i].sub;
+                    break;
+                }
+            }
+            match next {
+                Some(v) => node = self.load_node(dir, &runs, v)?,
+                None => break,
+            }
+        }
+        Ok(()) // not indexed under that name: nothing to refresh
+    }
+
+    /// Rewrite a folder's whole index from its entries.
+    fn idx_rebuild(&mut self, dir: &mut Rec, mut all: Vec<IEntry>) -> Result<(), String> {
+        all.sort_by(|a, b| self.collate(&key_name(&a.key), &key_name(&b.key)));
+        let (_, info) = self.root_node(dir)?;
+        let (ib, unit) = self.index_geometry(dir)?;
+        for e in &mut all {
+            e.sub = None;
+        }
+        let has_alloc = dir.get(AT_INDEX_ALLOCATION, &I30).is_some();
+        if !has_alloc {
+            let small = Node { vcn: None, entries: all.clone(), end_sub: None };
+            if self.set_root(dir, &small, &info)? {
+                return self.write_record(dir);
+            }
+            // the folder outgrows its record: it gets index blocks
+            let id = dir.next_id();
+            dir.insert(Attr::nonresident(AT_INDEX_ALLOCATION, &I30, &[], 0, 0, 0, id));
+            let id = dir.next_id();
+            dir.insert(Attr::resident(AT_BITMAP, &I30, &[0u8; 8], id, false));
+        }
+        let cap = self.node_capacity(ib);
+        let per_vcn = ib / unit;
+        let mut blocks: Vec<Node> = Vec::new();
+        // leaves, with the entry between two leaves going up a level
+        let mut level: Vec<IEntry> = Vec::new();
+        let mut cur: Vec<IEntry> = Vec::new();
+        let mut used = 0x10usize;
+        for e in all {
+            if used + entry_len(&e) <= cap {
+                used += entry_len(&e);
+                cur.push(e);
+            } else {
+                let vcn = blocks.len() as u64 * per_vcn;
+                blocks.push(Node { vcn: Some(vcn), entries: core::mem::take(&mut cur), end_sub: None });
+                level.push(IEntry { sub: Some(vcn), ..e });
+                used = 0x10;
+            }
+        }
+        if cur.is_empty() && !level.is_empty() {
+            // the last entry went up with nothing to its right: it becomes the last leaf, and
+            // the leaf before gives up its last entry as the separator
+            let s = level.pop().unwrap();
+            let lk = blocks.last_mut().unwrap();
+            let x = lk.entries.pop().ok_or("internal error: empty index leaf")?;
+            let lv = lk.vcn;
+            level.push(IEntry { sub: lv, ..x });
+            cur.push(IEntry { sub: None, ..s });
+        }
+        let vcn = blocks.len() as u64 * per_vcn;
+        blocks.push(Node { vcn: Some(vcn), entries: cur, end_sub: None });
+        let mut last = vcn;
+        // internal levels until the top fits in the root
+        loop {
+            let top = Node { vcn: None, entries: level.clone(), end_sub: Some(last) };
+            if self.set_root(dir, &top, &info)? {
+                break;
+            }
+            if level.is_empty() || blocks.len() > 1 << 20 {
+                return Err("this folder's record is too full for GH.OS.T to change it".into());
+            }
+            let mut next: Vec<IEntry> = Vec::new();
+            let mut cur: Vec<IEntry> = Vec::new();
+            let mut used = 0x18usize;
+            for e in core::mem::take(&mut level) {
+                if used + entry_len(&e) <= cap {
+                    used += entry_len(&e);
+                    cur.push(e);
+                } else {
+                    let vcn = blocks.len() as u64 * per_vcn;
+                    blocks.push(Node { vcn: Some(vcn), entries: core::mem::take(&mut cur), end_sub: e.sub });
+                    next.push(IEntry { sub: Some(vcn), ..e });
+                    used = 0x18;
+                }
+            }
+            if cur.is_empty() && !next.is_empty() {
+                // as with leaves: p becomes the last node's entry, the node before gives up
+                // its last entry as the separator
+                let p = next.pop().unwrap();
+                let n = blocks.last_mut().unwrap();
+                let porig = n.end_sub;
+                let x = n.entries.pop().ok_or("internal error: empty index node")?;
+                n.end_sub = x.sub;
+                let nv = n.vcn;
+                next.push(IEntry { sub: nv, ..x });
+                cur = vec![IEntry { sub: porig, ..p }];
+            }
+            let vcn = blocks.len() as u64 * per_vcn;
+            blocks.push(Node { vcn: Some(vcn), entries: cur, end_sub: Some(last) });
+            last = vcn;
+            level = next;
+        }
+        // room for the blocks in $INDEX_ALLOCATION, and the bitmap of blocks in use
+        let ai = dir.find(AT_INDEX_ALLOCATION, &I30).ok_or("corrupt NTFS: index allocation")?;
+        let a = dir.attrs[ai].clone();
+        if a.start_vcn() != 0 || dir.get(AT_ATTRIBUTE_LIST, &[]).is_some() {
+            return Err("this folder is too large for GH.OS.T to change yet".into());
+        }
+        let mut runs = a.runs()?;
+        let need = blocks.len() as u64 * ib;
+        let mut alloc = a.alloc_size();
+        if need > alloc {
+            let n = (need - alloc).div_ceil(self.cs);
+            let near = runs.last().and_then(|r| r.lcn.map(|l| l + r.len));
+            let pieces = self.alloc(n, near)?;
+            let vcn = runs.last().map(|r| r.vcn + r.len).unwrap_or(0);
+            runs.extend(Self::to_runs(&pieces, vcn));
+            merge_runs(&mut runs);
+            alloc += n * self.cs;
+        }
+        let total_blocks = alloc / ib;
+        let size = total_blocks * ib;
+        let mut na = Attr::nonresident(AT_INDEX_ALLOCATION, &I30, &runs, alloc, size, size, a.id());
+        put16(&mut na.raw, 0x0C, a.flags());
+        dir.attrs[ai] = na;
+        let mut bm = vec![0u8; (total_blocks.div_ceil(64) * 8) as usize];
+        for i in 0..blocks.len() {
+            bm[i / 8] |= 1 << (i % 8);
+        }
+        let bi = dir.find(AT_BITMAP, &I30).ok_or("corrupt NTFS: index bitmap")?;
+        if dir.attrs[bi].nonres() {
+            return Err("this folder is too large for GH.OS.T to change yet".into());
+        }
+        dir.attrs[bi] = dir.attrs[bi].with_value(&bm);
+        let top = Node { vcn: None, entries: level, end_sub: Some(last) };
+        if !self.set_root(dir, &top, &info)? {
+            return Err("this folder is too large for GH.OS.T to change yet".into());
+        }
+        for b in &blocks {
+            self.write_node(dir, &runs, b)?;
+        }
+        self.write_record(dir)
+    }
+
+    // ------------------------------------------------------------ writing: files
+
+    fn check_name(name: &str) -> Result<Vec<u16>, String> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let base = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&base.as_str()) || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.as_bytes()[3].is_ascii_digit() && base.as_bytes()[3] != b'0');
+        if units.is_empty() || units.len() > 255 || name == "." || name == ".." || name.ends_with(' ') || name.ends_with('.') || reserved || name.chars().any(|c| (c as u32) < 0x20 || "\"*/:<>?\\|".contains(c)) {
+            return Err("invalid name".into());
+        }
+        Ok(units)
+    }
+
+    fn file_name_value(&self, parent: u64, name: &[u16], times: u64, alloc: u64, size: u64, attrs: u32) -> Vec<u8> {
+        let mut v = vec![0u8; 0x42 + name.len() * 2];
+        put64(&mut v, 0, parent);
+        for o in [8, 0x10, 0x18, 0x20] {
+            put64(&mut v, o, times);
+        }
+        put64(&mut v, 0x28, alloc);
+        put64(&mut v, 0x30, size);
+        put32(&mut v, 0x38, attrs);
+        v[0x40] = name.len() as u8;
+        v[0x41] = NS_POSIX;
+        for (i, &c) in name.iter().enumerate() {
+            put16(&mut v, 0x42 + i * 2, c);
+        }
+        v
+    }
+
+    /// $STANDARD_INFORMATION for a new file, in the style of its folder (security ID or not).
+    fn new_si(&self, parent: &Rec, now: u64, attrs: u32) -> Vec<u8> {
+        let psi = parent.get(AT_STANDARD_INFORMATION, &[]).map(|a| a.value().to_vec()).unwrap_or_default();
+        let mut v = vec![0u8; if psi.len() >= 0x48 { 0x48 } else { 0x30 }];
+        for o in [0, 8, 0x10, 0x18] {
+            put64(&mut v, o, now);
+        }
+        put32(&mut v, 0x20, attrs);
+        if v.len() >= 0x48 {
+            v[0x34..0x38].copy_from_slice(&psi[0x34..0x38]);
+        }
+        v
+    }
+
+    /// A new file or folder record (not yet written).
+    fn new_record(&mut self, parent: &Rec, name: &[u16], dir: bool) -> Result<Rec, String> {
+        let num = self.alloc_record()?;
+        let old_seq = self.read_raw_record(num).ok().filter(|b| &b[0..4] == b"FILE").map(|b| le16(&b, 0x10)).unwrap_or(0);
+        let seq = old_seq.max(1);
+        let flags = MFT_RECORD_IN_USE | if dir { MFT_RECORD_IS_DIR } else { 0 };
+        let mut r = Rec { num, hdr: self.fresh_header(num, seq, flags), attrs: Vec::new() };
+        let now = filetime((self.now)());
+        let id = r.next_id();
+        r.insert(Attr::resident(AT_STANDARD_INFORMATION, &[], &self.new_si(parent, now, FILE_ATTR_ARCHIVE), id, false));
+        let fattrs = FILE_ATTR_ARCHIVE | if dir { FILE_ATTR_DIR_INDEX } else { 0 };
+        let fname = self.file_name_value(parent.mref(), name, now, 0, 0, fattrs);
+        let id = r.next_id();
+        r.insert(Attr::resident(AT_FILE_NAME, &[], &fname, id, true));
+        // a folder without $Secure IDs gives each file its own descriptor: copy it
+        let psi_len = parent.get(AT_STANDARD_INFORMATION, &[]).map(|a| a.value().len()).unwrap_or(0);
+        if psi_len < 0x48 {
+            if let Some(sd) = parent.get(AT_SECURITY_DESCRIPTOR, &[]) {
+                if !sd.nonres() {
+                    let id = r.next_id();
+                    r.insert(Attr::resident(AT_SECURITY_DESCRIPTOR, &[], &sd.value().to_vec(), id, false));
+                }
+            }
+        }
+        Ok(r)
+    }
+
+    /// Put data into a record's unnamed $DATA (resident when it fits); returns the clusters it
+    /// took, so a failure can give them back.
+    fn set_data(&mut self, r: &mut Rec, data: &[u8]) -> Result<Vec<Run>, String> {
+        self.set_data_as(r, data, false)
+    }
+
+    fn set_data_as(&mut self, r: &mut Rec, data: &[u8], outside: bool) -> Result<Vec<Run>, String> {
+        let old = r.find(AT_DATA, &[]);
+        let id = match old {
+            Some(i) => r.attrs[i].id(),
+            None => r.next_id(),
+        };
+        if let Some(i) = old {
+            r.attrs.remove(i);
+        }
+        if data.len() <= 640 && !outside {
+            r.insert(Attr::resident(AT_DATA, &[], data, id, false));
+            if self.fits(r) {
+                return Ok(Vec::new());
+            }
+            let i = r.find(AT_DATA, &[]).unwrap();
+            r.attrs.remove(i);
+        }
+        let n = (data.len() as u64).div_ceil(self.cs);
+        let pieces = self.alloc(n, None)?;
+        let runs = Self::to_runs(&pieces, 0);
+        let mut pos = 0usize;
+        for &(s, l) in &pieces {
+            let len = (l * self.cs) as usize;
+            let end = (pos + len).min(data.len());
+            self.put(s * self.cs, &data[pos..end])?;
+            if pos + len > end {
+                self.put(s * self.cs + (end - pos) as u64, &vec![0u8; pos + len - end])?;
+            }
+            pos += len;
+        }
+        r.insert(Attr::nonresident(AT_DATA, &[], &runs, n * self.cs, data.len() as u64, data.len() as u64, id));
+        if let Err(e) = self.make_room(r) {
+            self.free_runs(&runs)?;
+            return Err(e);
+        }
+        Ok(runs)
+    }
+
+    /// Move an attribute's value out of the record into clusters.
+    fn to_nonresident(&mut self, r: &mut Rec, i: usize) -> Result<(), String> {
+        let a = r.attrs[i].clone();
+        let v = a.value().to_vec();
+        let n = (v.len() as u64).div_ceil(self.cs).max(1);
+        let pieces = self.alloc(n, None)?;
+        let runs = Self::to_runs(&pieces, 0);
+        let mut buf = v.clone();
+        buf.resize((n * self.cs) as usize, 0);
+        let mut pos = 0usize;
+        for &(s, l) in &pieces {
+            let len = (l * self.cs) as usize;
+            self.put(s * self.cs, &buf[pos..pos + len])?;
+            pos += len;
+        }
+        let mut na = Attr::nonresident(a.ty(), &a.name(), &runs, n * self.cs, v.len() as u64, v.len() as u64, a.id());
+        put16(&mut na.raw, 0x0C, a.flags());
+        r.attrs[i] = na;
+        Ok(())
+    }
+
+    /// A record too full to write: move its biggest movable attributes (unnamed $DATA, the
+    /// security descriptor) out into clusters, as Windows does.
+    fn make_room(&mut self, r: &mut Rec) -> Result<(), String> {
+        while !self.fits(r) {
+            let pick = r
+                .attrs
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| !a.nonres() && ((a.ty() == AT_DATA && a.name().is_empty()) || a.ty() == AT_SECURITY_DESCRIPTOR) && a.raw.len() > 0x48)
+                .max_by_key(|(_, a)| a.raw.len())
+                .map(|(i, _)| i);
+            match pick {
+                Some(i) => self.to_nonresident(r, i)?,
+                // a folder keeping its names in the record: they move out to index blocks
+                None if r.is_dir() && self.root_node(r).is_ok_and(|(n, _)| !n.entries.is_empty()) => {
+                    let all = self.idx_all(r)?;
+                    self.idx_rebuild(r, all)?;
+                }
+                None => return Err("this file's MFT record is full (GH.OS.T can't split records yet)".into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Clusters held by every non-resident attribute of a record (and its extensions).
+    fn all_runs(&mut self, r: &Rec) -> Result<Vec<Run>, String> {
+        let mut out = Vec::new();
+        let mut recs = vec![r.clone()];
+        if let Some(list) = r.get(AT_ATTRIBUTE_LIST, &[]).cloned() {
+            if list.nonres() {
+                out.extend(list.runs()?);
+            }
+            let data = if list.nonres() { self.read_nonres(&list, &list.runs()?, u64::MAX)? } else { list.value().to_vec() };
+            let mut p = 0;
+            let mut seen = Vec::new();
+            while p + 0x1A <= data.len() {
+                let len = le16(&data, p + 4) as usize;
+                if len < 0x1A {
+                    break;
+                }
+                let m = le64(&data, p + 0x10) & 0xFFFF_FFFF_FFFF;
+                if m != r.num && !seen.contains(&m) {
+                    seen.push(m);
+                    recs.push(self.record(m)?);
+                }
+                p += len;
+            }
+        }
+        for rec in &recs {
+            for a in &rec.attrs {
+                if a.nonres() && a.ty() != AT_ATTRIBUTE_LIST {
+                    out.extend(a.runs()?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Free a record, its extension records and all their clusters.
+    fn destroy(&mut self, r: &Rec) -> Result<(), String> {
+        let runs = self.all_runs(r)?;
+        if let Some(list) = r.get(AT_ATTRIBUTE_LIST, &[]).cloned() {
+            let data = if list.nonres() { self.read_nonres(&list, &list.runs()?, u64::MAX)? } else { list.value().to_vec() };
+            let mut p = 0;
+            let mut seen = Vec::new();
+            while p + 0x1A <= data.len() {
+                let len = le16(&data, p + 4) as usize;
+                if len < 0x1A {
+                    break;
+                }
+                let m = le64(&data, p + 0x10) & 0xFFFF_FFFF_FFFF;
+                if m != r.num && !seen.contains(&m) {
+                    seen.push(m);
+                    let ext = self.record(m)?;
+                    self.free_record(&ext)?;
+                }
+                p += len;
+            }
+        }
+        self.free_record(r)?;
+        self.free_runs(&runs)
+    }
+
+    /// The parent folder and name a path names.
+    fn parent_and_name(&mut self, path: &str) -> Result<(Rec, String, Vec<u16>), String> {
+        let (parent, name) = split(path)?;
+        let dir = self.lookup(&parent)?;
+        if !dir.is_dir() {
+            return Err("not a directory".into());
+        }
+        let units: Vec<u16> = name.encode_utf16().collect();
+        Ok((dir, name, units))
+    }
+
+    /// The $FILE_NAME attributes of a record that live in a folder.
+    fn names_in(r: &Rec, dir: u64) -> Vec<(usize, Vec<u16>, u8)> {
+        r.attrs
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.ty() == AT_FILE_NAME && !a.nonres() && a.value().len() >= 0x42 && le64(a.value(), 0) & 0xFFFF_FFFF_FFFF == dir)
+            .map(|(i, a)| (i, key_name(a.value()), a.value()[0x41]))
+            .collect()
+    }
+
+    pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let (mut dir, name, units) = self.parent_and_name(path)?;
+        Self::check_name(&name)?;
+        let existing = self.idx_lookup(&dir, &units)?;
+        if let Some(e) = &existing {
+            if le32(&e.key, 0x38) & FILE_ATTR_DIR_INDEX != 0 {
+                return Err("is a directory".into());
+            }
+        }
+        self.begin()?;
+        let r = (|| {
+            match existing {
+                Some(e) => {
+                    let mut f = self.record(e.mref & 0xFFFF_FFFF_FFFF)?;
+                    let encrypted = f.get(AT_DATA, &[]).is_some_and(|a| a.flags() & 0x4000 != 0) || f.get(AT_STANDARD_INFORMATION, &[]).is_some_and(|a| le32(a.value(), 0x20) & 0x4000 != 0);
+                    if f.get(AT_ATTRIBUTE_LIST, &[]).is_some() || f.get(AT_REPARSE_POINT, &[]).is_some() || encrypted {
+                        // split over several records, a link, or EFS-encrypted (new contents
+                        // can't be encrypted here): replace it with a plain file
+                        self.unlink(&mut dir, &mut f, &key_name(&e.key))?;
+                        let mut dir = self.record(dir.num)?;
+                        return self.create(&mut dir, &units, data);
+                    }
+                    let old = match f.get(AT_DATA, &[]) {
+                        Some(a) if a.nonres() => a.runs()?,
+                        _ => Vec::new(),
+                    };
+                    let new_runs = self.set_data(&mut f, data)?;
+                    let now = filetime((self.now)());
+                    let alloc = f.get(AT_DATA, &[]).map(|a| if a.nonres() { a.alloc_size() } else { align8(data.len()) as u64 }).unwrap_or(0);
+                    if let Some(i) = f.find(AT_STANDARD_INFORMATION, &[]) {
+                        let mut v = f.attrs[i].value().to_vec();
+                        for o in [8, 0x10, 0x18] {
+                            put64(&mut v, o, now);
+                        }
+                        let a = le32(&v, 0x20) | FILE_ATTR_ARCHIVE;
+                        put32(&mut v, 0x20, a & !0x0800);
+                        f.attrs[i] = f.attrs[i].with_value(&v);
+                    }
+                    let mut key = e.key.clone();
+                    for (i, _, _) in Self::names_in(&f, dir.num) {
+                        let mut v = f.attrs[i].value().to_vec();
+                        for o in [0x10, 0x18, 0x20] {
+                            put64(&mut v, o, now);
+                        }
+                        put64(&mut v, 0x28, alloc);
+                        put64(&mut v, 0x30, data.len() as u64);
+                        // the new contents aren't compressed
+                        let fa = le32(&v, 0x38) & !0x0800;
+                        put32(&mut v, 0x38, fa);
+                        f.attrs[i] = f.attrs[i].with_value(&v);
+                        if key_name(&v) == key_name(&e.key) {
+                            key = v;
+                        }
+                    }
+                    if let Err(err) = self.write_record(&f) {
+                        self.free_runs(&new_runs)?;
+                        return Err(err);
+                    }
+                    self.free_runs(&old)?;
+                    let kn = key_name(&e.key);
+                    // the folder's copy of size and times, under each of the file's names here
+                    for (_, n, ns) in Self::names_in(&f, dir.num) {
+                        let mut k = key.clone();
+                        if n != kn {
+                            k = f.attrs.iter().find(|a| a.ty() == AT_FILE_NAME && key_name(a.value()) == n).map(|a| a.value().to_vec()).unwrap_or(k);
+                        }
+                        let _ = ns;
+                        self.idx_update(&mut dir, &n, f.mref(), &k)?;
+                    }
+                    Ok(())
+                }
+                None => self.create(&mut dir, &units, data),
+            }
+        })();
+        self.finish(r)
+    }
+
+    fn create(&mut self, dir: &mut Rec, units: &[u16], data: &[u8]) -> Result<(), String> {
+        let mut f = self.new_record(dir, units, false)?;
+        let runs = match self.set_data(&mut f, data) {
+            Ok(r) => r,
+            Err(e) => {
+                self.set_mft_bit(f.num, false);
+                return Err(e);
+            }
+        };
+        let alloc = f.get(AT_DATA, &[]).map(|a| if a.nonres() { a.alloc_size() } else { align8(data.len()) as u64 }).unwrap_or(0);
+        let fi = f.find(AT_FILE_NAME, &[]).unwrap();
+        let mut v = f.attrs[fi].value().to_vec();
+        put64(&mut v, 0x28, alloc);
+        put64(&mut v, 0x30, data.len() as u64);
+        f.attrs[fi] = f.attrs[fi].with_value(&v);
+        if let Err(e) = self.write_record(&f) {
+            self.free_runs(&runs)?;
+            self.set_mft_bit(f.num, false);
+            return Err(e);
+        }
+        if let Err(e) = self.idx_insert(dir, IEntry { mref: f.mref(), key: v, sub: None }) {
+            self.destroy(&f)?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn mkdir(&mut self, path: &str) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let (mut dir, name, units) = self.parent_and_name(path)?;
+        Self::check_name(&name)?;
+        if self.idx_lookup(&dir, &units)?.is_some() {
+            return Err("already exists".into());
+        }
+        let (_, info) = self.root_node(&dir)?;
+        self.begin()?;
+        let r = (|| {
+            let mut d = self.new_record(&dir, &units, true)?;
+            let id = d.next_id();
+            d.insert(Attr::resident(AT_INDEX_ROOT, &I30, &[0u8; 0x30], id, false));
+            let empty = Node { vcn: None, entries: Vec::new(), end_sub: None };
+            if !self.set_root(&mut d, &empty, &info)? {
+                return Err("internal error: empty folder doesn't fit".into());
+            }
+            self.write_record(&d)?;
+            let key = d.get(AT_FILE_NAME, &[]).unwrap().value().to_vec();
+            if let Err(e) = self.idx_insert(&mut dir, IEntry { mref: d.mref(), key, sub: None }) {
+                self.destroy(&d)?;
+                return Err(e);
+            }
+            Ok(())
+        })();
+        self.finish(r)
+    }
+
+    /// Take one name of a file out of a folder; the file goes when it has no names left.
+    fn unlink(&mut self, dir: &mut Rec, f: &mut Rec, name: &[u16]) -> Result<(), String> {
+        let here = Self::names_in(f, dir.num);
+        let Some((wi, _, _)) = here.iter().find(|(_, n, ns)| *ns != NS_DOS && self.same_name(n, name)).cloned() else { return Err("not found".into()) };
+        let wname = key_name(f.attrs[wi].value());
+        self.idx_remove(dir, &wname, f.mref())?;
+        // its 8.3 twin goes with it
+        let dos: Vec<(usize, Vec<u16>)> = here.iter().filter(|(_, _, ns)| *ns == NS_DOS).map(|(i, n, _)| (*i, n.clone())).collect();
+        let win_dos = f.attrs[wi].value()[0x41] == 1;
+        for (_, n) in &dos {
+            if win_dos || here.len() == 2 {
+                let _ = self.idx_remove(dir, n, f.mref());
+            }
+        }
+        let mut drop: Vec<usize> = vec![wi];
+        if win_dos || here.len() == 2 {
+            drop.extend(dos.iter().map(|(i, _)| *i));
+        }
+        drop.sort_unstable();
+        let mut f2 = f.clone();
+        for i in drop.into_iter().rev() {
+            f2.attrs.remove(i);
+        }
+        if f2.links() == 0 {
+            self.destroy(f)
+        } else {
+            *f = f2;
+            self.write_record(f)
+        }
+    }
+
+    pub fn remove(&mut self, path: &str) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let (mut dir, _, units) = self.parent_and_name(path)?;
+        let e = self.idx_lookup(&dir, &units)?.ok_or("not found")?;
+        let mut f = self.record(e.mref & 0xFFFF_FFFF_FFFF)?;
+        if f.is_dir() && !self.idx_all(&f)?.is_empty() {
+            return Err("directory not empty".into());
+        }
+        if f.num < 24 {
+            return Err("that's an NTFS system file".into());
+        }
+        self.begin()?;
+        let r = self.unlink(&mut dir, &mut f, &key_name(&e.key));
+        self.finish(r)
+    }
+
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        if self.read_only {
+            return Err("read-only filesystem".into());
+        }
+        let (fdir, _, funits) = self.parent_and_name(from)?;
+        let (tdir, tname, tunits) = self.parent_and_name(to)?;
+        Self::check_name(&tname)?;
+        let e = self.idx_lookup(&fdir, &funits)?.ok_or("not found")?;
+        let f = self.record(e.mref & 0xFFFF_FFFF_FFFF)?;
+        if f.num < 24 {
+            return Err("that's an NTFS system file".into());
+        }
+        let old_name = key_name(&e.key);
+        if fdir.num == tdir.num && old_name == tunits {
+            return Ok(());
+        }
+        if let Some(t) = self.idx_lookup(&tdir, &tunits)? {
+            if (t.mref & 0xFFFF_FFFF_FFFF) != f.num {
+                return Err("already exists".into());
+            }
+        }
+        if f.is_dir() {
+            // not into itself: walk up from the target folder
+            let mut cur = tdir.clone();
+            for _ in 0..4096 {
+                if cur.num == f.num {
+                    return Err("can't move a folder into itself".into());
+                }
+                if cur.num == 5 {
+                    break;
+                }
+                let p = cur.attrs.iter().find(|a| a.ty() == AT_FILE_NAME).map(|a| le64(a.value(), 0) & 0xFFFF_FFFF_FFFF).unwrap_or(5);
+                cur = self.record(p)?;
+            }
+        }
+        if f.get(AT_ATTRIBUTE_LIST, &[]).is_some() {
+            return Err("GH.OS.T can't rename this file yet (it is split over several MFT records)".into());
+        }
+        self.begin()?;
+        let r = (|| {
+            let mut fdir = self.record(fdir.num)?;
+            let mut f = self.record(f.num)?;
+            let here = Self::names_in(&f, fdir.num);
+            let (wi, _, _) = here.iter().find(|(_, n, ns)| *ns != NS_DOS && *n == old_name).cloned().ok_or("not found")?;
+            let win_dos = f.attrs[wi].value()[0x41] == 1;
+            let mut drop = Vec::new();
+            let mut dos_names = Vec::new();
+            for (i, n, ns) in &here {
+                if *ns == NS_DOS && (win_dos || here.len() == 2) {
+                    dos_names.push(n.clone());
+                    drop.push(*i);
+                }
+            }
+            // the name itself: new parent and name, keeping times and sizes
+            let tdir_now = self.record(tdir.num)?;
+            let old = f.attrs[wi].value().to_vec();
+            // sizes from $DATA itself: ntfs-3g leaves the record's $FILE_NAME copy at zero
+            let (alloc, size) = match f.get(AT_DATA, &[]) {
+                _ if f.is_dir() => (0, 0),
+                Some(a) if a.nonres() => (a.alloc_size(), a.data_size()),
+                Some(a) => (align8(a.value().len()) as u64, a.value().len() as u64),
+                None => (0, 0),
+            };
+            let mut v = self.file_name_value(tdir_now.mref(), &tunits, 0, alloc, size, le32(&old, 0x38));
+            v[8..0x28].copy_from_slice(&old[8..0x28]);
+            put64(&mut v, 0x18, filetime((self.now)()));
+            f.attrs[wi] = f.attrs[wi].with_value(&v);
+            drop.sort_unstable();
+            for i in drop.into_iter().rev() {
+                f.attrs.remove(i);
+            }
+            // keep $FILE_NAME attributes in order
+            f.attrs.sort_by_key(|a| a.ty());
+            // a longer name may not fit beside what the record holds: make room first, and
+            // fail before touching any index if it still won't
+            self.make_room(&mut f)?;
+            self.idx_remove(&mut fdir, &old_name, f.mref())?;
+            for n in &dos_names {
+                let _ = self.idx_remove(&mut fdir, n, f.mref());
+            }
+            self.write_record(&f)?;
+            let mut tdir = self.record(tdir.num)?;
+            self.idx_insert(&mut tdir, IEntry { mref: f.mref(), key: v, sub: None })
+        })();
+        self.finish(r)
+    }
+}

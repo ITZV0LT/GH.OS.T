@@ -34,7 +34,11 @@ for d, dirs, files in os.walk(root):
             continue
         out.append(f'{base}/{n}/\t-\t-')
     for n in files:
-        data = open(os.path.join(d, n), 'rb').read()
+        try:
+            data = open(os.path.join(d, n), 'rb').read()
+        except PermissionError:  # EFS-encrypted: unreadable without the key
+            out.append(f'{base}/{n}	{os.path.getsize(os.path.join(d, n))}	encrypted')
+            continue
         out.append(f'{base}/{n}\t{len(data)}\t{zlib.crc32(data) & 0xffffffff:08x}')
 for l in sorted(out):
     print(l)
@@ -101,9 +105,15 @@ linux_manifest /tmp/ghost-mnt > "$WORK/linux1.txt"; umount /tmp/ghost-mnt
 cp "$IMG" "$WINDIR_IMG"
 "$FSTEST" "$WIN_PATH" manifest | tr -d '\r' | grep -v -E '^/(System Volume Information|\$RECYCLE\.BIN)/' > "$WORK/ghost1.txt"
 compare "$WORK/ghost1.txt" "$WORK/linux1.txt"
+own_check() { # GH.OS.T's own checker (NTFS has one: a read-only chkdsk)
+  out=$("$FSTEST" "$WIN_PATH" check 2>&1 | tr -d '\r')
+  case "$out" in *"no built-in checker"*) ;; *": clean"*) echo "  GH.OS.T check: clean" ;; *) echo "  GH.OS.T check FOUND PROBLEMS:"; echo "$out" | head -20 | sed 's/^/    /'; fail=1 ;; esac
+}
+own_check
 
 echo "== $FS: GH.OS.T writes ($OPS random changes, seed $SEED), Linux checks"
 "$FSTEST" "$WIN_PATH" torture "$SEED" "$OPS" | tr -d '\r' | grep -v -E '^/(System Volume Information|\$RECYCLE\.BIN)/' > "$WORK/ghost2.txt" || { echo "  torture FAILED"; exit 1; }
+own_check
 cp "$WINDIR_IMG" "$IMG"
 echo "  fsck:"
 fsck_img 2>&1 | sed 's/^/    /' | tail -12

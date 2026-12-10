@@ -19,6 +19,8 @@ mod ext4;
 #[path = "../../../kernel/src/fs/fat.rs"]
 #[allow(dead_code)]
 mod fat;
+#[path = "../../../kernel/src/fs/ntfs.rs"]
+mod ntfs;
 
 use fat::ByteIo;
 use std::collections::BTreeMap;
@@ -93,6 +95,10 @@ trait Fs {
     fn case_sensitive(&self) -> bool {
         false
     }
+    /// The driver's own consistency check, where it has one (None = no checker).
+    fn check(&mut self) -> Option<Vec<String>> {
+        None
+    }
 }
 
 impl Fs for exfat::ExFat<Img> {
@@ -122,6 +128,39 @@ impl Fs for exfat::ExFat<Img> {
     }
     fn rename(&mut self, a: &str, b: &str) -> Result<(), String> {
         exfat::ExFat::rename(self, a, b)
+    }
+}
+
+impl Fs for ntfs::Ntfs<Img> {
+    fn kind(&self) -> String {
+        format!("NTFS {}.{}", self.version.0, self.version.1)
+    }
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
+        Ok(ntfs::Ntfs::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+    }
+    fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
+        ntfs::Ntfs::read(self, p)
+    }
+    fn want_write(&mut self) -> Result<(), String> {
+        if self.set_read_only(false) { Ok(()) } else { Err(self.write_refusal().unwrap_or("refused").to_string()) }
+    }
+    fn write(&mut self, p: &str, d: &[u8]) -> Result<(), String> {
+        ntfs::Ntfs::write(self, p, d)
+    }
+    fn mkdir(&mut self, p: &str) -> Result<(), String> {
+        ntfs::Ntfs::mkdir(self, p)
+    }
+    fn remove(&mut self, p: &str) -> Result<(), String> {
+        ntfs::Ntfs::remove(self, p)
+    }
+    fn rename(&mut self, a: &str, b: &str) -> Result<(), String> {
+        ntfs::Ntfs::rename(self, a, b)
+    }
+    fn check(&mut self) -> Option<Vec<String>> {
+        Some(ntfs::Ntfs::check(self))
     }
 }
 
@@ -168,6 +207,11 @@ fn open(path: &str) -> Box<dyn Fs> {
     if let Ok(x) = exfat::ExFat::open(img(path), clock) {
         return Box::new(x);
     }
+    match ntfs::Ntfs::open(img(path), now) {
+        Ok(x) => return Box::new(x),
+        Err(e) if !e.starts_with("not an NTFS") => die(&format!("NTFS: {e}")),
+        _ => {}
+    }
     if let Ok(x) = ext4::Ext4::open(img(path), now) {
         return Box::new(x);
     }
@@ -212,7 +256,15 @@ fn manifest(fs: &mut dyn Fs) -> Vec<String> {
                 out.push(format!("{p}/\t-\t-"));
                 stack.push(p);
             } else {
-                let data = fs.read(&p).unwrap_or_else(|e| die(&format!("read {p}: {e}")));
+                let data = match fs.read(&p) {
+                    Ok(d) => d,
+                    // encrypted files can't be read by anyone without the key: listed as such
+                    Err(err) if err.contains("encrypted") => {
+                        out.push(format!("{p}\t{}\tencrypted", e.size));
+                        continue;
+                    }
+                    Err(err) => die(&format!("read {p}: {err}")),
+                };
                 if data.len() as u64 != e.size {
                     die(&format!("{p}: listed as {} bytes, read {}", e.size, data.len()));
                 }
@@ -266,6 +318,8 @@ const WORDS: &[&str] = &[
 enum M {
     Dir,
     File(Vec<u8>),
+    /// A file nobody can read without a key (EFS): only its size is known.
+    Sealed(u64),
 }
 
 struct Torture {
@@ -277,7 +331,7 @@ struct Torture {
 
 impl Torture {
     fn used(&self) -> u64 {
-        self.model.values().map(|m| if let M::File(d) = m { d.len() as u64 } else { 0 }).sum()
+        self.model.values().map(|m| match m { M::File(d) => d.len() as u64, M::Sealed(n) => *n, M::Dir => 0 }).sum()
     }
     fn dirs(&self) -> Vec<String> {
         let mut v = vec!["/".to_string()];
@@ -285,7 +339,7 @@ impl Torture {
         v
     }
     fn files(&self) -> Vec<String> {
-        self.model.iter().filter(|(_, m)| matches!(m, M::File(_))).map(|(k, _)| k.clone()).collect()
+        self.model.iter().filter(|(_, m)| !matches!(m, M::Dir)).map(|(k, _)| k.clone()).collect()
     }
     fn parent(p: &str) -> String {
         match p.rsplit_once('/') {
@@ -352,11 +406,13 @@ impl Torture {
                 .model
                 .iter()
                 .filter(|(k, _)| Self::parent(k) == d)
-                .map(|(k, m)| (k.rsplit('/').next().unwrap().to_string(), matches!(m, M::Dir), if let M::File(x) = m { x.len() as u64 } else { 0 }))
+                .map(|(k, m)| (k.rsplit('/').next().unwrap().to_string(), matches!(m, M::Dir), match m { M::File(x) => x.len() as u64, M::Sealed(n) => *n, M::Dir => 0 }))
                 .collect();
             want.sort();
             if got != want {
-                return Err(format!("list {d}: got {got:?}\n  expected {want:?}"));
+                let extra: Vec<_> = got.iter().filter(|g| !want.contains(g)).collect();
+                let missing: Vec<_> = want.iter().filter(|w| !got.contains(w)).collect();
+                return Err(format!("list {d}: {} entries, expected {}\n  unexpected {extra:?}\n  missing {missing:?}", got.len(), want.len()));
             }
         }
         for f in self.files() {
@@ -367,6 +423,33 @@ impl Torture {
 
     fn step(&mut self, fs: &mut dyn Fs) -> Result<String, String> {
         let full = self.used() > self.capacity * 45 / 100;
+        // now and then a burst: many names into one folder (index splits, folder growth), or
+        // most of a big folder's files deleted (index merges)
+        if self.rng.below(150) == 0 && !full {
+            let d = self.rng.pick(&self.dirs()).unwrap().clone();
+            for k in 0..150 {
+                let p = join(&d, &format!("{} burst {k}", self.name(&d)));
+                let n = self.rng.below(200) as usize;
+                let data = self.rng.bytes(n);
+                fs.write(&p, &data).map_err(|e| format!("burst create {p}: {e}"))?;
+                self.model.insert(p, M::File(data));
+            }
+            return Ok(format!("burst: 150 files into {d}"));
+        }
+        if self.rng.below(150) == 0 {
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for f in self.files() {
+                *counts.entry(Self::parent(&f)).or_default() += 1;
+            }
+            if let Some((d, _)) = counts.into_iter().max_by_key(|(_, n)| *n) {
+                let victims: Vec<String> = self.files().into_iter().filter(|f| Self::parent(f) == d && self.rng.below(4) != 0).collect();
+                for p in &victims {
+                    fs.remove(p).map_err(|e| format!("bulk remove {p}: {e}"))?;
+                    self.model.remove(p);
+                }
+                return Ok(format!("bulk delete: {} files from {d}", victims.len()));
+            }
+        }
         let r = self.rng.below(100);
         let r = if full && r < 45 { 70 + r % 17 } else { r };
         match r {
@@ -454,6 +537,10 @@ fn torture(image: &str, seed: u64, ops: usize) {
         if let Some(d) = parts[0].strip_suffix('/') {
             model.insert(d.to_string(), M::Dir);
         } else {
+            if parts[2] == "encrypted" {
+                model.insert(parts[0].to_string(), M::Sealed(parts[1].parse().unwrap_or(0)));
+                continue;
+            }
             let data = fs.read(parts[0]).unwrap();
             model.insert(parts[0].to_string(), M::File(data));
         }
@@ -470,8 +557,11 @@ fn torture(image: &str, seed: u64, ops: usize) {
                 die(&format!("operation {i}: {e}"));
             }
         }
-        if i % 97 == 96 {
+        if i % 97 == 96 || std::env::var("FSTEST_CHECK_EVERY").is_ok() {
             if let Err(e) = t.check_all(fs.as_mut()) {
+                for l in log.iter().rev().take(8).rev() {
+                    eprintln!("  ... {l}");
+                }
                 die(&format!("after operation {i} ({}): {e}", log.last().unwrap()));
             }
         }
@@ -525,6 +615,19 @@ fn main() {
             match a.get(4) {
                 Some(out) => std::fs::write(out, &d).unwrap(),
                 None => std::io::stdout().write_all(&d).unwrap(),
+            }
+        }
+        "check" => {
+            let mut fs = open(image);
+            match fs.check() {
+                None => println!("{}: no built-in checker", fs.kind()),
+                Some(p) if p.is_empty() => println!("{}: clean", fs.kind()),
+                Some(p) => {
+                    for l in p.iter().take(40) {
+                        println!("{l}");
+                    }
+                    die(&format!("{} problems", p.len()));
+                }
             }
         }
         "manifest" => {
