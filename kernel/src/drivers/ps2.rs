@@ -246,6 +246,7 @@ fn ext_key(code: u8) -> Option<Key> {
         0x30 => Key::VolumeUp,
         0x2E => Key::VolumeDown,
         0x20 => Key::Mute,
+        0x37 => Key::PrintScreen,
         _ => return None,
     })
 }

@@ -119,12 +119,7 @@ pub fn text_field(cv: &mut Canvas, th: &Theme, r: Rect, text: &str, placeholder:
         font::draw_fit(cv, r.x + 10, ty, placeholder, th.faint, Style::Body, max_w);
         return;
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut start = 0;
-    while start < chars.len() && font::width(&chars[start..].iter().collect::<alloc::string::String>(), Style::Body) > max_w - 4 {
-        start += 1;
-    }
-    let shown: alloc::string::String = chars[start..].iter().collect();
+    let shown = tail_fitting(text, max_w - 4);
     let w = font::draw(cv, r.x + 10, ty, &shown, th.text, Style::Body);
     if focused && blink {
         cv.fill(Rect::new(r.x + 10 + w + 1, ty, 2, Style::Body.height()), th.accent);
@@ -132,6 +127,27 @@ pub fn text_field(cv: &mut Canvas, th: &Theme, r: Rect, text: &str, placeholder:
     if text.is_empty() && focused {
         font::draw_fit(cv, r.x + 14, ty, placeholder, th.faint, Style::Body, max_w);
     }
+}
+
+/// A text field with all of its text selected (typing replaces it), like Run's remembered command.
+pub fn text_field_selected(cv: &mut Canvas, th: &Theme, r: Rect, text: &str) {
+    cv.round_rect(r, th.radius.min(6), th.bg, 230);
+    cv.round_stroke(r, th.radius.min(6), th.accent, 255);
+    let ty = text_y(r, Style::Body);
+    let shown = tail_fitting(text, r.w - 24);
+    let w = font::width(&shown, Style::Body);
+    cv.round_rect(Rect::new(r.x + 8, ty - 3, w + 4, Style::Body.height() + 6), 3, th.accent, 80);
+    font::draw(cv, r.x + 10, ty, &shown, th.text, Style::Body);
+}
+
+/// The end of `text` that fits in `max_w` pixels (a field shows where you're typing).
+fn tail_fitting(text: &str, max_w: i32) -> alloc::string::String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = 0;
+    while start < chars.len() && font::width(&chars[start..].iter().collect::<alloc::string::String>(), Style::Body) > max_w {
+        start += 1;
+    }
+    chars[start..].iter().collect()
 }
 
 /// Apply a typed key to a single-line text buffer. Returns true if it changed.

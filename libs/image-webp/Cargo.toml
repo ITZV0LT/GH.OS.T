@@ -1,0 +1,11 @@
+[package]
+name = "image-webp"
+version = "0.2.5"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "WebP decoder (image-webp 0.2.5, no_std port for GH.OS.T)"
+
+[dependencies]
+
+[features]
+_benchmarks = []

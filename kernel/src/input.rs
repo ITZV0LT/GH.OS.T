@@ -24,6 +24,7 @@ pub enum Key {
     VolumeUp,
     VolumeDown,
     Mute,
+    PrintScreen,
     Other,
 }
 

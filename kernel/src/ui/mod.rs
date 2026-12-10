@@ -1650,6 +1650,24 @@ impl Desktop {
         }
     }
 
+    /// Print Screen: the whole screen as a PNG or JPEG in Pictures > Screenshots.
+    fn screenshot(&mut self) {
+        let (w, h) = (self.back.w as u32, self.back.h as u32);
+        let px: Vec<u32> = self.back.buf.iter().map(|p| p | 0xFF00_0000).collect();
+        let img = crate::formats::image::Image { w, h, px };
+        let jpeg = settings::get("screenshot_format") == 1;
+        let data = if jpeg { crate::formats::jpegenc::encode(&img, 90) } else { crate::formats::image::encode_png(&img) };
+        let t = crate::drivers::rtc::now(crate::tz::display_offset());
+        let dir = "/home/ghost/Pictures/Screenshots";
+        let _ = self.sys.vfs.mkdir_all(dir);
+        let path = format!("{dir}/Screenshot {:04}-{:02}-{:02} {:02}{:02}{:02}.{}", t.year, t.month, t.day, t.hour, t.minute, t.second, if jpeg { "jpg" } else { "png" });
+        match self.sys.vfs.write(&path, &data) {
+            Ok(()) => self.sys.notify("Screenshot saved", &format!("Pictures > Screenshots > {}", crate::fs::file_name(&path)), Level::Success),
+            Err(e) => self.sys.notify("Couldn't save the screenshot", &e.msg(), Level::Warning),
+        }
+        self.process_actions();
+    }
+
     /// Screen brightness (5..=100), saved.
     fn set_brightness(&mut self, v: i32) {
         let v = v.clamp(5, 100);
@@ -1768,6 +1786,7 @@ impl Desktop {
             return;
         }
         match k.key {
+            Key::PrintScreen => return self.screenshot(),
             Key::VolumeUp => return self.set_volume(settings::get("sound_volume") + 4),
             Key::VolumeDown => return self.set_volume(settings::get("sound_volume") - 4),
             Key::Mute => {

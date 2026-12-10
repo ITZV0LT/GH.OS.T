@@ -366,15 +366,7 @@ impl Browser {
                         Some(px) if slot.w > 0 && slot.h > 0 => {
                             let key = (*img, r.w, r.h);
                             if !t.scaled.contains_key(&key) {
-                                let (sw, sh) = (slot.w, slot.h);
-                                let mut out = alloc::vec![0u32; (r.w * r.h).max(0) as usize];
-                                for yy in 0..r.h {
-                                    let sy = (yy as i64 * sh as i64 / r.h.max(1) as i64) as i32;
-                                    for xx in 0..r.w {
-                                        let sx = (xx as i64 * sw as i64 / r.w.max(1) as i64) as i32;
-                                        out[(yy * r.w + xx) as usize] = px[(sy * sw + sx) as usize];
-                                    }
-                                }
+                                let out = crate::formats::image::resize_px(px, slot.w as usize, slot.h as usize, r.w.max(0) as u32, r.h.max(0) as u32);
                                 t.scaled.insert(key, out);
                             }
                             let buf = &t.scaled[&key];
@@ -491,6 +483,24 @@ impl App for Browser {
     }
 
     fn tick(&mut self, sys: &mut Sys) -> bool {
+        // animated GIF / WebP pictures on the page
+        let now = crate::time::uptime_ms();
+        let mut changed = false;
+        let t = &mut self.tabs[self.cur];
+        if let Some(doc) = t.doc.as_mut() {
+            for (i, slot) in doc.images.iter_mut().enumerate() {
+                if slot.anim.len() > 1 && now >= slot.next_at {
+                    slot.frame = (slot.frame + 1) % slot.anim.len();
+                    slot.px = Some(slot.anim[slot.frame].0.clone());
+                    slot.next_at = now + slot.anim[slot.frame].1.max(20) as u64;
+                    t.scaled.retain(|k, _| k.0 != i);
+                    changed = true;
+                }
+            }
+        }
+        if changed && self.tabs[self.cur].pending.is_none() {
+            return true;
+        }
         if self.tabs[self.cur].pending.is_some() {
             if !self.loading_shown {
                 // let one frame with "Loading" reach the screen first

@@ -360,11 +360,17 @@ impl Document {
             let full = resolve(&base, &src);
             status(&alloc::format!("Loading image {} of {}", i + 1, doc.images.len().min(40)));
             loaded += 1;
-            if let Ok(f) = fetch(&full, route, None, Some(url), "image/png,image/jpeg,image/*;q=0.8", 6 << 20) {
-                if let Ok(img) = crate::formats::image::decode(&f.body) {
-                    doc.images[i].w = img.w as i32;
-                    doc.images[i].h = img.h as i32;
-                    doc.images[i].px = Some(img.px);
+            if let Ok(f) = fetch(&full, route, None, Some(url), "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8", 6 << 20) {
+                if let Ok(mut a) = crate::formats::image::decode_anim(&f.body) {
+                    let slot = &mut doc.images[i];
+                    slot.w = a.w as i32;
+                    slot.h = a.h as i32;
+                    slot.px = Some(a.frames[0].0.clone());
+                    // animations play when small enough to keep every frame around
+                    if a.frames.len() > 1 && (a.w as u64 * a.h as u64 * a.frames.len() as u64) <= 8_000_000 {
+                        slot.next_at = crate::time::uptime_ms() + a.frames[0].1 as u64;
+                        slot.anim = core::mem::take(&mut a.frames);
+                    }
                 }
             }
         }

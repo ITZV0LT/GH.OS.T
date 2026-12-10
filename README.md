@@ -22,8 +22,8 @@ Website: **https://ghost-os-two.vercel.app** · Downloads: [latest release](http
 |---|---|
 | Boot | UEFI x86-64 (`BOOTX64.EFI`), boots from USB or in QEMU. Secure Boot must be off. |
 | Desktop | Taskbar, Home menu with search (apps, settings, files), window manager (move, resize, snap, maximize, minimize, Alt+Tab), notifications with action buttons, dialogs, tray flyouts (calendar, network, volume, brightness), screen resolution picker |
-| Look | Inter and JetBrains Mono fonts (pre-rendered, anti-aliased), subtle ~150 ms animations (windows zoom out of their icon and back into the taskbar, menus and flyouts fade in; off with Reduce motion), notification center + calendar on the clock, Spectral cyan theme, 6 accents, 6 procedural wallpapers + any PNG/BMP/QOI/PPM image, transparency, glow, shadows, high contrast, night light |
-| Apps | File Explorer (tabs, Quick access, 8 layouts from extra large icons to details, sort and group, multi-select, drag and drop, thumbnails, preview and details panes, Properties), Browser (HTML/CSS, images, forms; through Tor by default), Settings, Task Manager, Watchdog, Disk Manager, Archive Manager, Terminal (tabs, color schemes, cursor and background options), Text Editor (+ hex view), Image Viewer, Music (MP3, FLAC, WAV), Sound Recorder, Device Manager (every PCI, USB, ACPI and SMBIOS device with its IDs, driver and details; devices without a driver listed first) |
+| Look | Inter and JetBrains Mono fonts (pre-rendered, anti-aliased), subtle ~150 ms animations (windows zoom out of their icon and back into the taskbar, menus and flyouts fade in; off with Reduce motion), notification center + calendar on the clock, Spectral cyan theme, 6 accents, 6 procedural wallpapers + any picture GH.OS.T opens, transparency, glow, shadows, high contrast, night light |
+| Apps | File Explorer (tabs, Quick access, 8 layouts from extra large icons to details, sort and group, multi-select, drag and drop, thumbnails, preview and details panes, Properties), Browser (HTML/CSS, images, forms; through Tor by default), Settings, Task Manager, Watchdog, Disk Manager, Archive Manager, Terminal (tabs, color schemes, cursor and background options), Text Editor (+ hex view), Image Viewer (animated GIF and WebP play; rotate, save as JPEG), Music (MP3, FLAC, WAV), Sound Recorder, Device Manager (every PCI, USB, ACPI and SMBIOS device with its IDs, driver and details; devices without a driver listed first) |
 | Drivers | Modular framework: start, stop, disable at runtime; choices persist. PCI, **AHCI (SATA)**, **NVMe**, PS/2 keyboard + mouse (wheel, 200 Hz, smooth acceleration), **Synaptics and ELAN touchpads** over PS/2 and **I2C precision touchpads** (tap to click, two-finger scrolling, two-finger tap for right click, tap-and-drag), **USB (xHCI)**: hubs, flash drives, card readers, external disks, keyboards and mice, phone tethering and USB Ethernet (RNDIS, CDC-ECM, CDC-NCM), **SD cards and eMMC** (SDHCI and Realtek PCIe card readers), **Intel HD Audio** (playback, microphone, volume, system sounds), **ACPI** (battery and charger in the taskbar, power button, lid, brightness keys, temperatures), Intel backlight, **virtio** disk and network (VMs), **VM absolute pointer** (QEMU/VMware: exact, no pointer capture), CMOS clock, UEFI framebuffer, serial |
 | Network | **Intel PRO/1000 (e1000)** and **Realtek RTL8111/8168/8125 / Killer** Ethernet; **Wi-Fi** with **Intel AX200**, **Realtek RTL8821CE**, **Realtek RTL8188EE** and **RTL8188EU USB dongle** drivers (firmware built in), WPA2 and WPA3 (SAE), saved networks; smoltcp TCP/IP (DHCP, DNS, TCP), HTTPS via rustls (TLS 1.2 + 1.3, certificates verified); a built-in **Tor** client for the Browser. Terminal: `net`, `wifi`, `fetch <url> [file]` |
 | Updates | Settings > Update: **Check now**, plus an optional automatic check at startup (off by default). Updates are downloaded from the website, verified (size, SHA-256, **Ed25519 signature**, strictly newer version) and installed to the boot volume; the old kernel is kept as `previous.efi` |
@@ -35,7 +35,7 @@ Website: **https://ghost-os-two.vercel.app** · Downloads: [latest release](http
 | Files | VFS with mount table, RAM filesystem, **content-based identification** of 90+ file types (images, archives, executables, disk images, filesystems, encrypted volumes...) |
 | Partitions | GPT (with CRC check), MBR incl. extended/logical, Apple Partition Map, superfloppy; filesystem detection inside partitions |
 | Archives | ZIP (read/write, deflate, ZIP64), TAR (ustar, GNU/pax long names; read/write), gzip / tar.gz. Path-traversal and zip-bomb protection |
-| Images | PNG (all color types), BMP, QOI, PPM/PGM; PNG encoder |
+| Pictures | **JPEG** (phone photos turned the right way up from EXIF), PNG (all color types), **GIF** and **WebP** (lossy, lossless, alpha, animated), **TIFF** (LZW, Deflate, PackBits, JPEG; strips and tiles), **ICO**, BMP, QOI, PPM/PGM; PNG and **JPEG** encoders. Smooth (box-filtered) shrinking for thumbnails, the viewer and web pages. **Print Screen** saves the screen to Pictures > Screenshots (PNG or JPEG). Checked against Pillow by `tools/imgtest` |
 | Watchdog | Signature rules (incl. EICAR marker), disguised-file detection (extension vs. content), double extensions, RTL-override names, autorun files, script heuristics, scan-on-access, quarantine and restore, full and quick scans |
 
 ## Installing GH.OS.T on a computer
@@ -189,6 +189,7 @@ tools/               build.ps1, run.ps1, make-usb.ps1
   firmware/          fetches device firmware from linux-firmware (pinned SHA-256)
   rtwgen/            generates Realtek chip tables from Linux's rtw88 sources
   padtest/ tortest/  host-side tests: simulated touchpads, Tor against the live network
+  imgtest/           host-side test: the kernel's picture decoders and JPEG encoder against Pillow
   wifisim/           WSL access-point simulator for testing Wi-Fi
   ghostsign/         signs update releases (the key stays outside the repo)
   fontgen/           pre-renders Inter + JetBrains Mono into kernel/src/gfx/fonts.bin
@@ -204,7 +205,7 @@ docs/                ARCHITECTURE.md, DRIVERS.md
 2. **Storage (done):** interrupts + timer idle, AHCI, NVMe, xHCI with USB hubs, mass storage and keyboards/mice, SD cards and eMMC, block cache, volume manager, auto-mount pop-up, persistence
 3. **Filesystems (in progress):** FAT read/write and exFAT + ext2/3/4 read are done. **Next:** exFAT write, ISO 9660/UDF, streaming large files
 4. Loadable, sandboxed driver and format modules: install or remove them from Settings without rebuilding
-5. 7z, RAR (read), XZ, bzip2, Zstandard, CAB; JPEG, GIF, WebP
+5. 7z, RAR (read), XZ, bzip2, Zstandard, CAB; HEIC, AVIF, SVG (JPEG, GIF, WebP, TIFF and ICO are done)
 6. NTFS, HFS+, APFS, btrfs, XFS, ReFS (read first, write once proven safe), using public reverse-engineered specifications
 7. Encrypted volumes: LUKS, BitLocker, VeraCrypt, FileVault. Each one unlocks only with your password or recovery key.
 8. **Networking (in progress):** Ethernet (e1000, Realtek/Killer, virtio), phone tethering and USB Ethernet, DHCP/DNS/TCP/TLS with certificate verification, signed updates, Wi-Fi (Intel AX200, Realtek RTL8821CE, RTL8188EE and RTL8188EU) and Tor are done. **Next:** more Wi-Fi chips (Intel AX201/AX210/AX211 and 9000 series, Realtek RTL8822CE/RTL8723DE and RTL8852, MediaTek MT7921/MT7922), Bluetooth
@@ -219,4 +220,5 @@ Font License, see `tools/fonts`). Wi-Fi firmware is Intel's and Realtek's redist
 from linux-firmware (their licences ship next to it); the RTL8821CE tables come from Linux's
 rtw88 driver under its BSD-3-Clause option, and the RTL8188EE driver follows FreeBSD's rtwn(4)
 (ISC licence, notice in `kernel/src/drivers/rtl8188e.rs`). The ACPI interpreter is rust-osdev's
-`acpi` crate (MIT/Apache-2.0), vendored with changes in `libs/acpi`.
+`acpi` crate (MIT/Apache-2.0), vendored with changes in `libs/acpi`, and the WebP decoder is the
+`image-webp` crate (MIT/Apache-2.0), vendored as `no_std` in `libs/image-webp`.

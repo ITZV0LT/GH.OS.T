@@ -1,4 +1,5 @@
-//! Image decoders: PNG, BMP, QOI, PPM/PGM. Plus a small PNG encoder.
+//! Image decoders: PNG, JPEG (with EXIF orientation), GIF (animated), WebP (animated), TIFF, ICO,
+//! BMP, QOI, PPM/PGM. Plus PNG and JPEG encoders.
 
 use super::{be32, crc32, le16, le32};
 use alloc::string::String;
@@ -12,19 +13,49 @@ pub struct Image {
     pub px: Vec<u32>,
 }
 
+/// An animation: full frames (0xAARRGGBB) with how long each shows (ms); `loops` 0 = forever.
+/// Still pictures decode to one frame.
+pub struct Anim {
+    pub w: u32,
+    pub h: u32,
+    pub frames: Vec<(Vec<u32>, u32)>,
+    pub loops: u32,
+}
+
 pub const DECODERS: &[(&str, &str)] = &[
     ("png", "PNG (all color types, non-interlaced)"),
-    ("jpg", "JPEG (baseline and progressive)"),
+    ("jpg", "JPEG (baseline and progressive, phone photos turned upright)"),
+    ("gif", "GIF (animated)"),
+    ("webp", "WebP (lossy, lossless, alpha, animated)"),
+    ("tif", "TIFF (LZW, Deflate, PackBits, JPEG; strips and tiles)"),
+    ("ico", "ICO (Windows icons, PNG and bitmap entries)"),
     ("bmp", "BMP (8/24/32-bit)"),
     ("qoi", "QOI"),
     ("ppm", "PPM / PGM (binary)"),
 ];
-pub const PLANNED_IMAGES: &[&str] = &["GIF", "WebP", "TIFF", "ICO"];
+pub const PLANNED_IMAGES: &[&str] = &["HEIC", "AVIF", "SVG"];
 
 const MAX_PIXELS: u64 = 40_000_000;
 
+fn is_webp(d: &[u8]) -> bool {
+    d.len() >= 12 && &d[0..4] == b"RIFF" && &d[8..12] == b"WEBP"
+}
+
+fn is_ico(d: &[u8]) -> bool {
+    d.len() >= 6 && d[0] == 0 && d[1] == 0 && (d[2] == 1 || d[2] == 2) && d[3] == 0 && le16(d, 4) > 0
+}
+
 pub fn can_decode(d: &[u8]) -> bool {
-    d.starts_with(b"\x89PNG") || d.starts_with(&[0xFF, 0xD8, 0xFF]) || d.starts_with(b"BM") || d.starts_with(b"qoif") || d.starts_with(b"P6") || d.starts_with(b"P5")
+    d.starts_with(b"\x89PNG")
+        || d.starts_with(&[0xFF, 0xD8, 0xFF])
+        || d.starts_with(b"BM")
+        || d.starts_with(b"qoif")
+        || d.starts_with(b"P6")
+        || d.starts_with(b"P5")
+        || super::gif::detect(d)
+        || is_webp(d)
+        || super::tiff::detect(d)
+        || is_ico(d)
 }
 
 pub fn decode(d: &[u8]) -> Result<Image, String> {
@@ -38,6 +69,14 @@ pub fn decode(d: &[u8]) -> Result<Image, String> {
         qoi(d)
     } else if d.starts_with(b"P6") || d.starts_with(b"P5") {
         ppm(d)
+    } else if super::gif::detect(d) {
+        super::gif::decode(d)
+    } else if is_webp(d) {
+        webp(d)
+    } else if super::tiff::detect(d) {
+        super::tiff::decode(d)
+    } else if is_ico(d) {
+        ico(d)
     } else {
         let t = crate::fs::magic::identify(d);
         Err(alloc::format!("No decoder installed for {} yet", t.name))
@@ -208,11 +247,14 @@ fn jpeg(d: &[u8]) -> Result<Image, String> {
         return Err("image is too large".into());
     }
     let rgb = dec.decode().map_err(|e| alloc::format!("JPEG: {e:?}"))?;
-    if rgb.len() < (w * h * 3) as usize {
-        return Err("JPEG: truncated".into());
-    }
-    let px = rgb.chunks_exact(3).take((w * h) as usize).map(|c| 0xFF00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect();
-    Ok(Image { w, h, px })
+    let n = (w * h) as usize;
+    // grayscale pictures come out with one channel even when RGB is asked for
+    let px: Vec<u32> = match rgb.len().checked_div(n).unwrap_or(0) {
+        1 => rgb.iter().take(n).map(|&g| 0xFF00_0000 | (g as u32) << 16 | (g as u32) << 8 | g as u32).collect(),
+        c if c >= 3 => rgb.chunks_exact(c).take(n).map(|p| 0xFF00_0000 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect(),
+        _ => return Err("JPEG: truncated".into()),
+    };
+    Ok(orient(Image { w, h, px }, exif_orientation(d)))
 }
 
 fn bmp(d: &[u8]) -> Result<Image, String> {
@@ -347,28 +389,322 @@ fn ppm(d: &[u8]) -> Result<Image, String> {
 }
 
 /// Resample into a w x h buffer of 0x00RRGGBB, either covering (crop) or fitting (letterbox).
+/// Fixed point (16.16): this runs per pixel on a kernel without hardware floats.
 pub fn scale(img: &Image, w: i32, h: i32, cover: bool, bg: u32) -> Vec<u32> {
-    let sx = w as f32 / img.w as f32;
-    let sy = h as f32 / img.h as f32;
-    let s = if cover { sx.max(sy) } else { sx.min(sy) };
-    let (dw, dh) = (img.w as f32 * s, img.h as f32 * s);
-    let (ox, oy) = ((w as f32 - dw) / 2.0, (h as f32 - dh) / 2.0);
-    let mut out = vec![bg; (w * h) as usize];
-    for y in 0..h {
-        let fy = (y as f32 - oy) / s;
-        if fy < 0.0 || fy >= img.h as f32 {
+    let mut out = vec![bg; (w.max(0) * h.max(0)) as usize];
+    if w <= 0 || h <= 0 || img.w == 0 || img.h == 0 {
+        return out;
+    }
+    let (mut iw, mut ih) = (img.w as i64, img.h as i64);
+    // the factor in 16.16: the smaller (fit) or larger (cover) of w/iw and h/ih
+    let sx = ((w as i64) << 16) / iw;
+    let sy = ((h as i64) << 16) / ih;
+    let mut s = if cover { sx.max(sy) } else { sx.min(sy) }.max(1);
+    let (mut dw, mut dh) = ((iw * s) >> 16, (ih * s) >> 16);
+    // shrinking: average into the final size first, then place it 1:1
+    let small;
+    let img = if s < 1 << 16 && dw > 0 && dh > 0 {
+        small = resize(img, dw as u32, dh as u32);
+        (iw, ih, s) = (dw, dh, 1 << 16);
+        (dw, dh) = (iw, ih);
+        &small
+    } else {
+        img
+    };
+    let (ox, oy) = ((w as i64 - dw) / 2, (h as i64 - dh) / 2);
+    // source step per destination pixel, 16.16
+    let step = (1i64 << 32) / s;
+    for y in 0..h as i64 {
+        let fy = ((y - oy) * step) >> 16;
+        if fy < 0 || fy >= ih {
             continue;
         }
-        let row = fy as u32 * img.w;
-        for x in 0..w {
-            let fx = (x as f32 - ox) / s;
-            if fx < 0.0 || fx >= img.w as f32 {
+        let row = (fy * iw) as usize;
+        let mut fx = (-ox) * step;
+        let line = (y * w as i64) as usize;
+        for x in 0..w as usize {
+            let sxp = fx >> 16;
+            fx += step;
+            if sxp < 0 || sxp >= iw {
                 continue;
             }
-            let p = img.px[(row + fx as u32) as usize];
+            let p = img.px[row + sxp as usize];
             let a = p >> 24;
-            out[(y * w + x) as usize] = crate::gfx::blend(bg, p & 0xFF_FFFF, a);
+            out[line + x] = if a == 255 { p & 0xFF_FFFF } else { crate::gfx::blend(bg, p & 0xFF_FFFF, a) };
         }
     }
     out
+}
+
+/// Resize to exactly w x h, keeping alpha. Shrinking averages every source pixel that falls in
+/// a target pixel (a box filter, so photos don't shimmer); enlarging repeats pixels.
+pub fn resize(img: &Image, w: u32, h: u32) -> Image {
+    let (w, h) = (w.max(1), h.max(1));
+    Image { w, h, px: resize_px(&img.px, img.w as usize, img.h as usize, w, h) }
+}
+
+/// `resize` for bare pixels (iw x ih, 0xAARRGGBB).
+pub fn resize_px(src: &[u32], iw: usize, ih: usize, w: u32, h: u32) -> Vec<u32> {
+    let mut px = vec![0u32; (w * h) as usize];
+    if iw == 0 || ih == 0 || src.len() < iw * ih {
+        return px;
+    }
+    let (wu, hu) = (w as usize, h as usize);
+    // the source pixels [lo, hi) that land in each target pixel: at least one
+    let span = |n: usize, out: usize| -> Vec<(usize, usize)> {
+        (0..out)
+            .map(|i| {
+                let lo = i * n / out;
+                (lo, ((i + 1) * n / out).max(lo + 1).min(n))
+            })
+            .collect()
+    };
+    let (xs, ys) = (span(iw, wu), span(ih, hu));
+    // premultiplied sums per target column: r·a, g·a, b·a, a, count
+    let mut acc = vec![[0u64; 5]; wu];
+    for y in 0..hu {
+        for a in acc.iter_mut() {
+            *a = [0; 5];
+        }
+        for sy in ys[y].0..ys[y].1 {
+            let row = &src[sy * iw..sy * iw + iw];
+            for x in 0..wu {
+                let a = &mut acc[x];
+                for &p in &row[xs[x].0..xs[x].1] {
+                    let al = (p >> 24) as u64;
+                    a[0] += ((p >> 16) & 0xFF) as u64 * al;
+                    a[1] += ((p >> 8) & 0xFF) as u64 * al;
+                    a[2] += (p & 0xFF) as u64 * al;
+                    a[3] += al;
+                    a[4] += 1;
+                }
+            }
+        }
+        for x in 0..wu {
+            let [r, g, b, al, n] = acc[x];
+            px[y * wu + x] = if al == 0 {
+                0
+            } else {
+                let alpha = (al + n / 2) / n.max(1);
+                ((alpha as u32) << 24) | (((r + al / 2) / al) as u32) << 16 | (((g + al / 2) / al) as u32) << 8 | ((b + al / 2) / al) as u32
+            };
+        }
+    }
+    px
+}
+
+/// All frames of an animated GIF or WebP; other pictures as one frame.
+pub fn decode_anim(d: &[u8]) -> Result<Anim, String> {
+    if super::gif::detect(d) {
+        return super::gif::decode_anim(d);
+    }
+    if is_webp(d) {
+        return webp_anim(d);
+    }
+    let img = decode(d)?;
+    Ok(Anim { w: img.w, h: img.h, frames: alloc::vec![(img.px, 0)], loops: 1 })
+}
+
+/// Turn a picture as EXIF / TIFF orientation 1..8 says (2 mirror, 3 rotate 180, 4 flip,
+/// 5 transpose, 6 rotate 90 clockwise, 7 transverse, 8 rotate 90 counter-clockwise).
+pub fn orient(img: Image, o: u8) -> Image {
+    if !(2..=8).contains(&o) {
+        return img;
+    }
+    let (w, h) = (img.w as usize, img.h as usize);
+    let swap = o >= 5;
+    let (nw, nh) = if swap { (h, w) } else { (w, h) };
+    let mut px = vec![0u32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = match o {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (h - 1 - y, x),
+                7 => (h - 1 - y, w - 1 - x),
+                _ => (y, w - 1 - x),
+            };
+            px[dy * nw + dx] = img.px[y * w + x];
+        }
+    }
+    Image { w: nw as u32, h: nh as u32, px }
+}
+
+/// The orientation a phone wrote in a JPEG's EXIF block (1 = upright).
+fn exif_orientation(d: &[u8]) -> u8 {
+    let mut p = 2;
+    while p + 4 <= d.len() && d[p] == 0xFF {
+        let marker = d[p + 1];
+        let len = (d[p + 2] as usize) << 8 | d[p + 3] as usize;
+        if marker == 0xDA || len < 2 {
+            break; // image data starts
+        }
+        let seg = d.get(p + 4..p + 2 + len).unwrap_or(&[]);
+        if marker == 0xE1 && seg.starts_with(b"Exif\0\0") {
+            let t = &seg[6..];
+            if t.len() < 8 {
+                return 1;
+            }
+            let le = &t[0..2] == b"II";
+            let r16 = |o: usize| t.get(o..o + 2).map(|b| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) }).unwrap_or(0);
+            let r32 = |o: usize| t.get(o..o + 4).map(|b| if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) }).unwrap_or(0);
+            let ifd = r32(4) as usize;
+            let n = r16(ifd) as usize;
+            for i in 0..n.min(64) {
+                let e = ifd + 2 + i * 12;
+                if r16(e) == 0x0112 {
+                    return r16(e + 8).clamp(1, 8) as u8;
+                }
+            }
+            return 1;
+        }
+        p += 2 + len;
+    }
+    1
+}
+
+fn webp_decoder(d: &[u8]) -> Result<image_webp::WebPDecoder<image_webp::io::Cursor<&[u8]>>, String> {
+    let dec = image_webp::WebPDecoder::new(image_webp::io::Cursor::new(d)).map_err(|e| alloc::format!("WebP: {e}"))?;
+    let (w, h) = dec.dimensions();
+    check_size(w, h)?;
+    Ok(dec)
+}
+
+fn rgba_px(buf: &[u8], n: usize) -> Vec<u32> {
+    let bpp = if n > 0 { buf.len() / n } else { 3 };
+    buf.chunks_exact(bpp.max(3))
+        .take(n)
+        .map(|c| {
+            let a = if c.len() >= 4 { c[3] } else { 255 };
+            argb(c[0], c[1], c[2], a)
+        })
+        .collect()
+}
+
+fn webp(d: &[u8]) -> Result<Image, String> {
+    let mut dec = webp_decoder(d)?;
+    let (w, h) = dec.dimensions();
+    let size = dec.output_buffer_size().ok_or("WebP: image too large")?;
+    let mut buf = vec![0u8; size];
+    dec.read_image(&mut buf).map_err(|e| alloc::format!("WebP: {e}"))?;
+    Ok(Image { w, h, px: rgba_px(&buf, (w * h) as usize) })
+}
+
+fn webp_anim(d: &[u8]) -> Result<Anim, String> {
+    let mut dec = webp_decoder(d)?;
+    if !dec.is_animated() {
+        let img = webp(d)?;
+        return Ok(Anim { w: img.w, h: img.h, frames: alloc::vec![(img.px, 0)], loops: 1 });
+    }
+    let (w, h) = dec.dimensions();
+    let n = (w * h) as usize;
+    let size = dec.output_buffer_size().ok_or("WebP: image too large")?;
+    let mut buf = vec![0u8; size];
+    let mut frames = Vec::new();
+    let mut total = 0u64;
+    for _ in 0..dec.num_frames() {
+        let ms = match dec.read_frame(&mut buf) {
+            Ok(ms) => ms,
+            Err(_) if !frames.is_empty() => break,
+            Err(e) => return Err(alloc::format!("WebP: {e}")),
+        };
+        total += n as u64;
+        if total > 24_000_000 && !frames.is_empty() {
+            break; // memory: keep the frames so far
+        }
+        frames.push((rgba_px(&buf, n), if ms == 0 { 100 } else { ms }));
+    }
+    let loops = match dec.loop_count() {
+        image_webp::LoopCount::Forever => 0,
+        image_webp::LoopCount::Times(t) => t.get() as u32,
+    };
+    Ok(Anim { w, h, frames, loops })
+}
+
+/// Windows icons: the largest entry (PNG, or a bitmap with its transparency mask).
+fn ico(d: &[u8]) -> Result<Image, String> {
+    let n = le16(d, 4) as usize;
+    let mut best: Option<(u32, u16, usize, usize)> = None; // (area, bpp, offset, size)
+    for i in 0..n.min(256) {
+        let e = 6 + i * 16;
+        if e + 16 > d.len() {
+            break;
+        }
+        let w = if d[e] == 0 { 256 } else { d[e] as u32 };
+        let h = if d[e + 1] == 0 { 256 } else { d[e + 1] as u32 };
+        let bpp = le16(d, e + 6);
+        let (size, off) = (le32(d, e + 8) as usize, le32(d, e + 12) as usize);
+        let key = (w * h, bpp);
+        if best.is_none_or(|b| key > (b.0, b.1)) {
+            best = Some((w * h, bpp, off, size));
+        }
+    }
+    let (_, _, off, size) = best.ok_or("ICO: no images")?;
+    let img = d.get(off..(off + size).min(d.len())).ok_or("ICO: truncated")?;
+    if img.starts_with(b"\x89PNG") {
+        return png(img);
+    }
+    // BITMAPINFOHEADER; the height counts the color rows and the 1-bit AND mask
+    if img.len() < 40 {
+        return Err("ICO: bad bitmap".into());
+    }
+    let hdr = le32(img, 0) as usize;
+    let w = le32(img, 4) as u32;
+    let h = (le32(img, 8) as i32).unsigned_abs() / 2;
+    let bits = le16(img, 14) as u32;
+    check_size(w, h)?;
+    let colors = match le32(img, 32) {
+        0 if bits <= 8 => 1usize << bits,
+        c => c as usize,
+    };
+    let pal_off = hdr;
+    let data = pal_off + if bits <= 8 { colors * 4 } else { 0 };
+    let stride = (w * bits).div_ceil(32) as usize * 4;
+    let mask_off = data + stride * h as usize;
+    let mask_stride = w.div_ceil(32) as usize * 4;
+    let byte = |o: usize| img.get(o).copied().unwrap_or(0);
+    let mut px = vec![0u32; (w * h) as usize];
+    let mut any_alpha = false;
+    for y in 0..h as usize {
+        let row = data + (h as usize - 1 - y) * stride;
+        for x in 0..w as usize {
+            let c = match bits {
+                32 => {
+                    let p = row + x * 4;
+                    if byte(p + 3) != 0 {
+                        any_alpha = true;
+                    }
+                    argb(byte(p + 2), byte(p + 1), byte(p), byte(p + 3))
+                }
+                24 => {
+                    let p = row + x * 3;
+                    argb(byte(p + 2), byte(p + 1), byte(p), 255)
+                }
+                1 | 4 | 8 => {
+                    let bit = x * bits as usize;
+                    let v = (byte(row + bit / 8) >> (8 - bits as usize - bit % 8)) & ((1 << bits) - 1) as u8;
+                    let q = pal_off + v as usize * 4;
+                    argb(byte(q + 2), byte(q + 1), byte(q), 255)
+                }
+                _ => return Err(alloc::format!("ICO: {bits}-bit bitmaps aren't supported")),
+            };
+            px[y * w as usize + x] = c;
+        }
+    }
+    // the AND mask: 1 = transparent (32-bit icons carry real alpha instead)
+    if !(bits == 32 && any_alpha) {
+        for y in 0..h as usize {
+            let row = mask_off + (h as usize - 1 - y) * mask_stride;
+            for x in 0..w as usize {
+                if byte(row + x / 8) >> (7 - x % 8) & 1 == 1 {
+                    px[y * w as usize + x] = 0;
+                } else {
+                    px[y * w as usize + x] |= 0xFF00_0000;
+                }
+            }
+        }
+    }
+    Ok(Image { w, h, px })
 }

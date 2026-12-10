@@ -27,13 +27,16 @@ pub struct Run {
     hover: Option<u32>,
     /// Position in HISTORY while browsing it with the arrow keys.
     hist: Option<usize>,
+    /// The whole text is selected: typing replaces it (the remembered command starts so).
+    selected: bool,
     close: bool,
 }
 
 impl Run {
     pub fn new() -> Self {
         let text = HISTORY.lock().first().cloned().unwrap_or_default();
-        Run { text, error: None, hits: Hits::default(), hover: None, hist: None, close: false }
+        let selected = !text.is_empty();
+        Run { text, error: None, hits: Hits::default(), hover: None, hist: None, selected, close: false }
     }
 
     fn go(&mut self, sys: &mut Sys) {
@@ -138,7 +141,11 @@ impl App for Run {
         font::draw(cv, x, fy + 9, "Open:", th.text, Style::Body);
         let field = Rect::new(x + 52, fy, w - 52, 36);
         self.hits.add(field, T_INPUT);
-        widgets::text_field(cv, th, field, &self.text, "", true, sys.blink);
+        if self.selected {
+            widgets::text_field_selected(cv, th, field, &self.text);
+        } else {
+            widgets::text_field(cv, th, field, &self.text, "", true, sys.blink);
+        }
         if let Some(e) = &self.error {
             font::draw_fit(cv, x + 52, fy + 42, e, th.bad, Style::Small, w - 52);
         }
@@ -193,10 +200,22 @@ impl App for Run {
                 };
                 self.hist = Some(i);
                 self.text = h[i].clone();
+                self.selected = true;
             }
+            Key::Char('a' | 'A') if k.mods.ctrl => self.selected = !self.text.is_empty(),
+            Key::Char(_) if k.mods.ctrl || k.mods.alt => return false,
+            Key::Backspace | Key::Delete if self.selected => {
+                self.text.clear();
+                self.selected = false;
+            }
+            Key::Left | Key::Right | Key::Home | Key::End => self.selected = false,
             key => {
                 self.error = None;
                 self.hist = None;
+                if self.selected && matches!(key, Key::Char(_)) {
+                    self.text.clear();
+                }
+                self.selected = false;
                 if !widgets::edit_line(&mut self.text, key) {
                     return false;
                 }

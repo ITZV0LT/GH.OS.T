@@ -697,6 +697,7 @@ dependencies = [
  "getrandom 0.3.4",
  "ghost-tor",
  "hmac 0.12.1",
+ "image-webp",
  "libm",
  "linked_list_allocator",
  "log",
@@ -821,6 +822,10 @@ dependencies = [
  "typenum",
  "zeroize",
 ]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
 
 [[package]]
 name = "inout"

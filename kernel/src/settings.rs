@@ -279,6 +279,7 @@ pub static DEFS: &[Def] = &[
     d!("term_scrollback", Terminal, "Behavior", "Scrollback", "", sl(100, 5000, 100, " lines"), 1000, true),
     // ---------------------------------------------------------------- Developer
     d!("dev_serial", Developer, "Debugging", "Mirror log to serial port", "", T, ON, true),
+    d!("screenshot_format", Files, "Screenshots", "Save screenshots as", "Print Screen saves the whole screen to Pictures > Screenshots.", C(&["PNG (exact, larger)", "JPEG (smaller)"]), 0, true),
     d!("dev_show_upcoming", Developer, "Settings", "Show settings that aren't available yet", "Lists planned options, marked \"coming soon\", in every category.", T, OFF, true),
     d!("dev_slow_anim", Developer, "Debugging", "Slow-motion animations", "Plays every animation 10x slower.", T, OFF, true),
     d!("dev_redraw", Developer, "Debugging", "Flash redrawn regions", "", T, OFF, true),

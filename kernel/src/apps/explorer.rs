@@ -715,17 +715,11 @@ impl Explorer {
                 }
                 let img = crate::formats::image::decode(&data).ok()?;
                 let (w, h) = (img.w as i32, img.h as i32);
-                let s = size as i64;
-                let (tw, th) = if w >= h { (size, ((h as i64 * s) / w.max(1) as i64).max(1) as i32) } else { (((w as i64 * s) / h.max(1) as i64).max(1) as i32, size) };
-                let mut out = alloc::vec![0u32; (tw * th) as usize];
-                for y in 0..th {
-                    let sy = (y as i64 * h as i64 / th as i64) as i32;
-                    for x in 0..tw {
-                        let sx = (x as i64 * w as i64 / tw as i64) as i32;
-                        out[(y * tw + x) as usize] = img.px[(sy * w + sx) as usize];
-                    }
-                }
-                Some((tw, th, out))
+                // small pictures (icons) stay their own size; bigger ones shrink to fit
+                let s = size.min(w.max(h)) as i64;
+                let (tw, th) = if w >= h { (s as i32, ((h as i64 * s) / w.max(1) as i64).max(1) as i32) } else { (((w as i64 * s) / h.max(1) as i64).max(1) as i32, s as i32) };
+                let t = crate::formats::image::resize(&img, tw as u32, th as u32);
+                Some((tw, th, t.px))
             })();
             if self.thumbs.len() > 400 {
                 self.thumbs.clear();

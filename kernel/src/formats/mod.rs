@@ -3,8 +3,11 @@
 //! Like drivers, each handler is independent and listed in a registry, so formats can be
 //! added, disabled or (later) installed as modules without touching the rest of the system.
 
+pub mod gif;
 pub mod gzip;
 pub mod image;
+pub mod jpegenc;
+pub mod tiff;
 pub mod tar;
 pub mod zip;
 

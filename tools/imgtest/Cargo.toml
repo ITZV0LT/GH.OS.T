@@ -1,0 +1,16 @@
+[package]
+name = "imgtest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Host test bench for GH.OS.T's image decoders and JPEG encoder: compiles the kernel's
+# formats/{image,gif,tiff,jpegenc}.rs unchanged and compares them with Pillow (test.py).
+
+[dependencies]
+zune-jpeg = { version = "0.4", default-features = false }
+zune-core = { version = "0.4", default-features = false }
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+image-webp = { path = "../../libs/image-webp" }
+
+[workspace]
