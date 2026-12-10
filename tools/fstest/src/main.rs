@@ -138,6 +138,21 @@ impl Fs for ext4::Ext4<Img> {
     fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
         ext4::Ext4::read(self, p)
     }
+    fn want_write(&mut self) -> Result<(), String> {
+        if self.set_read_only(false) { Ok(()) } else { Err(self.write_refusal().unwrap_or("refused").to_string()) }
+    }
+    fn write(&mut self, p: &str, d: &[u8]) -> Result<(), String> {
+        ext4::Ext4::write(self, p, d)
+    }
+    fn mkdir(&mut self, p: &str) -> Result<(), String> {
+        ext4::Ext4::mkdir(self, p)
+    }
+    fn remove(&mut self, p: &str) -> Result<(), String> {
+        ext4::Ext4::remove(self, p)
+    }
+    fn rename(&mut self, a: &str, b: &str) -> Result<(), String> {
+        ext4::Ext4::rename(self, a, b)
+    }
     fn case_sensitive(&self) -> bool {
         true
     }
@@ -153,7 +168,7 @@ fn open(path: &str) -> Box<dyn Fs> {
     if let Ok(x) = exfat::ExFat::open(img(path), clock) {
         return Box::new(x);
     }
-    if let Ok(x) = ext4::Ext4::open(img(path)) {
+    if let Ok(x) = ext4::Ext4::open(img(path), now) {
         return Box::new(x);
     }
     die("no filesystem GH.OS.T knows")

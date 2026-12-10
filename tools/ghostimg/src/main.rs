@@ -250,7 +250,7 @@ fn inspect(img: &str, path: &str, cat: Option<&str>) {
     let mut file = File::open(img).unwrap_or_else(|e| die(&e.to_string()));
     let (start, len) = find_partition(&mut file).unwrap_or_else(|e| die(&e.to_string()));
     let part = || Part { file: file.try_clone().unwrap(), start, len };
-    if let Ok(mut fs) = ext4::Ext4::open(part()) {
+    if let Ok(mut fs) = ext4::Ext4::open(part(), || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)) {
         println!("{} volume '{}'", fs.version, fs.label);
         for e in fs.list(path).unwrap_or_else(|e| die(&e)) {
             println!("{}{:>12}  {}", if e.is_dir { "d" } else { "-" }, e.size, e.name);

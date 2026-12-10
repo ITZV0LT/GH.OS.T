@@ -66,6 +66,10 @@ fn exfat_clock() -> (u64, i32) {
     (crate::drivers::rtc::epoch_now().max(0) as u64, crate::tz::display_offset() as i32)
 }
 
+fn unix_now() -> u64 {
+    crate::drivers::rtc::epoch_now().max(0) as u64
+}
+
 fn name_of(path: &str) -> String {
     super::file_name(path).to_string()
 }
@@ -183,12 +187,36 @@ impl Fs for Ext4<PartIo> {
     fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
         Ext4::read_head(self, path, max)
     }
+    fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        Ext4::write(self, path, data)
+    }
+    fn mkdir(&mut self, path: &str) -> Result<(), String> {
+        Ext4::mkdir(self, path)
+    }
+    fn remove(&mut self, path: &str) -> Result<(), String> {
+        Ext4::remove(self, path)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        Ext4::rename(self, from, to)
+    }
+    fn can_write(&self) -> bool {
+        true
+    }
+    fn write_refusal(&self) -> Option<String> {
+        Ext4::write_refusal(self).map(|s| s.to_string())
+    }
+    fn set_read_only(&mut self, ro: bool) {
+        Ext4::set_read_only(self, ro);
+    }
+    fn writable(&self) -> bool {
+        !self.read_only
+    }
 }
 
 impl Driver {
     /// Try each filesystem driver on the partition.
     pub fn open(io: impl Fn() -> PartIo, read_only: bool) -> Result<Driver, String> {
-        let mut d: Box<dyn Fs> = if let Ok(e) = Ext4::open(io()) {
+        let mut d: Box<dyn Fs> = if let Ok(e) = Ext4::open(io(), unix_now) {
             Box::new(e)
         } else if let Ok(x) = ExFat::open(io(), exfat_clock) {
             Box::new(x)

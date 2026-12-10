@@ -29,7 +29,7 @@ for d, dirs, files in os.walk(root):
     rel = os.path.relpath(d, root)
     base = '' if rel == '.' else '/' + rel.replace(os.sep, '/')
     for n in list(dirs):
-        if base == '' and n in ('lost+found', '.fseventsd', 'System Volume Information', '$RECYCLE.BIN'):
+        if base == '' and n in ('.fseventsd', 'System Volume Information', '$RECYCLE.BIN'):
             dirs.remove(n)
             continue
         out.append(f'{base}/{n}/\t-\t-')
@@ -89,25 +89,21 @@ rm -f "$IMG"
 truncate -s 96M "$IMG"
 case $FS in
   exfat) mkfs.exfat ${MKFS_OPTS:-} -L GHOSTX "$IMG" > /dev/null ;;
-  ext4) mkfs.ext4 -q -F -L ghost-ext4 "$IMG" ;;
+  ext4) mkfs.ext4 -q -F ${MKFS_OPTS:-} -L ghost-ext4 "$IMG" ;;
   ntfs) mkntfs -q -F -f -L GHOSTN "$IMG" > /dev/null ;;
   hfsplus) mkfs.hfsplus -v GhostHFS "$IMG" > /dev/null ;;
   apfs) mkapfs -L GhostAPFS "$IMG" > /dev/null ;;
 esac
 make_source
-if [ "$FS" = ext4 ]; then
-  rm -f "$IMG"; mkfs.ext4 -q -F -L ghost-ext4 -d "$WORK/src" "$IMG" 96M
-  mount_ro
-else
-  mount_rw && cp -r "$WORK/src/." /tmp/ghost-mnt/ && umount /tmp/ghost-mnt && mount_ro
-fi
+# the Linux kernel itself writes (so big folders get htree indexes)
+mount_rw && cp -r "$WORK/src/." /tmp/ghost-mnt/ && umount /tmp/ghost-mnt && mount_ro
 linux_manifest /tmp/ghost-mnt > "$WORK/linux1.txt"; umount /tmp/ghost-mnt
 cp "$IMG" "$WINDIR_IMG"
-"$FSTEST" "$WIN_PATH" manifest | tr -d '\r' | grep -v -E '^/(lost\+found|System Volume Information|\$RECYCLE\.BIN)/' > "$WORK/ghost1.txt"
+"$FSTEST" "$WIN_PATH" manifest | tr -d '\r' | grep -v -E '^/(System Volume Information|\$RECYCLE\.BIN)/' > "$WORK/ghost1.txt"
 compare "$WORK/ghost1.txt" "$WORK/linux1.txt"
 
 echo "== $FS: GH.OS.T writes ($OPS random changes, seed $SEED), Linux checks"
-"$FSTEST" "$WIN_PATH" torture "$SEED" "$OPS" | tr -d '\r' | grep -v -E '^/(lost\+found|System Volume Information|\$RECYCLE\.BIN)/' > "$WORK/ghost2.txt" || { echo "  torture FAILED"; exit 1; }
+"$FSTEST" "$WIN_PATH" torture "$SEED" "$OPS" | tr -d '\r' | grep -v -E '^/(System Volume Information|\$RECYCLE\.BIN)/' > "$WORK/ghost2.txt" || { echo "  torture FAILED"; exit 1; }
 cp "$WINDIR_IMG" "$IMG"
 echo "  fsck:"
 fsck_img 2>&1 | sed 's/^/    /' | tail -12
