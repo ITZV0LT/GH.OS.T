@@ -753,6 +753,15 @@ impl Desktop {
                 if suspended {
                     // BitLocker is suspended: no secret needed
                     self.sys.actions.push(Action::UnlockNow { id, secret: String::new() });
+                } else if let Some(l) = &v.luks {
+                    let mem = if l.memory_kib >= 256 * 1024 { format!(" Checking it borrows {} MiB of memory for a few seconds.", l.memory_kib / 1024) } else { String::new() };
+                    self.sys.actions.push(Action::Ask {
+                        title: format!("Unlock \"{}\"", v.display_name()),
+                        body: format!("This drive is encrypted with LUKS{} (Linux). Type its passphrase.{mem}", l.version),
+                        initial: String::new(),
+                        ok: "Unlock".into(),
+                        then: AskThen::Unlock(id),
+                    });
                 } else {
                     self.sys.actions.push(Action::Ask {
                         title: format!("Unlock \"{}\"", v.display_name()),
@@ -772,11 +781,13 @@ impl Desktop {
                     Ok(disk) => {
                         let (added, _) = volumes::rescan();
                         let inner = volumes::volumes().into_iter().find(|v| v.disk_id == disk && v.fs_type.is_some());
+                        let holds_lvm = volumes::volumes().into_iter().any(|v| v.disk_id == disk && v.lvm.is_some());
                         let point = inner.as_ref().and_then(|v| volumes::mount(&mut self.sys.vfs, &v.id, true).ok());
                         let inner_id = inner.map(|v| v.id);
                         self.offer_volumes(added.into_iter().filter(|a| Some(a) != inner_id.as_ref()).collect(), false);
                         match point {
                             Some(p) => self.sys.notify("Unlocked", &format!("\"{name}\" is open at {p}. Lock it again in Disk Manager."), Level::Success),
+                            None if holds_lvm => self.sys.notify("Unlocked", &format!("\"{name}\" holds LVM volumes: they appear as drives of their own."), Level::Success),
                             None => self.sys.notify("Unlocked", &format!("\"{name}\" is unlocked, but GH.OS.T doesn't know the filesystem inside."), Level::Warning),
                         }
                     }
@@ -1305,18 +1316,18 @@ impl Desktop {
         }
         for id in added {
             let Some(v) = volumes::find(&id) else { continue };
-            if let Some(b) = &v.bitlocker {
+            if let Some(kind) = v.encryption() {
                 if crate::storage::unlock::unlocked_disk(&id).is_some() || (v.part.system && !settings::on("automount_hidden")) {
                     continue;
                 }
-                if b.suspended() {
+                if v.bitlocker.as_ref().is_some_and(|b| b.suspended()) {
                     self.sys.actions.push(Action::UnlockNow { id: id.clone(), secret: String::new() });
                     continue;
                 }
                 let id2 = id.clone();
                 self.toasts.push(Notice {
                     title: "Encrypted drive found".into(),
-                    body: format!("{} - {} BitLocker \"{}\"", v.disk_model, crate::fs::human_size(v.part.byte_len()), v.display_name()),
+                    body: format!("{} - {} {kind} \"{}\"", v.disk_model, crate::fs::human_size(v.part.byte_len()), v.display_name()),
                     level: Level::Info,
                     born: crate::time::uptime_ms(),
                     buttons: alloc::vec![("Unlock".into(), Action::Unlock(id2)), ("Ignore".into(), Action::Nothing)],

@@ -125,6 +125,10 @@ fn detect_fs(src: &mut Src, byte_off: u64) -> Option<&'static str> {
         b"BEA01" => return Some("UDF"),
         _ => {}
     }
+    // an LVM physical volume: its label is in one of the first four sectors
+    if (0..4).any(|s| &head[s * 512..s * 512 + 8] == b"LABELONE" && &head[s * 512 + 24..s * 512 + 32] == b"LVM2 001") {
+        return Some("LVM");
+    }
     let t = magic::identify(&head);
     matches!(t.category, magic::Category::Filesystem | magic::Category::Encrypted).then_some(t.name)
 }
@@ -154,13 +158,9 @@ pub fn parse_src(src: &mut Src) -> (&'static str, Vec<Partition>) {
             return ("MBR", parts);
         }
     }
-    // a disc image: ISO 9660 descriptors at 32 KiB, or UDF's volume recognition there
-    let disc = match &src.get(32768, 6)[1..6] {
-        b"CD001" => Some("ISO 9660"),
-        b"BEA01" => Some("UDF"),
-        _ => None,
-    };
-    if let Some(fs) = disc.or_else(|| detect_fs(src, 0)) {
+    // a disc image (ISO 9660 descriptors or UDF's volume recognition at 32 KiB), an LVM physical
+    // volume, or a filesystem filling the disk
+    if let Some(fs) = detect_fs(src, 0) {
         let p = Partition {
             index: 1,
             start_lba: 0,

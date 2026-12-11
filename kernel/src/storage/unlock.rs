@@ -1,9 +1,10 @@
-//! Unlocked BitLocker volumes, as drives of their own: the plain volume inside (NTFS, exFAT or
-//! FAT), read and written through the encryption, appears as a disk holding one volume and is
-//! mounted like any other. Locking unmounts it and forgets the key.
+//! Unlocked encrypted volumes (BitLocker, LUKS), as drives of their own: the plain volume inside,
+//! read and written through the encryption, appears as a disk holding one volume (or an LVM
+//! physical volume) and is mounted like any other. Locking unmounts it and forgets the key.
 
-use super::{volumes, BlockDevice, Bus, DiskInfo, PartIo};
+use super::{volumes, BlockDevice, Bus, DiskInfo};
 use crate::fs::bitlocker::{self, BitLocker};
+use crate::fs::luks::{Lender, Luks};
 use crate::fs::fat::ByteIo;
 use crate::fs::Vfs;
 use alloc::boxed::Box;
@@ -13,7 +14,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 struct CryptDisk {
-    vol: BitLocker<PartIo>,
+    vol: Box<dyn ByteIo + Send>,
     name: String,
     serial: String,
     ss: u32,
@@ -29,7 +30,7 @@ impl BlockDevice for CryptDisk {
             bus: Bus::Unlocked,
             removable: true,
             write_protected: false,
-            driver: "bitlocker",
+            driver: "unlock",
         }
     }
     fn read(&mut self, lba: u64, count: u32, buf: &mut [u8]) -> Result<(), String> {
@@ -67,17 +68,32 @@ pub fn unlock(id: &str, secret: &str) -> Result<u32, String> {
     }
     let v = volumes::find(id).ok_or("That drive is gone.")?;
     let io = volumes::io(&v).ok_or("That drive is gone.")?;
-    let vol = BitLocker::unlock(io, secret)?;
-    let ss = vol.sector_size() as u32;
-    crate::klog!("bitlocker: unlocked {} ({})", v.display_name(), bitlocker::method_name(vol.method()));
+    let (vol, ss): (Box<dyn ByteIo + Send>, u32) = if v.luks.is_some() {
+        let l = Luks::unlock(io, secret, Some(&LENDER))?;
+        crate::klog!("luks: unlocked {}", v.display_name());
+        let ss = l.sector_size() as u32;
+        (Box::new(l), ss)
+    } else {
+        let b = BitLocker::unlock(io, secret)?;
+        crate::klog!("bitlocker: unlocked {} ({})", v.display_name(), bitlocker::method_name(b.method()));
+        let ss = b.sector_size() as u32;
+        (Box::new(b), ss)
+    };
     let disk = super::register(Box::new(CryptDisk { vol, name: v.display_name(), serial: format!("bitlocker:{}", v.id), ss }));
     UNLOCKED.lock().push((disk, id.into()));
     Ok(disk)
 }
 
+/// Argon2 (LUKS2) may want a gigabyte: more than GH.OS.T's heap, so it borrows memory the
+/// firmware left free for the moment it takes.
+static LENDER: Lender = Lender { lend: crate::bigmem::lend, take_back: crate::bigmem::take_back };
+
 /// Lock an unlocked volume again: unmounted, and its key forgotten.
 pub fn lock(vfs: &mut Vfs, id: &str) -> Result<(), String> {
     let Some(disk) = unlocked_disk(id) else { return Ok(()) };
+    // logical volumes inside go first
+    let pvs: Vec<String> = volumes::volumes().into_iter().filter(|v| v.disk_id == disk && v.lvm.is_some()).map(|v| v.id).collect();
+    super::lvm::stop(vfs, &pvs)?;
     for v in volumes::volumes().into_iter().filter(|v| v.disk_id == disk && v.mount.is_some()) {
         volumes::unmount(vfs, &v.id)?;
     }
@@ -86,7 +102,7 @@ pub fn lock(vfs: &mut Vfs, id: &str) -> Result<(), String> {
     }
     UNLOCKED.lock().retain(|(d, _)| *d != disk);
     super::unregister(disk);
-    crate::klog!("bitlocker: locked {id}");
+    crate::klog!("unlock: locked {id} again");
     Ok(())
 }
 

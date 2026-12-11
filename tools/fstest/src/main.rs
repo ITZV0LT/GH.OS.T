@@ -31,6 +31,10 @@ mod hfsuni;
 mod iso9660;
 #[path = "../../../kernel/src/fs/udf.rs"]
 mod udf;
+#[path = "../../../kernel/src/fs/luks.rs"]
+mod luks;
+#[path = "../../../kernel/src/fs/lvm.rs"]
+mod lvm;
 #[path = "../../../kernel/src/fs/bitlocker.rs"]
 mod bitlocker;
 #[path = "../../../kernel/src/fs/apfs.rs"]
@@ -42,11 +46,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::exit;
 
-/// A volume image: the file itself, or (GHOST_UNLOCK=<password or recovery key>, or "-" for a
-/// suspended drive) the plain volume inside a BitLocker-encrypted one.
+/// A volume image: the file itself, or layers over it: with GHOST_UNLOCK=<passphrase, password
+/// or recovery key> ("-" for a suspended drive) the plain volume inside a BitLocker or LUKS one,
+/// and with GHOST_LV=<name> a logical volume inside an LVM physical volume.
 enum Img {
     Raw(RawImg),
-    Locked(Box<bitlocker::BitLocker<RawImg>>),
+    Layered(Box<dyn ByteIo>),
 }
 
 struct RawImg {
@@ -58,25 +63,25 @@ impl ByteIo for Img {
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {
         match self {
             Img::Raw(r) => r.read_at(off, buf),
-            Img::Locked(b) => b.read_at(off, buf),
+            Img::Layered(b) => b.read_at(off, buf),
         }
     }
     fn write_at(&mut self, off: u64, data: &[u8]) -> Result<(), String> {
         match self {
             Img::Raw(r) => r.write_at(off, data),
-            Img::Locked(b) => b.write_at(off, data),
+            Img::Layered(b) => b.write_at(off, data),
         }
     }
     fn size(&self) -> u64 {
         match self {
             Img::Raw(r) => r.size(),
-            Img::Locked(b) => b.size(),
+            Img::Layered(b) => b.size(),
         }
     }
     fn flush(&mut self) -> Result<(), String> {
         match self {
             Img::Raw(r) => r.flush(),
-            Img::Locked(b) => b.flush(),
+            Img::Layered(b) => b.flush(),
         }
     }
 }
@@ -438,20 +443,51 @@ fn raw_img(path: &str) -> RawImg {
     RawImg { f, len }
 }
 
-/// The key material of the BitLocker volume unlocked once with GHOST_UNLOCK (unlocking is slow).
-static UNLOCKED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+/// The key material of the volume unlocked once with GHOST_UNLOCK (unlocking is slow): BitLocker
+/// (true) or LUKS.
+static UNLOCKED: std::sync::OnceLock<(bool, Vec<u8>)> = std::sync::OnceLock::new();
 
-fn img(path: &str) -> Img {
-    let Ok(secret) = std::env::var("GHOST_UNLOCK") else { return Img::Raw(raw_img(path)) };
+fn unlocked(path: &str) -> Box<dyn ByteIo> {
+    let Ok(secret) = std::env::var("GHOST_UNLOCK") else { return Box::new(raw_img(path)) };
     // "-": no secret (a suspended drive; an empty variable doesn't survive the trip from WSL)
     let secret = if secret == "-" { String::new() } else { secret };
-    let b = match UNLOCKED.get() {
-        Some(k) => bitlocker::BitLocker::reopen(raw_img(path), k),
-        None => bitlocker::BitLocker::unlock(raw_img(path), &secret).inspect(|b| {
-            let _ = UNLOCKED.set(b.key_material().to_vec());
+    let bitlocker = match UNLOCKED.get() {
+        Some((b, _)) => *b,
+        None => bitlocker::probe(&mut raw_img(path)).is_some(),
+    };
+    if bitlocker {
+        let b = match UNLOCKED.get() {
+            Some((_, k)) => bitlocker::BitLocker::reopen(raw_img(path), k),
+            None => bitlocker::BitLocker::unlock(raw_img(path), &secret).inspect(|b| {
+                let _ = UNLOCKED.set((true, b.key_material().to_vec()));
+            }),
+        };
+        return Box::new(b.unwrap_or_else(|e| die(&format!("BitLocker: {e}"))));
+    }
+    let l = match UNLOCKED.get() {
+        Some((_, k)) => luks::Luks::reopen(raw_img(path), k),
+        None => luks::Luks::unlock(raw_img(path), &secret, None).inspect(|l| {
+            let _ = UNLOCKED.set((false, l.key_material().to_vec()));
         }),
     };
-    Img::Locked(Box::new(b.unwrap_or_else(|e| die(&format!("BitLocker: {e}")))))
+    Box::new(l.unwrap_or_else(|e| die(&format!("LUKS: {e}"))))
+}
+
+fn img(path: &str) -> Img {
+    if std::env::var("GHOST_UNLOCK").is_err() && std::env::var("GHOST_LV").is_err() {
+        return Img::Raw(raw_img(path));
+    }
+    let mut dev = unlocked(path);
+    if let Ok(name) = std::env::var("GHOST_LV") {
+        let g = match lvm::probe(&mut dev) {
+            Some(Ok(g)) => g,
+            Some(Err(e)) => die(&format!("LVM: {e}")),
+            None => die("not an LVM physical volume"),
+        };
+        let lv = g.lvs.iter().find(|l| l.name == name).unwrap_or_else(|| die(&format!("no logical volume {name} in {}", g.name)));
+        return Img::Layered(Box::new(lvm::LvIo::new(dev, lv).unwrap_or_else(|e| die(&e))));
+    }
+    Img::Layered(dev)
 }
 
 fn open(path: &str) -> Box<dyn Fs> {
@@ -979,6 +1015,44 @@ fn main() {
             };
             r.unwrap_or_else(|e| die(&e));
             println!("formatted {} as {}", image, arg(3));
+        }
+        "plain" => {
+            // fstest <image> plain <out>: save the volume as GH.OS.T sees it (through GHOST_UNLOCK
+            // and GHOST_LV)
+            let out = arg(3);
+            let mut v = img(image);
+            let mut f = File::create(out).unwrap_or_else(|e| die(&e.to_string()));
+            let size = v.size();
+            let mut off = 0;
+            let mut buf = vec![0u8; 1 << 20];
+            while off < size {
+                let n = (size - off).min(buf.len() as u64) as usize;
+                v.read_at(off, &mut buf[..n]).unwrap_or_else(|e| die(&e));
+                f.write_all(&buf[..n]).unwrap();
+                off += n as u64;
+            }
+            println!("saved {size} bytes to {out}");
+        }
+        "lvm" => {
+            // fstest <image> lvm: the volume group and its logical volumes (GHOST_UNLOCK applies)
+            let mut dev = unlocked(image);
+            match lvm::probe(&mut dev) {
+                None => die("not an LVM physical volume"),
+                Some(Err(e)) => die(&e),
+                Some(Ok(g)) => {
+                    println!("volume group {}", g.name);
+                    for l in &g.lvs {
+                        println!("  {}  {} bytes{}", l.name, l.size, l.refusal.as_ref().map(|r| format!("  ({r})")).unwrap_or_default());
+                    }
+                }
+            }
+        }
+        "luks" => {
+            // fstest <image> luks: what the header says
+            match luks::probe(&mut raw_img(image)) {
+                None => die("not LUKS"),
+                Some(i) => println!("LUKS{} {} kdf {} ({} KiB) uuid {} label \"{}\"", i.version, i.cipher, i.kdf, i.memory_kib, i.uuid, i.label),
+            }
         }
         "bitlocker" => {
             // fstest <image> bitlocker: what protects it; with GHOST_UNLOCK, also save the plain

@@ -37,6 +37,23 @@ pub struct Volume {
     pub is_boot: bool,
     /// Encrypted with BitLocker: what protects it (unlock it to use what's inside).
     pub bitlocker: Option<crate::fs::bitlocker::Info>,
+    /// Encrypted with LUKS (Linux).
+    pub luks: Option<crate::fs::luks::Info>,
+    /// An LVM physical volume: its volume group (whose logical volumes become drives).
+    pub lvm: Option<Result<crate::fs::lvm::Group, String>>,
+}
+
+impl Volume {
+    /// Encrypted, and what with ("BitLocker", "LUKS").
+    pub fn encryption(&self) -> Option<&'static str> {
+        if self.bitlocker.is_some() {
+            Some("BitLocker")
+        } else if self.luks.is_some() {
+            Some("LUKS")
+        } else {
+            None
+        }
+    }
 }
 
 impl Volume {
@@ -45,6 +62,8 @@ impl Volume {
             self.label.clone()
         } else if let Some(n) = self.bitlocker.as_ref().and_then(|b| b.name()) {
             n
+        } else if let Some(l) = self.luks.as_ref().filter(|l| !l.label.is_empty()) {
+            l.label.clone()
         } else if self.part.type_name == "Whole disk" {
             // a volume filling its disk (an unlocked BitLocker volume, a superfloppy)
             self.disk_model.clone()
@@ -163,13 +182,21 @@ pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
                 read_only: true,
                 is_boot: false,
                 bitlocker: None,
+                luks: None,
+                lvm: None,
             };
             // BitLocker first: a BitLocker To Go stick also looks like a FAT drive (the small
             // volume holding its reader), which must not be mounted
             if let Some(mut io) = part_io(disk_id, &v.part) {
                 v.bitlocker = crate::fs::bitlocker::probe(&mut io);
+                if v.bitlocker.is_none() {
+                    v.luks = crate::fs::luks::probe(&mut io);
+                }
+                if v.bitlocker.is_none() && v.luks.is_none() {
+                    v.lvm = crate::fs::lvm::probe(&mut io);
+                }
             }
-            if v.bitlocker.is_some() {
+            if v.bitlocker.is_some() || v.luks.is_some() || v.lvm.is_some() {
                 found.push(v);
                 continue;
             }
@@ -213,6 +240,8 @@ pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
     for (id, _) in &removed {
         super::unlock::forget(id);
     }
+    // LVM physical volumes' logical volumes come and go with them
+    super::lvm::sync(&volumes());
     (added, removed)
 }
 

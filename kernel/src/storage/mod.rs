@@ -2,6 +2,7 @@
 //! partition access with a sector cache.
 
 pub mod image;
+pub mod lvm;
 pub mod unlock;
 pub mod parted;
 pub mod volumes;
@@ -25,8 +26,10 @@ pub enum Bus {
     Sd,
     /// A disk image file attached as a drive.
     Image,
-    /// The plain volume inside an unlocked BitLocker volume.
+    /// The plain volume inside an unlocked BitLocker or LUKS volume.
     Unlocked,
+    /// An LVM logical volume.
+    Lvm,
 }
 
 impl Bus {
@@ -38,7 +41,8 @@ impl Bus {
             Bus::Virtio => "Virtio",
             Bus::Sd => "SD",
             Bus::Image => "Disk image",
-            Bus::Unlocked => "Unlocked BitLocker",
+            Bus::Unlocked => "Unlocked volume",
+            Bus::Lvm => "LVM logical volume",
         }
     }
 }

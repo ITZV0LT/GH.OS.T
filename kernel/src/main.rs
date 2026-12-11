@@ -12,6 +12,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 mod acpi;
 mod audio;
+mod bigmem;
 mod bootmaker;
 mod apps;
 mod arch;
@@ -197,9 +198,10 @@ fn main() -> Status {
         })
         .map(|d| d.page_count * 4096)
         .sum();
+    bigmem::record(&mmap);
     core::mem::forget(mmap);
     BOOT.call_once(|| BootInfo { fb, firmware, uefi_rev, total_ram, cpu: arch::cpu_brand() });
-    klog!("exited boot services; {} MiB RAM", total_ram / 1024 / 1024);
+    klog!("exited boot services; {} MiB RAM, {} MiB free in one piece for big jobs", total_ram / 1024 / 1024, bigmem::largest() >> 20);
     interrupts::init();
 
     let mut vfs = fs::Vfs::new();

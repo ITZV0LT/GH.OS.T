@@ -12,6 +12,8 @@ pub mod fat;
 pub mod hfsplus;
 pub mod hfsuni;
 pub mod iso9660;
+pub mod luks;
+pub mod lvm;
 pub mod magic;
 pub mod ntfs;
 pub mod media;

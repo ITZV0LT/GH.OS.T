@@ -17,6 +17,7 @@ webpki-roots = "1"
 zune-jpeg = { version = "0.4", default-features = false }
 zune-core = { version = "0.4", default-features = false }
 aes = "0.8"
+argon2 = { version = "0.5", default-features = false }
 aes-kw = { version = "0.2", default-features = false }
 ccm = { version = "0.5", default-features = false }
 cmac = "0.7"

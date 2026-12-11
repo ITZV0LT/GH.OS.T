@@ -47,6 +47,22 @@ pub fn size_text(n: u64) -> String {
     format!("{}.{} {}", tenths / 10, tenths % 10, units[u])
 }
 
+/// A boxed device works too (layers over layers: a logical volume in an encrypted one).
+impl<T: ByteIo + ?Sized> ByteIo for alloc::boxed::Box<T> {
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+        (**self).read_at(off, buf)
+    }
+    fn write_at(&mut self, off: u64, data: &[u8]) -> Result<(), String> {
+        (**self).write_at(off, data)
+    }
+    fn size(&self) -> u64 {
+        (**self).size()
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        (**self).flush()
+    }
+}
+
 /// A borrowed device works too (formatting runs a driver over the caller's device).
 impl<T: ByteIo + ?Sized> ByteIo for &mut T {
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {
