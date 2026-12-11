@@ -4,7 +4,7 @@
 
 use super::volumes;
 use super::{Bus, Disk, PartIo};
-use crate::fs::{exfat, ext4, fat, hfsplus, Vfs};
+use crate::fs::{exfat, ext4, fat, hfsplus, ntfs, Vfs};
 use crate::install;
 use alloc::format;
 use alloc::string::String;
@@ -19,17 +19,19 @@ pub const MIN_FREE: u64 = 8 << 20;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FsKind {
     ExFat,
+    Ntfs,
     Fat32,
     Ext4,
     HfsPlus,
 }
 
 impl FsKind {
-    pub const ALL: [FsKind; 4] = [FsKind::ExFat, FsKind::Fat32, FsKind::Ext4, FsKind::HfsPlus];
+    pub const ALL: [FsKind; 5] = [FsKind::ExFat, FsKind::Ntfs, FsKind::Fat32, FsKind::Ext4, FsKind::HfsPlus];
 
     pub fn name(self) -> &'static str {
         match self {
             FsKind::ExFat => "exFAT",
+            FsKind::Ntfs => "NTFS",
             FsKind::Fat32 => "FAT32",
             FsKind::Ext4 => "ext4",
             FsKind::HfsPlus => "Mac OS Extended (HFS+)",
@@ -40,6 +42,7 @@ impl FsKind {
     pub fn about(self) -> &'static str {
         match self {
             FsKind::ExFat => "Windows, Mac and Linux, big files",
+            FsKind::Ntfs => "Windows drives (Macs and Linux read it)",
             FsKind::Fat32 => "Almost any device, files up to 4 GB",
             FsKind::Ext4 => "Linux",
             FsKind::HfsPlus => "Macs, and Linux",
@@ -50,6 +53,7 @@ impl FsKind {
     pub fn label_max(self) -> usize {
         match self {
             FsKind::ExFat | FsKind::Fat32 => 11,
+            FsKind::Ntfs => 32,
             FsKind::Ext4 => 16,
             FsKind::HfsPlus => 255,
         }
@@ -57,7 +61,7 @@ impl FsKind {
 
     fn gpt_type(self) -> &'static str {
         match self {
-            FsKind::ExFat | FsKind::Fat32 => install::DATA_TYPE,
+            FsKind::ExFat | FsKind::Ntfs | FsKind::Fat32 => install::DATA_TYPE,
             FsKind::Ext4 => LINUX_TYPE,
             FsKind::HfsPlus => HFS_TYPE,
         }
@@ -65,7 +69,7 @@ impl FsKind {
 
     fn mbr_type(self) -> u8 {
         match self {
-            FsKind::ExFat => 0x07,
+            FsKind::ExFat | FsKind::Ntfs => 0x07,
             FsKind::Fat32 => 0x0C,
             FsKind::Ext4 => 0x83,
             FsKind::HfsPlus => 0xAF,
@@ -315,7 +319,7 @@ fn unix_now() -> u64 {
 fn format_region(disk_id: u32, first: u64, sectors: u64, kind: FsKind, label: &str) -> Result<(), String> {
     let (disk, info) = disk_rw(disk_id)?;
     let ss = info.sector_size as u64;
-    if matches!(kind, FsKind::ExFat | FsKind::Fat32) && ss != 512 {
+    if matches!(kind, FsKind::ExFat | FsKind::Ntfs | FsKind::Fat32) && ss != 512 {
         return Err(format!("{} needs a disk with 512-byte sectors; this one has {ss}-byte sectors.", kind.name()));
     }
     let bytes = sectors * ss;
@@ -326,6 +330,8 @@ fn format_region(disk_id: u32, first: u64, sectors: u64, kind: FsKind, label: &s
     let mut io = PartIo { disk: disk.clone(), start: first * ss, len: bytes };
     let r = match kind {
         FsKind::ExFat => exfat::format(&mut io, &label, install::rng() as u32),
+        // the boot sector names the partition's first sector (Windows wants it there)
+        FsKind::Ntfs => ntfs::format(&mut io, &label, install::rng(), unix_now, first.min(u32::MAX as u64) as u32),
         FsKind::Fat32 => fat::format_fat32(&mut io, &label, install::rng() as u32),
         FsKind::Ext4 => ext4::format(&mut io, &label, install::rng(), unix_now),
         FsKind::HfsPlus => hfsplus::format(&mut io, &label, unix_now, false),

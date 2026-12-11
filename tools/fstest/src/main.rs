@@ -3,7 +3,7 @@
 //!   fstest <image> info | ls [path] | cat <path> [host-out] | manifest
 //!   fstest <image> put <host-file> <path> | mkdir <path> | rm <path> | mv <from> <to>
 //!   fstest <image> torture <seed> <operations>
-//!   fstest <image> format <exfat|ext4|hfsplus|hfsx> [label]
+//!   fstest <image> format <exfat|ext4|hfsplus|hfsx|ntfs> [label]
 //!   fstest <image> check | repair
 //!
 //! `manifest` prints every file as "path<TAB>size<TAB>crc32" (folders as "path/<TAB>-<TAB>-"),
@@ -965,7 +965,7 @@ fn main() {
             }
         }
         "format" => {
-            // fstest <image> format <exfat|ext4|hfsplus|hfsx> [label]
+            // fstest <image> format <exfat|ext4|hfsplus|hfsx|ntfs> [label]
             let mut dev = img(image);
             let label = a.get(4).map(|s| s.as_str()).unwrap_or("");
             let serial = now() as u32 ^ 0x5A5A_1234;
@@ -974,6 +974,7 @@ fn main() {
                 "hfsplus" => hfsplus::format(&mut dev, label, now, false),
                 "hfsx" => hfsplus::format(&mut dev, label, now, true),
                 "ext4" => ext4::format(&mut dev, label, now() ^ 0x6E78_7434_F00D, now),
+                "ntfs" => ntfs::format(&mut dev, label, (now() << 20) ^ 0x4E54_4653_1234_5678, now, 0),
                 k => Err(format!("fstest can't format {k}")),
             };
             r.unwrap_or_else(|e| die(&e));

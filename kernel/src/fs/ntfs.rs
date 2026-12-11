@@ -2726,3 +2726,609 @@ impl<D: ByteIo> Ntfs<D> {
         self.finish(r)
     }
 }
+
+// ---------------------------------------------------------------- formatting
+
+/// The up-case table NTFS volumes get (Windows Vista and 7's, as mkntfs writes it): exFAT's
+/// recommended table with these differences.
+const UPCASE_PATCH: [(u16, u16); 109] = [
+    (0x023A, 0x023A), (0x023E, 0x023E), (0x0250, 0x2C6F), (0x0251, 0x2C6D), (0x0271, 0x2C6E), (0x0371, 0x0370),
+    (0x0373, 0x0372), (0x0377, 0x0376), (0x03C2, 0x03C2), (0x03D7, 0x03CF), (0x0515, 0x0514), (0x0517, 0x0516),
+    (0x0519, 0x0518), (0x051B, 0x051A), (0x051D, 0x051C), (0x051F, 0x051E), (0x0521, 0x0520), (0x0523, 0x0522),
+    (0x1D79, 0xA77D), (0x1EFB, 0x1EFA), (0x1EFD, 0x1EFC), (0x1EFF, 0x1EFE), (0x1FC3, 0x1FCC), (0x1FCC, 0x1FCC),
+    (0x1FF3, 0x1FFC), (0x1FFC, 0x1FFC), (0x2C65, 0x023A), (0x2C66, 0x023E), (0x2C73, 0x2C72), (0xA641, 0xA640),
+    (0xA643, 0xA642), (0xA645, 0xA644), (0xA647, 0xA646), (0xA649, 0xA648), (0xA64B, 0xA64A), (0xA64D, 0xA64C),
+    (0xA64F, 0xA64E), (0xA651, 0xA650), (0xA653, 0xA652), (0xA655, 0xA654), (0xA657, 0xA656), (0xA659, 0xA658),
+    (0xA65B, 0xA65A), (0xA65D, 0xA65C), (0xA65F, 0xA65E), (0xA663, 0xA662), (0xA665, 0xA664), (0xA667, 0xA666),
+    (0xA669, 0xA668), (0xA66B, 0xA66A), (0xA66D, 0xA66C), (0xA681, 0xA680), (0xA683, 0xA682), (0xA685, 0xA684),
+    (0xA687, 0xA686), (0xA689, 0xA688), (0xA68B, 0xA68A), (0xA68D, 0xA68C), (0xA68F, 0xA68E), (0xA691, 0xA690),
+    (0xA693, 0xA692), (0xA695, 0xA694), (0xA697, 0xA696), (0xA723, 0xA722), (0xA725, 0xA724), (0xA727, 0xA726),
+    (0xA729, 0xA728), (0xA72B, 0xA72A), (0xA72D, 0xA72C), (0xA72F, 0xA72E), (0xA733, 0xA732), (0xA735, 0xA734),
+    (0xA737, 0xA736), (0xA739, 0xA738), (0xA73B, 0xA73A), (0xA73D, 0xA73C), (0xA73F, 0xA73E), (0xA741, 0xA740),
+    (0xA743, 0xA742), (0xA745, 0xA744), (0xA747, 0xA746), (0xA749, 0xA748), (0xA74B, 0xA74A), (0xA74D, 0xA74C),
+    (0xA74F, 0xA74E), (0xA751, 0xA750), (0xA753, 0xA752), (0xA755, 0xA754), (0xA757, 0xA756), (0xA759, 0xA758),
+    (0xA75B, 0xA75A), (0xA75D, 0xA75C), (0xA75F, 0xA75E), (0xA761, 0xA760), (0xA763, 0xA762), (0xA765, 0xA764),
+    (0xA767, 0xA766), (0xA769, 0xA768), (0xA76B, 0xA76A), (0xA76D, 0xA76C), (0xA76F, 0xA76E), (0xA77A, 0xA779),
+    (0xA77C, 0xA77B), (0xA77F, 0xA77E), (0xA781, 0xA780), (0xA783, 0xA782), (0xA785, 0xA784), (0xA787, 0xA786),
+    (0xA78C, 0xA78B),
+];
+/// $AttrDef: the attribute types of NTFS 3.1 (name, type, flags, smallest and largest size).
+const ATTR_DEFS: [(&str, u32, u32, i64, i64); 15] = [
+    ("$STANDARD_INFORMATION", 0x10, 0x40, 48, 72),
+    ("$ATTRIBUTE_LIST", 0x20, 0x80, 0, -1),
+    ("$FILE_NAME", 0x30, 0x42, 68, 578),
+    ("$OBJECT_ID", 0x40, 0x40, 0, 256),
+    ("$SECURITY_DESCRIPTOR", 0x50, 0x80, 0, -1),
+    ("$VOLUME_NAME", 0x60, 0x40, 2, 256),
+    ("$VOLUME_INFORMATION", 0x70, 0x40, 12, 12),
+    ("$DATA", 0x80, 0x00, 0, -1),
+    ("$INDEX_ROOT", 0x90, 0x40, 0, -1),
+    ("$INDEX_ALLOCATION", 0xA0, 0x80, 0, -1),
+    ("$BITMAP", 0xB0, 0x80, 0, -1),
+    ("$REPARSE_POINT", 0xC0, 0x80, 0, 16384),
+    ("$EA_INFORMATION", 0xD0, 0x40, 8, 8),
+    ("$EA", 0xE0, 0x00, 0, 65536),
+    ("$LOGGED_UTILITY_STREAM", 0x100, 0x80, 0, 65536),
+];
+
+/// Well-known SIDs (all S-1-5-...): Local System, Administrators, Users, Authenticated Users.
+const SID_SYSTEM: &[u32] = &[18];
+const SID_ADMINS: &[u32] = &[32, 544];
+const SID_USERS: &[u32] = &[32, 545];
+const SID_AUTH_USERS: &[u32] = &[11];
+
+/// Access masks: read, and read/write (with delete and the attributes).
+const ACCESS_READ: u32 = 0x0012_0089;
+const ACCESS_RW: u32 = 0x0012_019F;
+
+fn sid(subs: &[u32]) -> Vec<u8> {
+    let mut s = vec![1, subs.len() as u8, 0, 0, 0, 0, 0, 5];
+    for v in subs {
+        s.extend_from_slice(&v.to_le_bytes());
+    }
+    s
+}
+
+/// A self-relative security descriptor: a DACL of "allow" entries (inherit flags, access mask,
+/// who), then the owner and group.
+fn security_descriptor(owner: &[u32], group: &[u32], aces: &[(u8, u32, &[u32])]) -> Vec<u8> {
+    let mut acl = vec![2u8, 0, 0, 0, 0, 0, 0, 0];
+    for (flags, mask, who) in aces {
+        let s = sid(who);
+        let mut ace = vec![0u8, *flags, 0, 0];
+        put16(&mut ace, 2, (8 + s.len()) as u16);
+        ace.extend_from_slice(&mask.to_le_bytes());
+        ace.extend(s);
+        acl.extend(ace);
+    }
+    let n = acl.len();
+    put16(&mut acl, 2, n as u16);
+    put16(&mut acl, 4, aces.len() as u16);
+    let (o, g) = (sid(owner), sid(group));
+    let mut sd = vec![0u8; 20];
+    sd[0] = 1;
+    put16(&mut sd, 2, 0x8004); // self-relative, DACL present
+    put32(&mut sd, 4, (20 + acl.len()) as u32);
+    put32(&mut sd, 8, (20 + acl.len() + o.len()) as u32);
+    put32(&mut sd, 16, 20);
+    sd.extend(acl);
+    sd.extend(o);
+    sd.extend(g);
+    sd
+}
+
+/// The hash $Secure indexes descriptors by.
+fn sd_hash(sd: &[u8]) -> u32 {
+    sd.chunks_exact(4).fold(0u32, |h, w| h.rotate_left(3).wrapping_add(u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+}
+
+/// CRC-64 of the up-case table, for $UpCase:$Info.
+fn crc64(d: &[u8]) -> u64 {
+    let mut c = !0u64;
+    for &b in d {
+        c ^= b as u64;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0x9A6C_9329_AC4B_C9B5 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// Fixups for a multi-sector record (sequence number `usn`).
+fn fixup(b: &mut [u8], usn: u16) {
+    let (uo, uc) = (le16(b, 4) as usize, le16(b, 6) as usize);
+    put16(b, uo, usn);
+    for i in 1..uc {
+        let end = i * 512 - 2;
+        let v = le16(b, end);
+        put16(b, uo + i * 2, v);
+        put16(b, end, usn);
+    }
+}
+
+/// A view index entry ($Secure, $Quota): key, data, padded to 8 bytes (with `pad` first).
+fn view_entry(key: &[u8], data: &[u8], pad: &[u8]) -> Vec<u8> {
+    let len = align8(0x10 + key.len() + data.len());
+    let mut e = vec![0u8; len];
+    put16(&mut e, 0, (0x10 + key.len()) as u16);
+    put16(&mut e, 2, data.len() as u16);
+    put16(&mut e, 8, len as u16);
+    put16(&mut e, 0x0A, key.len() as u16);
+    e[0x10..0x10 + key.len()].copy_from_slice(key);
+    e[0x10 + key.len()..0x10 + key.len() + data.len()].copy_from_slice(data);
+    let at = 0x10 + key.len() + data.len();
+    let n = pad.len().min(len - at);
+    e[at..at + n].copy_from_slice(&pad[..n]);
+    e
+}
+
+/// The end entry of an index node.
+fn end_entry() -> Vec<u8> {
+    let mut e = vec![0u8; 0x10];
+    put16(&mut e, 8, 0x10);
+    put16(&mut e, 0x0C, 2);
+    e
+}
+
+/// An $INDEX_ROOT value: what's indexed, how it sorts, the block size, then the entries.
+fn index_root(ty: u32, collation: u32, ib: u64, cs: u64, entries: &[u8], large: bool) -> Vec<u8> {
+    let mut v = vec![0u8; 0x20];
+    put32(&mut v, 0, ty);
+    put32(&mut v, 4, collation);
+    put32(&mut v, 8, ib as u32);
+    v[12] = if ib >= cs { (ib / cs) as u8 } else { (ib / 512) as u8 };
+    put32(&mut v, 0x10, 0x10);
+    put32(&mut v, 0x14, (0x10 + entries.len()) as u32);
+    put32(&mut v, 0x18, (0x10 + entries.len()) as u32);
+    v[0x1C] = large as u8;
+    v.extend_from_slice(entries);
+    v
+}
+
+/// An MFT record: header, attributes (each with its id set), the end marker, fixups.
+fn record_bytes(rs: u64, num: u64, seq: u16, flags: u16, links: u16, next_id: u16, attrs: &[Attr]) -> Result<Vec<u8>, String> {
+    let mut b = vec![0u8; rs as usize];
+    let uc = (rs / 512) as usize + 1;
+    let first = align8(0x30 + uc * 2);
+    b[0..4].copy_from_slice(b"FILE");
+    put16(&mut b, 4, 0x30);
+    put16(&mut b, 6, uc as u16);
+    put16(&mut b, 0x10, seq);
+    put16(&mut b, 0x12, links);
+    put16(&mut b, 0x14, first as u16);
+    put16(&mut b, 0x16, flags);
+    put32(&mut b, 0x1C, rs as u32);
+    put16(&mut b, 0x28, next_id);
+    put32(&mut b, 0x2C, num as u32);
+    let mut p = first;
+    for a in attrs {
+        if p + a.raw.len() + 8 > b.len() {
+            return Err(format!("internal error: MFT record {num} overflows"));
+        }
+        b[p..p + a.raw.len()].copy_from_slice(&a.raw);
+        p += a.raw.len();
+    }
+    put32(&mut b, p, AT_END);
+    put32(&mut b, 0x18, (p + 8) as u32);
+    fixup(&mut b, 1);
+    Ok(b)
+}
+
+/// Make an empty NTFS 3.1 volume filling the device, laid out as mkntfs (and so Windows) lays
+/// one out: 1 KiB MFT records, 4 KiB index blocks, 4 KiB clusters up to 16 TiB (larger beyond),
+/// the 27 system files, $MFTMirr and $LogFile in the middle of the volume, a backup boot sector in
+/// the last sector. `hidden` is the partition's first sector on its disk (for the boot sector).
+pub fn format<D: ByteIo>(dev: &mut D, label: &str, serial: u64, now: Now, hidden: u32) -> Result<(), String> {
+    let bps = 512u64;
+    let sectors = dev.size() / bps;
+    if sectors < 16384 {
+        return Err("too small for NTFS (8 MiB at least)".into());
+    }
+    let size = sectors * bps;
+    if size > 256 << 40 {
+        return Err("too large for NTFS (256 TiB at most)".into());
+    }
+    let num_sectors = sectors - 1; // the last one keeps the backup boot sector
+    let cs: u64 = match size {
+        s if s <= 16 << 40 => 4096,
+        s if s <= 32 << 40 => 8192,
+        s if s <= 64 << 40 => 16384,
+        s if s <= 128 << 40 => 32768,
+        _ => 65536,
+    };
+    let (rs, ib) = (1024u64, 4096u64);
+    let clusters = num_sectors * bps / cs;
+    let bitmap_bytes = clusters.div_ceil(8).next_multiple_of(8);
+    let t = filetime(now());
+
+    // where everything goes
+    let boot_clusters = 8192u64.div_ceil(cs);
+    let mftbmp_lcn = boot_clusters;
+    let mft_lcn = (mftbmp_lcn + 1).max(16384u64.div_ceil(cs));
+    let mft_records = 27u64.max(cs / rs);
+    let mft_bytes = mft_records * rs;
+    let mft_clusters = mft_bytes.div_ceil(cs);
+    let mftbmp_bytes = mft_records.div_ceil(8).next_multiple_of(8);
+    let zone_end = mft_lcn + clusters / 8;
+    let mirr_lcn = (num_sectors * bps / 2) / cs;
+    let mirr_clusters = (4 * rs).div_ceil(cs);
+    let log_lcn = mirr_lcn + mirr_clusters;
+    let vol_bytes = clusters * cs;
+    let mut log_size: u64 = if vol_bytes < 2 << 20 {
+        256 << 10
+    } else if vol_bytes < 4_000_000 {
+        512 << 10
+    } else if vol_bytes <= 200 << 20 {
+        2 << 20
+    } else if vol_bytes >= 12 << 30 {
+        64 << 20
+    } else {
+        (vol_bytes / 200) & !(cs - 1)
+    };
+    while log_lcn + log_size / cs >= clusters {
+        log_size >>= 1;
+    }
+    let log_size = log_size.next_multiple_of(cs);
+    if log_size < 256 << 10 {
+        return Err("too small for NTFS".into());
+    }
+    let log_clusters = log_size / cs;
+    // the rest one after another past the MFT zone, in the order mkntfs makes them
+    let mut next = zone_end;
+    let mut take = |n: u64| {
+        let at = next;
+        next += n;
+        (at, n)
+    };
+    let idx = take(ib.div_ceil(cs));
+    let attrdef = take(2560u64.div_ceil(cs));
+    let bitmap = take(bitmap_bytes.div_ceil(cs));
+    let sds_size = 0x40000u64 + 0xFC;
+    let sds = take(sds_size.div_ceil(cs));
+    let upcase = take(131072u64.div_ceil(cs));
+    if next > mirr_lcn || log_lcn + log_clusters > clusters {
+        return Err("too small for NTFS".into());
+    }
+
+    // contents
+    let read_sd = security_descriptor(SID_SYSTEM, SID_ADMINS, &[(0, ACCESS_READ, SID_SYSTEM), (0, ACCESS_READ, SID_ADMINS)]);
+    let rw_sd = security_descriptor(SID_SYSTEM, SID_ADMINS, &[(0, ACCESS_RW, SID_SYSTEM), (0, ACCESS_RW, SID_ADMINS)]);
+    // the root: full control for Administrators and SYSTEM, change for signed-in users, read for
+    // Users; each also inherited by what's made inside (flags 0x0B: objects, folders, inherit-only)
+    let root_sd = security_descriptor(
+        SID_SYSTEM,
+        SID_SYSTEM,
+        &[
+            (0x00, 0x001F_01FF, SID_ADMINS),
+            (0x0B, 0x1000_0000, SID_ADMINS),
+            (0x00, 0x001F_01FF, SID_SYSTEM),
+            (0x0B, 0x1000_0000, SID_SYSTEM),
+            (0x00, 0x0013_01BF, SID_AUTH_USERS),
+            (0x0B, 0xE001_0000, SID_AUTH_USERS),
+            (0x00, 0x0012_00A9, SID_USERS),
+            (0x0B, 0xA000_0000, SID_USERS),
+        ],
+    );
+    // $Secure: the descriptors files refer to by number (0x100: read-only, 0x101: read/write)
+    let mut sds_data = vec![0u8; sds_size as usize];
+    let mut sec_entries: Vec<(u32, u32, u64, u32)> = Vec::new(); // (hash, id, offset, length)
+    let mut at = 0usize;
+    for (id, mask) in [(0x100u32, ACCESS_READ), (0x101, ACCESS_RW)] {
+        let sd = security_descriptor(SID_ADMINS, SID_ADMINS, &[(0, mask, SID_SYSTEM), (0, mask, SID_ADMINS)]);
+        let h = sd_hash(&sd);
+        let len = 20 + sd.len();
+        put32(&mut sds_data, at, h);
+        put32(&mut sds_data, at + 4, id);
+        put64(&mut sds_data, at + 8, at as u64);
+        put32(&mut sds_data, at + 16, len as u32);
+        sds_data[at + 20..at + len].copy_from_slice(&sd);
+        sec_entries.push((h, id, at as u64, len as u32));
+        at = (at + len).next_multiple_of(16);
+    }
+    let first_part = sds_data[..0xFC].to_vec();
+    sds_data[0x40000..0x40000 + 0xFC].copy_from_slice(&first_part);
+    let sdh_entries = {
+        let mut v: Vec<&(u32, u32, u64, u32)> = sec_entries.iter().collect();
+        v.sort_by_key(|e| (e.0, e.1));
+        let mut b = Vec::new();
+        for e in v {
+            let mut key = Vec::new();
+            key.extend_from_slice(&e.0.to_le_bytes());
+            key.extend_from_slice(&e.1.to_le_bytes());
+            let mut data = key.clone();
+            data.extend_from_slice(&e.2.to_le_bytes());
+            data.extend_from_slice(&e.3.to_le_bytes());
+            b.extend(view_entry(&key, &data, &[0x49, 0, 0x49, 0]));
+        }
+        b.extend(end_entry());
+        b
+    };
+    let sii_entries = {
+        let mut b = Vec::new();
+        for e in &sec_entries {
+            let mut data = Vec::new();
+            data.extend_from_slice(&e.0.to_le_bytes());
+            data.extend_from_slice(&e.1.to_le_bytes());
+            data.extend_from_slice(&e.2.to_le_bytes());
+            data.extend_from_slice(&e.3.to_le_bytes());
+            b.extend(view_entry(&e.1.to_le_bytes(), &data, &[]));
+        }
+        b.extend(end_entry());
+        b
+    };
+    // $Quota: default limits (none) for owner 1 and the Administrators (owner 0x100)
+    let quota = |sid_bytes: &[u8]| {
+        let mut q = vec![0u8; 48];
+        put32(&mut q, 0, 2);
+        put32(&mut q, 4, 1);
+        put64(&mut q, 16, t);
+        put64(&mut q, 24, u64::MAX);
+        put64(&mut q, 32, u64::MAX);
+        q.extend_from_slice(sid_bytes);
+        q
+    };
+    let q_entries = [view_entry(&1u32.to_le_bytes(), &quota(&[]), &[]), view_entry(&0x100u32.to_le_bytes(), &quota(&sid(SID_ADMINS)), &[]), end_entry()].concat();
+    let o_entries = [view_entry(&sid(SID_ADMINS), &0x100u32.to_le_bytes(), &[]), end_entry()].concat();
+    let mut upcase_table = super::exfat::recommended_upcase();
+    for (c, u) in UPCASE_PATCH {
+        upcase_table[c as usize] = u;
+    }
+    let up_bytes: Vec<u8> = upcase_table.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let mut up_info = vec![0u8; 32];
+    put32(&mut up_info, 0, 32);
+    put64(&mut up_info, 8, crc64(&up_bytes));
+    let mut attrdef_bytes = vec![0u8; 2560];
+    for (k, (name, ty, flags, min, max)) in ATTR_DEFS.iter().enumerate() {
+        let e = &mut attrdef_bytes[k * 160..k * 160 + 160];
+        for (i, u) in name.encode_utf16().enumerate() {
+            put16(e, i * 2, u);
+        }
+        put32(e, 128, *ty);
+        put32(e, 140, *flags);
+        put64(e, 144, *min as u64);
+        put64(e, 152, *max as u64);
+    }
+
+    // attributes
+    let si = |attrs: u32, sec: u32| {
+        let mut v = vec![0u8; if sec != 0 { 72 } else { 48 }];
+        for o in [0, 8, 16, 24] {
+            put64(&mut v, o, t);
+        }
+        put32(&mut v, 0x20, attrs);
+        if sec != 0 {
+            put32(&mut v, 0x34, sec);
+        }
+        Attr::resident(AT_STANDARD_INFORMATION, &[], &v, 0, false)
+    };
+    let fname = |parent: u64, name: &str, alloc: u64, size: u64, flags: u32| {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut v = vec![0u8; 0x42 + units.len() * 2];
+        put64(&mut v, 0, parent);
+        for o in [8, 0x10, 0x18, 0x20] {
+            put64(&mut v, o, t);
+        }
+        put64(&mut v, 0x28, alloc);
+        put64(&mut v, 0x30, size);
+        put32(&mut v, 0x38, flags);
+        v[0x40] = units.len() as u8;
+        v[0x41] = 3; // a Win32 name that is also a valid DOS name
+        for (i, &c) in units.iter().enumerate() {
+            put16(&mut v, 0x42 + i * 2, c);
+        }
+        v
+    };
+    let with_id = |mut a: Attr, id: u16| {
+        put16(&mut a.raw, 0x0E, id);
+        a
+    };
+    let res = |ty: u32, name: &[u16], value: &[u8], id: u16| Attr::resident(ty, name, value, id, ty == AT_FILE_NAME);
+    let nonres = |ty: u32, name: &[u16], place: (u64, u64), size: u64, init: u64, id: u16| Attr::nonresident(ty, name, &[Run { vcn: 0, len: place.1, lcn: Some(place.0) }], place.1 * cs, size, init, id);
+    let root_ref = 5u64 | 5 << 48;
+    let extend_ref = 11u64 | 11 << 48;
+    const HS: u32 = 0x06; // hidden, system
+    let name = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+
+    // the system files' names, as their records and the folders listing them have them
+    let fn_mft = fname(root_ref, "$MFT", mft_clusters * cs, mft_bytes, HS);
+    let fn_mirr = fname(root_ref, "$MFTMirr", mirr_clusters * cs, mirr_clusters * cs, HS);
+    let fn_log = fname(root_ref, "$LogFile", log_size, log_size, HS);
+    let fn_vol = fname(root_ref, "$Volume", 0, 0, HS);
+    let fn_attrdef = fname(root_ref, "$AttrDef", attrdef.1 * cs, 2560, HS);
+    let fn_root = fname(root_ref, ".", 0, 0, HS | 0x1000_0000);
+    let fn_bitmap = fname(root_ref, "$Bitmap", bitmap.1 * cs, bitmap_bytes, HS);
+    let fn_boot = fname(root_ref, "$Boot", boot_clusters * cs, 8192, HS);
+    let fn_bad = fname(root_ref, "$BadClus", 0, 0, HS);
+    let fn_secure = fname(root_ref, "$Secure", 0, 0, HS | 0x2000_0000);
+    let fn_upcase = fname(root_ref, "$UpCase", upcase.1 * cs, 131072, HS);
+    let fn_extend = fname(root_ref, "$Extend", 0, 0, HS | 0x1000_0000);
+    let fn_quota = fname(extend_ref, "$Quota", 0, 0, 0x2000_0026);
+    let fn_objid = fname(extend_ref, "$ObjId", 0, 0, 0x2000_0026);
+    let fn_reparse = fname(extend_ref, "$Reparse", 0, 0, 0x2000_0026);
+
+    // the root folder lists the system files (and itself), in up-case order
+    let root_listing = {
+        let mut v = vec![
+            (0u64 | 1 << 48, fn_mft.clone()),
+            (1 | 1 << 48, fn_mirr.clone()),
+            (2 | 2 << 48, fn_log.clone()),
+            (3 | 3 << 48, fn_vol.clone()),
+            (4 | 4 << 48, fn_attrdef.clone()),
+            (root_ref, fn_root.clone()),
+            (6 | 6 << 48, fn_bitmap.clone()),
+            (7 | 7 << 48, fn_boot.clone()),
+            (8 | 8 << 48, fn_bad.clone()),
+            (9 | 9 << 48, fn_secure.clone()),
+            (10 | 10 << 48, fn_upcase.clone()),
+            (extend_ref, fn_extend.clone()),
+        ];
+        let up = |k: &Vec<u8>| key_name(k).iter().map(|&c| upcase_table[c as usize]).collect::<Vec<u16>>();
+        v.sort_by_key(|(_, k)| up(k));
+        v.into_iter().map(|(mref, key)| IEntry { mref, key, sub: None }).collect::<Vec<_>>()
+    };
+    let extend_listing = vec![
+        IEntry { mref: 25 | 1 << 48, key: fn_objid.clone(), sub: None },
+        IEntry { mref: 24 | 1 << 48, key: fn_quota.clone(), sub: None },
+        IEntry { mref: 26 | 1 << 48, key: fn_reparse.clone(), sub: None },
+    ];
+    let mut index_block = vec![0u8; ib as usize];
+    {
+        let uc = (ib / 512) as usize + 1;
+        let eo = align8(0x28 + uc * 2);
+        let ents = ser_entries(&root_listing, None);
+        index_block[0..4].copy_from_slice(b"INDX");
+        put16(&mut index_block, 4, 0x28);
+        put16(&mut index_block, 6, uc as u16);
+        put32(&mut index_block, 0x18, (eo - 0x18) as u32);
+        put32(&mut index_block, 0x1C, (eo - 0x18 + ents.len()) as u32);
+        put32(&mut index_block, 0x20, (ib - 0x18) as u32);
+        index_block[eo..eo + ents.len()].copy_from_slice(&ents);
+        fixup(&mut index_block, 1);
+    }
+
+    let i30 = name("$I30");
+    let mut mft = vec![0u8; (mft_clusters * cs) as usize];
+    let mut put_rec = |num: u64, b: Vec<u8>| {
+        let o = (num * rs) as usize;
+        mft[o..o + rs as usize].copy_from_slice(&b);
+    };
+    put_rec(0, record_bytes(rs, 0, 1, 1, 1, 4, &[si(HS, 0x100), res(AT_FILE_NAME, &[], &fn_mft, 2), nonres(AT_DATA, &[], (mft_lcn, mft_clusters), mft_bytes, mft_bytes, 1), nonres(AT_BITMAP, &[], (mftbmp_lcn, 1), mftbmp_bytes, mftbmp_bytes, 3)])?);
+    put_rec(1, record_bytes(rs, 1, 1, 1, 1, 3, &[si(HS, 0x100), res(AT_FILE_NAME, &[], &fn_mirr, 2), nonres(AT_DATA, &[], (mirr_lcn, mirr_clusters), mirr_clusters * cs, mirr_clusters * cs, 1)])?);
+    put_rec(2, record_bytes(rs, 2, 2, 1, 1, 3, &[si(HS, 0x100), res(AT_FILE_NAME, &[], &fn_log, 2), nonres(AT_DATA, &[], (log_lcn, log_clusters), log_size, log_size, 1)])?);
+    let label_units: Vec<u16> = label.encode_utf16().take(32).collect();
+    let label_bytes: Vec<u8> = label_units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let mut vinfo = vec![0u8; 12];
+    vinfo[8] = 3;
+    vinfo[9] = 1;
+    put_rec(3, record_bytes(rs, 3, 3, 1, 1, 6, &[si(HS, 0), res(AT_FILE_NAME, &[], &fn_vol, 1), res(AT_SECURITY_DESCRIPTOR, &[], &rw_sd, 2), res(AT_VOLUME_NAME, &[], &label_bytes, 4), res(AT_VOLUME_INFORMATION, &[], &vinfo, 5), res(AT_DATA, &[], &[], 3)])?);
+    put_rec(4, record_bytes(rs, 4, 4, 1, 1, 4, &[si(HS, 0), res(AT_FILE_NAME, &[], &fn_attrdef, 2), res(AT_SECURITY_DESCRIPTOR, &[], &read_sd, 3), nonres(AT_DATA, &[], attrdef, 2560, 2560, 1)])?);
+    let mut idx_bitmap = vec![0u8; 8];
+    idx_bitmap[0] = 1;
+    let root_ir = index_root(AT_FILE_NAME, 1, ib, cs, &ser_entries(&[], Some(0)), true);
+    put_rec(
+        5,
+        record_bytes(rs, 5, 5, MFT_RECORD_IN_USE | MFT_RECORD_IS_DIR, 1, 6, &[
+            with_id(si(HS | 0x20, 0), 0),
+            res(AT_FILE_NAME, &[], &fn_root, 1),
+            res(AT_SECURITY_DESCRIPTOR, &[], &root_sd, 2),
+            res(AT_INDEX_ROOT, &i30, &root_ir, 3),
+            nonres(AT_INDEX_ALLOCATION, &i30, idx, ib, ib, 5),
+            res(AT_BITMAP, &i30, &idx_bitmap, 4),
+        ])?,
+    );
+    put_rec(6, record_bytes(rs, 6, 6, 1, 1, 3, &[si(HS, 0x100), res(AT_FILE_NAME, &[], &fn_bitmap, 2), nonres(AT_DATA, &[], bitmap, bitmap_bytes, bitmap_bytes, 1)])?);
+    put_rec(7, record_bytes(rs, 7, 7, 1, 1, 4, &[si(HS, 0), res(AT_FILE_NAME, &[], &fn_boot, 2), res(AT_SECURITY_DESCRIPTOR, &[], &read_sd, 3), nonres(AT_DATA, &[], (0, boot_clusters), 8192, 8192, 1)])?);
+    let bad = Attr::nonresident(AT_DATA, &name("$Bad"), &[Run { vcn: 0, len: clusters, lcn: None }], clusters * cs, clusters * cs, 0, 1);
+    put_rec(8, record_bytes(rs, 8, 8, 1, 1, 4, &[si(HS, 0x100), res(AT_FILE_NAME, &[], &fn_bad, 3), res(AT_DATA, &[], &[], 2), bad])?);
+    put_rec(
+        9,
+        record_bytes(rs, 9, 9, MFT_RECORD_IN_USE | 0x8, 1, 5, &[
+            si(HS | 0x2000_0000, 0x101),
+            res(AT_FILE_NAME, &[], &fn_secure, 1),
+            nonres(AT_DATA, &name("$SDS"), sds, sds_size, sds_size, 2),
+            res(AT_INDEX_ROOT, &name("$SDH"), &index_root(0, 0x12, ib, cs, &sdh_entries, false), 3),
+            res(AT_INDEX_ROOT, &name("$SII"), &index_root(0, 0x10, ib, cs, &sii_entries, false), 4),
+        ])?,
+    );
+    put_rec(10, record_bytes(rs, 10, 10, 1, 1, 4, &[si(HS, 0x100), res(AT_FILE_NAME, &[], &fn_upcase, 3), nonres(AT_DATA, &[], upcase, 131072, 131072, 1), res(AT_DATA, &name("$Info"), &up_info, 2)])?);
+    put_rec(
+        11,
+        record_bytes(rs, 11, 11, MFT_RECORD_IN_USE | MFT_RECORD_IS_DIR, 1, 3, &[
+            si(HS, 0x101),
+            res(AT_FILE_NAME, &[], &fn_extend, 1),
+            res(AT_INDEX_ROOT, &i30, &index_root(AT_FILE_NAME, 1, ib, cs, &ser_entries(&extend_listing, None), false), 2),
+        ])?,
+    );
+    for n in 12..16u64 {
+        put_rec(n, record_bytes(rs, n, n as u16, 1, 0, 3, &[si(HS, 0), res(AT_SECURITY_DESCRIPTOR, &[], &rw_sd, 2), res(AT_DATA, &[], &[], 1)])?);
+    }
+    for n in 16..24u64 {
+        put_rec(n, record_bytes(rs, n, n as u16, 0, 0, 1, &[si(HS, 0)])?);
+    }
+    const VIEW: u16 = MFT_RECORD_IN_USE | 0x4 | 0x8;
+    put_rec(
+        24,
+        record_bytes(rs, 24, 1, VIEW, 1, 4, &[
+            si(0x2000_0026, 0x101),
+            res(AT_FILE_NAME, &[], &fn_quota, 1),
+            res(AT_INDEX_ROOT, &name("$O"), &index_root(0, 0x11, ib, cs, &o_entries, false), 3),
+            res(AT_INDEX_ROOT, &name("$Q"), &index_root(0, 0x10, ib, cs, &q_entries, false), 2),
+        ])?,
+    );
+    put_rec(25, record_bytes(rs, 25, 1, VIEW, 1, 3, &[si(0x2000_0026, 0x101), res(AT_FILE_NAME, &[], &fn_objid, 1), res(AT_INDEX_ROOT, &name("$O"), &index_root(0, 0x13, ib, cs, &end_entry(), false), 2)])?);
+    put_rec(26, record_bytes(rs, 26, 1, VIEW, 1, 3, &[si(0x2000_0026, 0x101), res(AT_FILE_NAME, &[], &fn_reparse, 1), res(AT_INDEX_ROOT, &name("$R"), &index_root(0, 0x13, ib, cs, &end_entry(), false), 2)])?);
+    for n in 27..mft_records {
+        put_rec(n, record_bytes(rs, n, n as u16, 0, 0, 0, &[])?);
+    }
+
+    // the cluster bitmap: everything above, and the bits past the end of the volume
+    let mut bits = vec![0u8; (bitmap.1 * cs) as usize];
+    let mut mark = |(lcn, n): (u64, u64)| {
+        for c in lcn..lcn + n {
+            bits[(c / 8) as usize] |= 1 << (c % 8);
+        }
+    };
+    mark((0, boot_clusters));
+    mark((mftbmp_lcn, 1));
+    mark((mft_lcn, mft_clusters));
+    mark((mirr_lcn, mirr_clusters));
+    mark((log_lcn, log_clusters));
+    for p in [idx, attrdef, bitmap, sds, upcase] {
+        mark(p);
+    }
+    mark((clusters, bitmap_bytes * 8 - clusters));
+    let mut mft_bits = vec![0u8; cs as usize];
+    for n in (0..16).chain(24..27) {
+        mft_bits[n / 8] |= 1 << (n % 8);
+    }
+
+    // the boot sector: "NTFS", the geometry, and a few instructions that say it isn't bootable
+    let mut boot = vec![0u8; (boot_clusters * cs) as usize];
+    boot[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
+    boot[3..11].copy_from_slice(b"NTFS    ");
+    put16(&mut boot, 0x0B, bps as u16);
+    boot[0x0D] = if cs / bps <= 128 { (cs / bps) as u8 } else { (256 - (cs / bps).trailing_zeros()) as u8 };
+    boot[0x15] = 0xF8;
+    put16(&mut boot, 0x18, 63);
+    put16(&mut boot, 0x1A, 255);
+    put32(&mut boot, 0x1C, hidden);
+    boot[0x24] = 0x80;
+    boot[0x26] = 0x80;
+    put64(&mut boot, 0x28, num_sectors);
+    put64(&mut boot, 0x30, mft_lcn);
+    put64(&mut boot, 0x38, mirr_lcn);
+    boot[0x40] = (256 - 10) as u8; // 2^10-byte records
+    boot[0x44] = if ib >= cs { (ib / cs) as u8 } else { (256 - ib.trailing_zeros()) as u8 };
+    put64(&mut boot, 0x48, serial);
+    // xor ax,ax; mov ds,ax; xor bx,bx; mov si,msg; next: lodsb; test al,al; jz hang;
+    // mov ah,0Eh; int 10h; jmp next; hang: hlt; jmp hang
+    let code = [0x31, 0xC0, 0x8E, 0xD8, 0x31, 0xDB, 0xBE, 0x6B, 0x7C, 0xAC, 0x84, 0xC0, 0x74, 0x06, 0xB4, 0x0E, 0xCD, 0x10, 0xEB, 0xF5, 0xF4, 0xEB, 0xFD];
+    boot[0x54..0x54 + code.len()].copy_from_slice(&code);
+    let msg = b"This disk holds NTFS data and can't start the computer.\r\n\0";
+    boot[0x6B..0x6B + msg.len()].copy_from_slice(msg);
+    boot[510] = 0x55;
+    boot[511] = 0xAA;
+
+    // out it goes: everything but $LogFile is small
+    dev.write_at(0, &boot)?;
+    dev.write_at(mftbmp_lcn * cs, &mft_bits)?;
+    dev.write_at(mft_lcn * cs, &mft)?;
+    dev.write_at(mirr_lcn * cs, &mft[..(mirr_clusters * cs) as usize])?;
+    let ff = vec![0xFFu8; (1 << 20).min(log_size) as usize];
+    let mut done = 0;
+    while done < log_size {
+        let n = (log_size - done).min(ff.len() as u64);
+        dev.write_at(log_lcn * cs + done, &ff[..n as usize])?;
+        done += n;
+    }
+    dev.write_at(idx.0 * cs, &index_block)?;
+    let mut ad = attrdef_bytes;
+    ad.resize((attrdef.1 * cs) as usize, 0);
+    dev.write_at(attrdef.0 * cs, &ad)?;
+    dev.write_at(bitmap.0 * cs, &bits)?;
+    sds_data.resize((sds.1 * cs) as usize, 0);
+    dev.write_at(sds.0 * cs, &sds_data)?;
+    dev.write_at(upcase.0 * cs, &up_bytes)?;
+    dev.write_at((sectors - 1) * bps, &boot[..512])?;
+    dev.flush()
+}

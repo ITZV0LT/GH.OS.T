@@ -194,6 +194,11 @@ fn load_upcase(raw: &[u8]) -> Vec<u16> {
 /// The recommended up-case table of Microsoft's exFAT specification, in its compressed form.
 static UPCASE: &[u8] = include_bytes!("exfat_upcase.bin");
 
+/// That table, expanded (NTFS's format starts from it).
+pub fn recommended_upcase() -> Vec<u16> {
+    load_upcase(UPCASE)
+}
+
 /// The boot region checksum (bytes 106, 107 and 112 of the boot sector don't count).
 fn boot_checksum(sectors: &[u8]) -> u32 {
     let mut c: u32 = 0;
