@@ -3,6 +3,7 @@
 
 use super::apfs::Apfs;
 use super::xfs::Xfs;
+use super::btrfs::Btrfs;
 use super::exfat::ExFat;
 use super::ext4::Ext4;
 use super::fat::FatFs;
@@ -461,6 +462,31 @@ impl Fs for Xfs<PartIo> {
     }
 }
 
+impl Fs for Btrfs<PartIo> {
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn type_name(&self) -> &'static str {
+        "btrfs"
+    }
+    fn list(&mut self, path: &str) -> Result<Vec<DirEntry>, String> {
+        Ok(Btrfs::list(self, path)?.into_iter().map(|e| DirEntry { name: e.name, is_dir: e.is_dir, size: e.size, modified: e.mtime }).collect())
+    }
+    fn stat(&mut self, path: &str) -> Result<DirEntry, String> {
+        let e = Btrfs::stat(self, path)?;
+        Ok(DirEntry { name: name_of(path), is_dir: e.is_dir, size: e.size, modified: e.mtime })
+    }
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        Btrfs::read(self, path)
+    }
+    fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        Btrfs::read_head(self, path, max)
+    }
+    fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        Btrfs::read_at(self, path, off, buf)
+    }
+}
+
 impl Fs for Iso<PartIo> {
     fn label(&self) -> String {
         self.label.clone()
@@ -533,6 +559,8 @@ impl Driver {
         } else if let Ok(x) = Apfs::open(io()) {
             Box::new(x)
         } else if let Ok(x) = Xfs::open(io()) {
+            Box::new(x)
+        } else if let Ok(x) = Btrfs::open(io()) {
             Box::new(x)
         } else if let Ok(x) = Udf::open(io()) {
             // before ISO 9660: discs with both (Windows' ISOs) keep only a note in that part

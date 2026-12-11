@@ -41,6 +41,8 @@ mod bitlocker;
 mod apfs;
 #[path = "../../../kernel/src/fs/xfs.rs"]
 mod xfs;
+#[path = "../../../kernel/src/fs/btrfs.rs"]
+mod btrfs;
 
 use fat::ByteIo;
 use std::collections::BTreeMap;
@@ -433,6 +435,35 @@ impl Fs for xfs::Xfs<Img> {
     }
 }
 
+impl Fs for btrfs::Btrfs<Img> {
+    fn kind(&self) -> String {
+        "btrfs".into()
+    }
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
+        Ok(btrfs::Btrfs::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size, mtime: Some(e.mtime) }).collect())
+    }
+    fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
+        // in pieces, the way the kernel streams big files
+        let size = btrfs::Btrfs::stat(self, p)?.size as usize;
+        let mut out = vec![0u8; size];
+        let mut off = 0;
+        while off < size {
+            let n = btrfs::Btrfs::read_at(self, p, off as u64, &mut out[off..(off + 1_000_003).min(size)])?;
+            if n == 0 {
+                return Err("short read".into());
+            }
+            off += n;
+        }
+        Ok(out)
+    }
+    fn want_write(&mut self) -> Result<(), String> {
+        Err("GH.OS.T reads btrfs but doesn't write it yet".into())
+    }
+}
+
 impl Fs for ext4::Ext4<Img> {
     fn kind(&self) -> String {
         self.version.into()
@@ -555,6 +586,11 @@ fn open(path: &str) -> Box<dyn Fs> {
             return Box::new(x);
         }
         Err(e) if !e.starts_with("not an APFS") => die(&format!("APFS: {e}")),
+        _ => {}
+    }
+    match btrfs::Btrfs::open(img(path)) {
+        Ok(x) => return Box::new(x),
+        Err(e) if !e.starts_with("not a btrfs") => die(&format!("btrfs: {e}")),
         _ => {}
     }
     match xfs::Xfs::open(img(path)) {

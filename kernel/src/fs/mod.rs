@@ -5,6 +5,7 @@
 
 pub mod apfs;
 pub mod bitlocker;
+pub mod btrfs;
 pub mod diskfs;
 pub mod exfat;
 pub mod ext4;

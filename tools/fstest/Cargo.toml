@@ -10,5 +10,6 @@ argon2 = { version = "0.5", default-features = false }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha1 = { version = "0.10", default-features = false }
 sha2 = { version = "0.10", default-features = false }
+ruzstd = { version = "0.9.1", default-features = false }
 
 [workspace]
