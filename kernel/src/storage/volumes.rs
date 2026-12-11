@@ -297,11 +297,11 @@ pub fn unmount(vfs: &mut Vfs, id: &str) -> Result<(), String> {
 
 /// Filesystems GH.OS.T can check (and the ones it can also repair).
 pub fn can_check(fs_type: &str) -> bool {
-    matches!(fs_type, "exFAT" | "NTFS")
+    matches!(fs_type, "exFAT" | "NTFS" | "ext4" | "ext3" | "ext2")
 }
 
 pub fn can_repair(fs_type: &str) -> bool {
-    matches!(fs_type, "exFAT")
+    matches!(fs_type, "exFAT" | "ext4" | "ext3" | "ext2")
 }
 
 /// Check a volume for problems; with `fix`, repair them. A mounted volume is unmounted for a

@@ -354,6 +354,9 @@ impl Fs for ext4::Ext4<Img> {
         ext4::Ext4::rename(self, a, b)
     }
     streams!(ext4::Ext4<Img>);
+    fn check(&mut self, fix: bool) -> Option<Result<fat::Checked, String>> {
+        Some(ext4::Ext4::check(self, fix))
+    }
     fn case_sensitive(&self) -> bool {
         true
     }

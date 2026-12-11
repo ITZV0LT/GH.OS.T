@@ -12,7 +12,7 @@
 // Shared with host tools, which use parts the kernel does not.
 #![allow(dead_code)]
 
-use super::fat::ByteIo;
+use super::fat::{ByteIo, Checked};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -106,6 +106,9 @@ const RO_SPARSE_SUPER: u32 = 0x1;
 const RO_GDT_CSUM: u32 = 0x10;
 const RO_DIR_NLINK: u32 = 0x20;
 const RO_METADATA_CSUM: u32 = 0x400;
+const COMPAT_ORPHAN_FILE: u32 = 0x1000;
+/// The orphan file may list inodes (set while Linux has the volume mounted).
+const RO_ORPHAN_PRESENT: u32 = 0x10000;
 /// incompat features GH.OS.T writes around: filetype, extents, flex_bg, 64bit, meta_bg,
 /// csum_seed, largedir (the rest stay read-only).
 const INCOMPAT_WRITABLE: u32 = 0x2 | 0x10 | 0x40 | 0x80 | 0x200 | 0x2000 | 0x4000;
@@ -128,6 +131,10 @@ const S_IFREG: u16 = 0x8000;
 const S_IFLNK: u16 = 0xA000;
 const MAX_FILE: u64 = 1 << 31;
 const EXT_MAX_LEN: u64 = 32768;
+const JBD2_MAGIC: u32 = 0xC03B_3998;
+/// Journal features GH.OS.T replays: revoke, 64-bit, async commit, checksums v2 and v3 (not fast
+/// commits).
+const JBD2_INCOMPAT_KNOWN: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10;
 
 #[derive(Clone)]
 struct Inode {
@@ -751,6 +758,262 @@ impl<D: ByteIo> Ext4<D> {
             return Err("is a directory".into());
         }
         self.data(&i, max as u64)
+    }
+
+    /// Read the superblock and group descriptors again and forget cached bitmaps (after the
+    /// journal changed blocks under us).
+    fn reload(&mut self) -> Result<(), String> {
+        let mut sb = vec![0u8; 1024];
+        self.dev.read_at(1024, &mut sb)?;
+        if le16(&sb, 56) != 0xEF53 {
+            return Err("the superblock is damaged".into());
+        }
+        self.sb = sb;
+        let per_block = self.bs / self.desc_size;
+        let mut gd = Vec::with_capacity(self.groups as usize);
+        let mut g = 0u32;
+        while g < self.groups {
+            let n = (per_block as u32).min(self.groups - g);
+            let mut buf = vec![0u8; (n as u64 * self.desc_size) as usize];
+            self.dev.read_at(self.gd_offset(g), &mut buf)?;
+            for k in 0..n as usize {
+                gd.push(buf[k * self.desc_size as usize..(k + 1) * self.desc_size as usize].to_vec());
+            }
+            g += n;
+        }
+        self.gd = gd;
+        self.gd_dirty.clear();
+        self.bb.clear();
+        self.ib.clear();
+        self.bitmaps_dirty.clear();
+        self.map_cache = None;
+        self.refusal = self.check_writable();
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ the journal
+
+    /// Block `p` of the journal.
+    fn jblock(&mut self, map: &[u64], p: u32, buf: &mut [u8]) -> Result<(), String> {
+        let b = *map.get(p as usize).ok_or("the journal is damaged (block past its end)")?;
+        self.read_block(b, buf)
+    }
+
+    /// Replay what Linux's journal holds, as Linux does when it mounts a drive it couldn't
+    /// unmount: committed transactions are copied to their places (revoked blocks skipped), then
+    /// the journal is marked empty and the volume no longer needs recovery. With `dry`, only
+    /// counts the transactions waiting.
+    fn replay_journal(&mut self, dry: bool) -> Result<u32, String> {
+        let jino = le32(&self.sb, 224);
+        if jino == 0 {
+            return Err("This volume's journal is on another device, which GH.OS.T can't replay.".into());
+        }
+        let j = self.inode(jino)?;
+        let map = self.block_map(&j)?;
+        let bs = self.bs as usize;
+        let be = |d: &[u8], o: usize| u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
+        let mut jsb = vec![0u8; bs];
+        self.jblock(&map, 0, &mut jsb)?;
+        if be(&jsb, 0) != JBD2_MAGIC || !matches!(be(&jsb, 4), 3 | 4) || be(&jsb, 12) as usize != bs {
+            return Err("Linux's journal on this drive is damaged. Run e2fsck from Linux.".into());
+        }
+        let v2 = be(&jsb, 4) == 4;
+        let (maxlen, first, seq0, start) = (be(&jsb, 16).min(map.len() as u32), be(&jsb, 20), be(&jsb, 24), be(&jsb, 28));
+        let incompat = if v2 { be(&jsb, 40) } else { 0 };
+        if start == 0 {
+            return Ok(0);
+        }
+        if incompat & !JBD2_INCOMPAT_KNOWN != 0 {
+            return Err("Linux's journal on this drive uses fast commits, which GH.OS.T can't replay. Start Linux with the drive once.".into());
+        }
+        if first == 0 || first >= maxlen || start < first || start >= maxlen {
+            return Err("Linux's journal on this drive is damaged. Run e2fsck from Linux.".into());
+        }
+        let b64 = incompat & 0x2 != 0;
+        let (csum2, csum3) = (incompat & 0x8 != 0, incompat & 0x10 != 0);
+        let tag_bytes = if csum3 { 16 } else { 8 + if b64 { 4 } else { 0 } + if csum2 { 2 } else { 0 } };
+        let tail = if csum2 || csum3 { 4 } else { 0 };
+        let next = |p: u32| if p + 1 >= maxlen { first } else { p + 1 };
+        // a is before b, with sequence numbers wrapping
+        let before = |a: u32, b: u32| (a.wrapping_sub(b) as i32) < 0;
+        let mut blk = vec![0u8; bs];
+        let mut data = vec![0u8; bs];
+        let mut end_seq = seq0;
+        let mut revoked: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut replayed = 0u32;
+        // pass 0 finds the last committed transaction, 1 collects revokes, 2 replays
+        for pass in 0..3 {
+            if pass > 0 && (dry || !before(seq0, end_seq)) {
+                break;
+            }
+            let (mut pos, mut seq) = (start, seq0);
+            for _ in 0..maxlen {
+                if pass > 0 && !before(seq, end_seq) {
+                    break;
+                }
+                self.jblock(&map, pos, &mut blk)?;
+                if be(&blk, 0) != JBD2_MAGIC || be(&blk, 8) != seq {
+                    break;
+                }
+                match be(&blk, 4) {
+                    1 => {
+                        // a descriptor: the blocks that follow it, and where they belong
+                        let mut tags: Vec<(u64, u32)> = Vec::new();
+                        let mut off = 12;
+                        while off + tag_bytes <= bs - tail {
+                            let lo = be(&blk, off) as u64;
+                            let flags = if csum3 { be(&blk, off + 4) } else { u16::from_be_bytes([blk[off + 6], blk[off + 7]]) as u32 };
+                            let hi = if b64 { be(&blk, off + 8) as u64 } else { 0 };
+                            tags.push((lo | hi << 32, flags));
+                            off += tag_bytes + if flags & 0x2 == 0 { 16 } else { 0 };
+                            if flags & 0x8 != 0 {
+                                break;
+                            }
+                        }
+                        for (target, flags) in tags {
+                            pos = next(pos);
+                            let skip = revoked.get(&target).is_some_and(|&r| !before(r, seq));
+                            if pass == 2 && !skip && flags & 0x4 == 0 {
+                                self.jblock(&map, pos, &mut data)?;
+                                if flags & 0x1 != 0 {
+                                    // the block began with the journal's magic number, escaped
+                                    data[..4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
+                                }
+                                self.put_block(target, &data)?;
+                            }
+                        }
+                        pos = next(pos);
+                    }
+                    2 => {
+                        seq = seq.wrapping_add(1);
+                        if pass == 0 {
+                            end_seq = seq;
+                            replayed += 1;
+                        }
+                        pos = next(pos);
+                    }
+                    5 => {
+                        if pass == 1 {
+                            let used = (be(&blk, 12) as usize).min(bs - tail);
+                            let w = if b64 { 8 } else { 4 };
+                            let mut off = 16;
+                            while off + w <= used {
+                                let b = if b64 { (be(&blk, off) as u64) << 32 | be(&blk, off + 4) as u64 } else { be(&blk, off) as u64 };
+                                let e = revoked.entry(b).or_insert(seq);
+                                if before(*e, seq) {
+                                    *e = seq;
+                                }
+                                off += w;
+                            }
+                        }
+                        pos = next(pos);
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if dry {
+            return Ok(replayed);
+        }
+        self.dev.flush()?;
+        // the journal is empty now, and the next transaction continues the numbering
+        jsb[28..32].fill(0);
+        jsb[24..28].copy_from_slice(&end_seq.to_be_bytes());
+        if v2 && (csum2 || csum3) {
+            jsb[0xFC..0x100].fill(0);
+            let c = crc32c(!0, &jsb[..1024]);
+            jsb[0xFC..0x100].copy_from_slice(&c.to_be_bytes());
+        }
+        let b0 = map[0];
+        self.put(b0 * self.bs, &jsb[..1024])?;
+        self.dev.flush()?;
+        // the superblock as the journal left it, no longer needing recovery
+        self.reload()?;
+        let incompat = le32(&self.sb, 96);
+        put32(&mut self.sb, 96, incompat & !INCOMPAT_RECOVER);
+        self.put_sb_as_is()?;
+        Ok(replayed)
+    }
+
+    /// Write the superblock as it is in memory (checksum updated), then read everything again.
+    fn put_sb_as_is(&mut self) -> Result<(), String> {
+        if self.csum {
+            let c = crc32c(!0, &self.sb[..0x3FC]);
+            put32(&mut self.sb, 0x3FC, c);
+        }
+        let sb = self.sb.clone();
+        self.put(1024, &sb)?;
+        self.dev.flush()?;
+        self.reload()
+    }
+
+    /// Inodes Linux was still deleting or truncating (files open when it stopped): in the old
+    /// orphan list, or in the orphan file.
+    fn orphans_waiting(&mut self) -> Result<usize, String> {
+        let mut n = (le32(&self.sb, 232) != 0) as usize;
+        if le32(&self.sb, 92) & COMPAT_ORPHAN_FILE != 0 && le32(&self.sb, 100) & RO_ORPHAN_PRESENT != 0 {
+            let ino = le32(&self.sb, 0x280);
+            if ino == 0 {
+                return Err("the orphan file is missing".into());
+            }
+            let f = self.inode(ino)?;
+            let map = self.block_map(&f)?;
+            let mut blk = vec![0u8; self.bs as usize];
+            let per = (self.bs as usize - 8) / 4;
+            for b in map {
+                if b == 0 {
+                    continue;
+                }
+                self.read_block(b, &mut blk)?;
+                n += (0..per).filter(|&i| le32(&blk, i * 4) != 0).count();
+            }
+        }
+        Ok(n)
+    }
+
+    // ------------------------------------------------------------ checking
+
+    /// Look at the journal and at what Linux recorded about the volume; with `fix`, replay the
+    /// journal (so a drive pulled out of a Linux computer can be written again).
+    pub fn check(&mut self, fix: bool) -> Result<Checked, String> {
+        if self.changes > 0 || !self.pending.is_empty() {
+            return Err("files are still being written".into());
+        }
+        let mut out = Checked::default();
+        let needs = le32(&self.sb, 96) & INCOMPAT_RECOVER != 0 || self.journal_has_changes();
+        if needs {
+            match self.replay_journal(!fix) {
+                Ok(n) if fix => out.fixed.push(match n {
+                    0 => "Marked as not needing recovery (Linux's journal was empty)".into(),
+                    1 => "Replayed 1 unfinished change from Linux's journal".into(),
+                    n => format!("Replayed {n} unfinished changes from Linux's journal"),
+                }),
+                Ok(n) => out.problems.push(match n {
+                    0 => "Linux didn't finish with this drive (its journal is empty, so nothing is lost)".into(),
+                    1 => "Linux's journal has 1 change that never reached its place".into(),
+                    n => format!("Linux's journal has {n} changes that never reached their places"),
+                }),
+                Err(e) => out.problems.push(e),
+            }
+        }
+        if le16(&self.sb, 58) & 2 != 0 || le32(&self.sb, 0x194) != 0 {
+            out.problems.push("Linux recorded errors on this drive. Run e2fsck from Linux to repair them.".into());
+        }
+        let present = le32(&self.sb, 100) & RO_ORPHAN_PRESENT != 0;
+        if le32(&self.sb, 232) != 0 || present {
+            match self.orphans_waiting() {
+                Ok(0) if fix => {
+                    let ro = le32(&self.sb, 100);
+                    put32(&mut self.sb, 100, ro & !RO_ORPHAN_PRESENT);
+                    self.put_sb_as_is()?;
+                    out.fixed.push("Cleared the list of open files Linux left behind (it was empty)".into());
+                }
+                Ok(0) => out.problems.push("Linux left its list of open files behind (it's empty, so nothing is lost)".into()),
+                Ok(_) => out.problems.push("Linux was deleting or shortening files that were still open when it stopped. Start Linux with the drive once (or run e2fsck).".into()),
+                Err(e) => out.problems.push(e),
+            }
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------------ checksums

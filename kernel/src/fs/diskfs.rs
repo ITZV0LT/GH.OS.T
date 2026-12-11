@@ -278,6 +278,9 @@ impl Fs for Ext4<PartIo> {
     fn writable(&self) -> bool {
         !self.read_only
     }
+    fn check(&mut self, fix: bool) -> Option<Result<super::fat::Checked, String>> {
+        Some(Ext4::check(self, fix))
+    }
 }
 
 impl Fs for Ntfs<PartIo> {
