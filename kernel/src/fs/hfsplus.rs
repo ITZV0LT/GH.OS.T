@@ -311,6 +311,119 @@ fn ext_key(fork: u8, file: u32, start: u32) -> Vec<u8> {
     k
 }
 
+/// A B-tree file holding only its header node (and, for the catalog, one leaf with `leaf`).
+fn new_tree(ns: usize, nodes: u32, max_key: u16, compare: u8, attrs: u32, leaf: Option<&NodeBuf>) -> Vec<u8> {
+    let mut f = vec![0u8; ns * nodes as usize];
+    let mut hr = vec![0u8; 106];
+    let used = 1 + leaf.is_some() as u32;
+    if leaf.is_some() {
+        put16(&mut hr, 0, 1); // depth
+        put32(&mut hr, 2, 1); // root
+        put32(&mut hr, 6, leaf.map(|l| l.recs.len() as u32).unwrap_or(0));
+        put32(&mut hr, 10, 1);
+        put32(&mut hr, 14, 1);
+    }
+    put16(&mut hr, 18, ns as u16);
+    put16(&mut hr, 20, max_key);
+    put32(&mut hr, 22, nodes);
+    put32(&mut hr, 26, nodes - used);
+    put32(&mut hr, 32, (ns * 16) as u32);
+    hr[37] = compare;
+    put32(&mut hr, 38, attrs);
+    // the map record fills the rest of the header node
+    let map_len = ns - 14 - 106 - 128 - 8;
+    let mut map = vec![0u8; map_len];
+    for i in 0..used {
+        map[(i / 8) as usize] |= 0x80 >> (i % 8);
+    }
+    let header = NodeBuf { kind: HEADER, height: 0, flink: 0, blink: 0, recs: vec![hr, vec![0u8; 128], map] };
+    f[..ns].copy_from_slice(&build_node(&header, ns));
+    if let Some(l) = leaf {
+        f[ns..2 * ns].copy_from_slice(&build_node(l, ns));
+    }
+    f
+}
+
+/// Make an empty HFS+ volume (HFSX, case-sensitive, when asked) filling the device: no journal,
+/// 4 KiB blocks, catalog, extents and attributes B-trees with 4 KiB nodes (they grow as needed).
+pub fn format<D: ByteIo>(dev: &mut D, label: &str, now: Now, case_sensitive: bool) -> Result<(), String> {
+    let size = dev.size();
+    let bs: u64 = 4096;
+    let total = size / bs;
+    if total < 64 {
+        return Err("too small for HFS+".into());
+    }
+    if total > u32::MAX as u64 {
+        return Err("too large for HFS+ with 4 KiB blocks".into());
+    }
+    let ns = 4096usize;
+    // the allocation bitmap, then the extents, catalog and attributes trees, scaled to the volume
+    let alloc_blocks = total.div_ceil(8).div_ceil(bs);
+    let ext_nodes = ((size / 4000).clamp(4 * 4096, 4 << 20) / ns as u64) as u32;
+    let cat_nodes = ((size / 400).clamp(8 * 4096, 64 << 20) / ns as u64) as u32;
+    let (a0, e0) = (1u64, 1 + alloc_blocks);
+    let c0 = e0 + ext_nodes as u64;
+    let t0 = c0 + cat_nodes as u64;
+    let used = t0 + ext_nodes as u64; // blocks 0.. used-1, plus the last one
+    if used + 1 > total {
+        return Err("too small for HFS+".into());
+    }
+    let mac = ((now)() + MAC_EPOCH) as u32;
+    let name = to_hfs(label);
+    let name: Vec<u16> = if name.is_empty() { "Untitled".encode_utf16().collect() } else { name.into_iter().take(255).collect() };
+    // the root folder (parent 1, the volume's name) and its thread (key: CNID 2, no name)
+    let mut folder = vec![0u8; 88];
+    put16(&mut folder, 0, REC_FOLDER);
+    if case_sensitive {
+        put16(&mut folder, 2, HAS_FOLDER_COUNT);
+    }
+    put32(&mut folder, 8, ROOT_FOLDER);
+    for o in [12, 16, 20, 24] {
+        put32(&mut folder, o, mac);
+    }
+    put16(&mut folder, 42, 0o40755);
+    let mut rec = cat_key(1, &name);
+    rec.extend(folder);
+    let leaf = NodeBuf { kind: LEAF, height: 1, flink: 0, blink: 0, recs: vec![rec, HfsPlus::<D>::thread_rec(REC_FOLDER_THREAD, ROOT_FOLDER, 1, &name)] };
+    let ext = new_tree(ns, ext_nodes, 10, 0, 0x2, None);
+    let cat = new_tree(ns, cat_nodes, 516, if case_sensitive { 0xBC } else { 0xCF }, 0x2 | 0x4, Some(&leaf));
+    let attrs = new_tree(ns, ext_nodes, 266, 0, 0x2 | 0x4, None);
+    // allocation bitmap: the used blocks and the last one (alternate volume header)
+    let mut bm = vec![0u8; (alloc_blocks * bs) as usize];
+    for b in (0..used).chain(core::iter::once(total - 1)) {
+        bm[(b / 8) as usize] |= 0x80 >> (b % 8);
+    }
+    dev.write_at(a0 * bs, &bm)?;
+    dev.write_at(e0 * bs, &ext)?;
+    dev.write_at(c0 * bs, &cat)?;
+    dev.write_at(t0 * bs, &attrs)?;
+    let mut vh = vec![0u8; 512];
+    put16(&mut vh, 0, if case_sensitive { 0x4858 } else { 0x482B });
+    put16(&mut vh, 2, if case_sensitive { 5 } else { 4 });
+    put32(&mut vh, 4, VOL_UNMOUNTED);
+    put32(&mut vh, 8, 0x3130_2E30); // "10.0"
+    for o in [16, 20, 28] {
+        put32(&mut vh, o, mac);
+    }
+    put32(&mut vh, 40, bs as u32);
+    put32(&mut vh, 44, total as u32);
+    put32(&mut vh, 48, (total - used - 1) as u32);
+    put32(&mut vh, 52, used as u32);
+    put32(&mut vh, 56, 65536);
+    put32(&mut vh, 60, 65536);
+    put32(&mut vh, 64, FIRST_USER_CNID);
+    put64(&mut vh, 72, 1); // MacRoman
+    let fork = |start: u64, blocks: u64| Fork { size: blocks * bs, clump: (blocks * bs) as u32, blocks: blocks as u32, ext: vec![(start as u32, blocks as u32)] };
+    put_fork(&mut vh[112..192], &fork(a0, alloc_blocks));
+    put_fork(&mut vh[192..272], &fork(e0, ext_nodes as u64));
+    put_fork(&mut vh[272..352], &fork(c0, cat_nodes as u64));
+    put_fork(&mut vh[352..432], &fork(t0, ext_nodes as u64));
+    dev.write_at(0, &[0u8; 1024])?;
+    dev.write_at(1024, &vh)?;
+    dev.write_at(total * bs - 1024, &vh)?;
+    dev.flush()
+}
+
 pub struct HfsPlus<D: ByteIo> {
     dev: D,
     vh: Vec<u8>,

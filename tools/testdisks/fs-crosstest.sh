@@ -102,6 +102,14 @@ case $FS in
   hfsplus) mkfs.hfsplus -v GhostHFS "$IMG" > /dev/null ;;
   apfs) mkapfs -L GhostAPFS "$IMG" > /dev/null ;;
 esac
+if [ -n "${GHOST_FORMAT:-}" ]; then
+  # GH.OS.T formats the volume instead of mkfs, and Linux checks it before anything else
+  rm -f "$IMG"; truncate -s 96M "$IMG"; cp "$IMG" "$WINDIR_IMG"
+  "$FSTEST" "$WIN_PATH" format "$FS" GHOSTFMT | tr -d '' | sed 's/^/  /'
+  cp "$WINDIR_IMG" "$IMG"
+  echo "  fsck of the fresh volume:"; fsck_img 2>&1 | sed 's/^/    /' | tail -3
+  [ "${PIPESTATUS[0]}" -eq 0 ] || { echo "  FRESH VOLUME FAILS FSCK"; exit 1; }
+fi
 make_source
 # the Linux kernel itself writes (so big folders get htree indexes)
 mount_rw && cp -r "$WORK/src/." /tmp/ghost-mnt/ && umount /tmp/ghost-mnt && mount_ro

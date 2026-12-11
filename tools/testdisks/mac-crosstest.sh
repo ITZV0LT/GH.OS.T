@@ -30,12 +30,22 @@ if [ -f "$MACIMG" ]; then
   compare /tmp/hfs-g0.txt /tmp/hfs-y0.txt
 fi
 
-for variant in "hfsplus" "hfsx -s" "journaled -J"; do
+VARIANTS=("hfsplus" "hfsx -s" "journaled -J")
+[ -n "${GHOST_FORMAT:-}" ] && VARIANTS=("ghost-hfsplus" "ghost-hfsx")
+for variant in "${VARIANTS[@]}"; do
   set -- $variant
   name=$1; shift
   echo "== $name: GH.OS.T writes ($OPS random changes, seed $SEED), fsck.hfsplus and libyal check"
   rm -f /tmp/hfs.img; truncate -s 96M /tmp/hfs.img
-  mkfs.hfsplus "$@" -v "Ghost $name" /tmp/hfs.img > /dev/null || { echo "  mkfs failed"; fail=1; continue; }
+  if [ "${name#ghost-}" != "$name" ]; then
+    # GH.OS.T formats it, and fsck.hfsplus checks the fresh volume first
+    cp /tmp/hfs.img "$WIMG"
+    "$FSTEST" "$WPATH" format "${name#ghost-}" "Ghost $name" > /dev/null || { echo "  format failed"; fail=1; continue; }
+    cp "$WIMG" /tmp/hfs.img
+    echo "  fresh: $(fsck.hfsplus -fn /tmp/hfs.img 2>&1 | tail -1)"
+  else
+    mkfs.hfsplus "$@" -v "Ghost $name" /tmp/hfs.img > /dev/null || { echo "  mkfs failed"; fail=1; continue; }
+  fi
   cp /tmp/hfs.img "$WIMG"
   "$FSTEST" "$WPATH" torture "$SEED" "$OPS" 2>/tmp/hfs-err.txt | tr -d '\r' > /tmp/hfs-g.txt || { echo "  torture FAILED"; tail -5 /tmp/hfs-err.txt; fail=1; continue; }
   tail -1 /tmp/hfs-err.txt | tr -d '\r'

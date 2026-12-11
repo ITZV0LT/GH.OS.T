@@ -1325,14 +1325,20 @@ impl<D: ByteIo> Ext4<D> {
     fn new_inode(&mut self, mode: u16, parent: &Inode, dir: bool) -> Result<Inode, String> {
         let pg = (parent.ino - 1) / self.ipg;
         let ino = self.alloc_inode(dir, pg)?;
+        let mut i = self.blank_inode(ino, mode);
+        // owner and group come from the folder it is made in
+        i.raw[2..4].copy_from_slice(&parent.raw[2..4]);
+        i.raw[24..26].copy_from_slice(&parent.raw[24..26]);
+        i.raw[0x78..0x7C].copy_from_slice(&parent.raw[0x78..0x7C]);
+        self.next_gen = self.next_gen.wrapping_add(0x9E37_79B9) ^ (self.now)() as u32;
+        put32(&mut i.raw, 100, self.next_gen);
+        Ok(i)
+    }
+
+    /// A fresh inode (owned by root, generation 0), timestamped now.
+    fn blank_inode(&mut self, ino: u32, mode: u16) -> Inode {
         let mut raw = vec![0u8; self.inode_size as usize];
         put16(&mut raw, 0, mode);
-        // owner and group come from the folder it is made in
-        raw[2..4].copy_from_slice(&parent.raw[2..4]);
-        raw[24..26].copy_from_slice(&parent.raw[24..26]);
-        raw[0x78..0x7C].copy_from_slice(&parent.raw[0x78..0x7C]);
-        self.next_gen = self.next_gen.wrapping_add(0x9E37_79B9) ^ (self.now)() as u32;
-        put32(&mut raw, 100, self.next_gen);
         if self.inode_size > 128 {
             let want = le16(&self.sb, 350).max(le16(&self.sb, 348)).max(32).min((self.inode_size - 128) as u16) & !3;
             put16(&mut raw, 0x80, want);
@@ -1344,7 +1350,7 @@ impl<D: ByteIo> Ext4<D> {
             put32(&mut i.raw, 0x90, now as u32);
             put32(&mut i.raw, 0x94, ((now >> 32) & 3) as u32);
         }
-        Ok(i)
+        i
     }
 
     /// Rewrite an indexed folder as a plain one (htree index blocks become empty leaves).
@@ -1999,4 +2005,246 @@ impl<D: ByteIo> Ext4<D> {
         self.read_block(first, &mut blk).ok()?;
         Some(le32(&blk, 12))
     }
+}
+
+/// Splitmix64, for the new volume's UUID and folder hash seed.
+fn mix(x: &mut u64) -> u64 {
+    *x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Make an empty ext4 volume filling the device, much as mke2fs does by default: 4 KiB blocks,
+/// 256-byte inodes, an internal journal, metadata checksums and 64-bit block numbers. There is
+/// no flex_bg or resize inode, so each group keeps its own bitmaps and inode table. Groups past
+/// the first are left uninitialised, as Linux does, so only group 0's inode table is zeroed.
+pub fn format<D: ByteIo>(dev: &mut D, label: &str, seed: u64, now: Now) -> Result<(), String> {
+    let bs: u64 = 4096;
+    let bpg: u64 = 32768;
+    let isz: u64 = 256;
+    let mut total = dev.size() / bs;
+    if total < 2048 {
+        return Err("too small for ext4 (8 MiB at least)".into());
+    }
+    if total > 1 << 34 {
+        return Err("too large to format as ext4 here (64 TiB at most)".into());
+    }
+    let sparse = |g: u64| {
+        g <= 1
+            || [3u64, 5, 7].iter().any(|&b| {
+                let mut p = b;
+                while p < g {
+                    p *= b;
+                }
+                p == g
+            })
+    };
+    let ratio = if total * bs >= 512 << 20 { 16384 } else { 4096 };
+    // the last group is dropped if it can't hold its own metadata and some data
+    let (groups, ipg) = loop {
+        let groups = total.div_ceil(bpg);
+        let ipg = ((total * bs / ratio).div_ceil(groups).div_ceil(16) * 16).clamp(16, bpg).min(u32::MAX as u64 / groups / 16 * 16);
+        let gdt = (groups * 64).div_ceil(bs);
+        let meta = if sparse(groups - 1) { 1 + gdt } else { 0 } + 2 + ipg * isz / bs;
+        if total - (groups - 1) * bpg >= meta + 64 {
+            break (groups, ipg);
+        }
+        if groups == 1 {
+            return Err("too small for ext4".into());
+        }
+        total = (groups - 1) * bpg;
+    };
+    let mut r = seed;
+    let mut uuid = [0u8; 16];
+    uuid[..8].copy_from_slice(&mix(&mut r).to_le_bytes());
+    uuid[8..].copy_from_slice(&mix(&mut r).to_le_bytes());
+    uuid[6] = (uuid[6] & 0x0F) | 0x40;
+    uuid[8] = (uuid[8] & 0x3F) | 0x80;
+    let t = now() as u32;
+    let mut sb = vec![0u8; 1024];
+    put32(&mut sb, 0, (ipg * groups) as u32);
+    put32(&mut sb, 4, total as u32);
+    put32(&mut sb, 336, (total >> 32) as u32);
+    put32(&mut sb, 24, 2); // 4 KiB blocks
+    put32(&mut sb, 28, 2);
+    put32(&mut sb, 32, bpg as u32);
+    put32(&mut sb, 36, bpg as u32);
+    put32(&mut sb, 40, ipg as u32);
+    put32(&mut sb, 48, t);
+    put16(&mut sb, 54, 0xFFFF); // no checks forced by mount count
+    put16(&mut sb, 56, 0xEF53);
+    put16(&mut sb, 58, 1); // clean
+    put16(&mut sb, 60, 1); // on errors: continue
+    put32(&mut sb, 64, t);
+    put32(&mut sb, 76, 1); // dynamic inode sizes
+    put32(&mut sb, 84, 11);
+    put16(&mut sb, 88, isz as u16);
+    put32(&mut sb, 92, 0x8 | 0x20); // extended attributes, hashed folders (the journal comes later)
+    put32(&mut sb, 96, INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_64BIT);
+    // sparse superblocks, large files, huge files, many subfolders, big inodes, checksums
+    put32(&mut sb, 100, RO_SPARSE_SUPER | 0x2 | 0x8 | RO_DIR_NLINK | 0x40 | RO_METADATA_CSUM);
+    sb[104..120].copy_from_slice(&uuid);
+    let mut n = label.len().min(16);
+    while !label.is_char_boundary(n) {
+        n -= 1;
+    }
+    sb[120..120 + n].copy_from_slice(&label.as_bytes()[..n]);
+    for k in 0..4 {
+        put32(&mut sb, 236 + 4 * k, mix(&mut r) as u32);
+    }
+    sb[252] = 1; // half-MD4 folder hashes
+    put16(&mut sb, 254, 64);
+    put32(&mut sb, 256, 0x0C); // user_xattr, acl
+    put32(&mut sb, 264, t);
+    put16(&mut sb, 348, 32);
+    put16(&mut sb, 350, 32);
+    put32(&mut sb, 352, 1); // signed folder hashes, as mke2fs on x86
+    sb[0x175] = 1; // crc32c
+    let c = crc32c(!0, &sb[..0x3FC]);
+    put32(&mut sb, 0x3FC, c);
+    // old boot sectors and signatures at either end go, so nothing else is found here
+    dev.write_at(0, &vec![0u8; bs as usize])?;
+    let end = dev.size();
+    dev.write_at(end - 65536, &vec![0u8; 65536])?;
+    dev.write_at(bs, &vec![0u8; ((groups * 64).div_ceil(bs) * bs) as usize])?;
+    dev.write_at(1024, &sb)?;
+    dev.flush()?;
+
+    // the driver does the rest, so every checksum comes from one place
+    let mut fs = Ext4::open(&mut *dev, now)?;
+    if !fs.set_read_only(false) {
+        return Err(fs.refusal.unwrap_or_default());
+    }
+    for g in 0..fs.groups {
+        let meta = fs.base_meta_blocks(g);
+        let bb = fs.group_first(g) + meta;
+        fs.gd_set(g, 0x00, 0x20, 4, bb);
+        fs.gd_set(g, 0x04, 0x24, 4, bb + 1);
+        fs.gd_set(g, 0x08, 0x28, 4, bb + 2);
+        let free = fs.blocks_in_group(g) - meta - 2 - fs.itb_per_group;
+        fs.gd_set(g, 0x0C, 0x2C, 2, free);
+        fs.gd_set(g, 0x0E, 0x2E, 2, ipg);
+        fs.gd_set(g, 0x1C, 0x32, 2, ipg);
+        fs.set_gd_flags(g, BG_BLOCK_UNINIT | BG_INODE_UNINIT);
+    }
+    // the first and last groups get real block bitmaps (as mke2fs does), the first an inode
+    // bitmap with inodes 1-10 reserved and a zeroed inode table
+    for g in [0, fs.groups - 1] {
+        fs.load_bb(g)?;
+        let f = fs.gd_flags(g);
+        fs.set_gd_flags(g, f & !BG_BLOCK_UNINIT);
+        fs.bitmaps_dirty.insert((false, g));
+    }
+    fs.load_ib(0)?;
+    if let Some(bm) = fs.ib.get_mut(&0) {
+        bm[0] = 0xFF;
+        bm[1] |= 0x03;
+    }
+    fs.bitmaps_dirty.insert((true, 0));
+    let f = fs.gd_flags(0);
+    fs.set_gd_flags(0, (f & !BG_INODE_UNINIT) | 0x4);
+    fs.gd_set(0, 0x0E, 0x2E, 2, ipg - 10);
+    fs.gd_set(0, 0x1C, 0x32, 2, ipg - 10);
+    fs.gd_set(0, 0x10, 0x30, 2, 1);
+    let it = fs.it_loc(0);
+    let table = vec![0u8; (fs.itb_per_group * bs) as usize];
+    fs.put(it * bs, &table)?;
+    drop(table);
+
+    fs.begin()?;
+    let res = (|| -> Result<(), String> {
+        // the root folder
+        let mut root = fs.blank_inode(2, S_IFDIR | 0o755);
+        root.set_links(2);
+        let (b, _) = fs.alloc_blocks(1, 0)?[0];
+        let tail = if fs.csum { 12 } else { 0 };
+        let mut blk = vec![0u8; bs as usize];
+        put32(&mut blk, 0, 2);
+        put16(&mut blk, 4, 12);
+        blk[6] = 1;
+        blk[7] = 2;
+        blk[8] = b'.';
+        put32(&mut blk, 12, 2);
+        let rl = fs.rec_len_raw(bs as usize - 12 - tail);
+        put16(&mut blk, 16, rl);
+        blk[18] = 2;
+        blk[19] = 2;
+        blk[20] = b'.';
+        blk[21] = b'.';
+        fs.seal_dir_block(&root, &mut blk);
+        fs.put_block(b, &blk)?;
+        fs.set_extents(&mut root, &[Ext { logical: 0, phys: b, len: 1, unwritten: false }], 0)?;
+        root.set_size(bs);
+        fs.put_inode(&mut root)?;
+        // lost+found, for e2fsck
+        fs.mkdir("lost+found")?;
+        let lf = fs.lookup("lost+found")?;
+        let mut i = fs.inode(lf)?;
+        put16(&mut i.raw, 0, S_IFDIR | 0o700);
+        fs.put_inode(&mut i)?;
+        // the journal (sized as mke2fs does, up to 128 MiB): zeroed, its superblock first
+        let n: u64 = match total {
+            ..32768 => 1024,
+            ..262_144 => 4096,
+            ..524_288 => 8192,
+            ..4_194_304 => 16384,
+            _ => 32768,
+        };
+        let goal = fs.groups / 2;
+        let runs = fs.alloc_blocks(n, goal)?;
+        let zero = vec![0u8; 1 << 20];
+        for &(s, l) in &runs {
+            let mut done = 0;
+            while done < l * bs {
+                let k = (l * bs - done).min(zero.len() as u64);
+                fs.put(s * bs + done, &zero[..k as usize])?;
+                done += k;
+            }
+        }
+        let mut js = vec![0u8; 1024];
+        let be = |d: &mut [u8], o: usize, v: u32| d[o..o + 4].copy_from_slice(&v.to_be_bytes());
+        be(&mut js, 0, 0xC03B_3998);
+        be(&mut js, 4, 4); // superblock v2
+        be(&mut js, 12, bs as u32);
+        be(&mut js, 16, n as u32);
+        be(&mut js, 20, 1); // first log block
+        be(&mut js, 24, 1); // first transaction
+        js[48..64].copy_from_slice(&uuid);
+        be(&mut js, 64, 1); // one user: this volume
+        fs.put(runs[0].0 * bs, &js)?;
+        let mut j = fs.blank_inode(8, S_IFREG | 0o600);
+        j.set_links(1);
+        let exts = Ext4::<&mut D>::runs_to_extents(&runs, 0);
+        fs.set_extents(&mut j, &exts, goal)?;
+        j.set_size(n * bs);
+        fs.put_inode(&mut j)?;
+        let compat = le32(&fs.sb, 92);
+        put32(&mut fs.sb, 92, compat | COMPAT_JOURNAL);
+        put32(&mut fs.sb, 224, 8);
+        // a copy of the journal's block map, for when its inode is damaged
+        fs.sb[253] = 1;
+        fs.sb[268..328].copy_from_slice(&j.raw[40..100]);
+        put32(&mut fs.sb, 328, ((n * bs) >> 32) as u32);
+        put32(&mut fs.sb, 332, (n * bs) as u32);
+        fs.gd_dirty.extend(0..fs.groups);
+        Ok(())
+    })();
+    fs.finish(res)?;
+    // copies of the superblock and descriptors in group 1 and the powers of 3, 5 and 7
+    let gdt: Vec<u8> = fs.gd.concat();
+    for g in 1..fs.groups {
+        if !fs.has_super(g) {
+            continue;
+        }
+        let mut s = fs.sb.clone();
+        put16(&mut s, 90, g as u16);
+        let c = crc32c(!0, &s[..0x3FC]);
+        put32(&mut s, 0x3FC, c);
+        let start = fs.group_first(g);
+        fs.put(start * bs, &s)?;
+        fs.put((start + 1) * bs, &gdt)?;
+    }
+    fs.dev.flush()
 }

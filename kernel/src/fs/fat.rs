@@ -23,6 +23,22 @@ pub trait ByteIo {
     }
 }
 
+/// A borrowed device works too (formatting runs a driver over the caller's device).
+impl<T: ByteIo + ?Sized> ByteIo for &mut T {
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+        (**self).read_at(off, buf)
+    }
+    fn write_at(&mut self, off: u64, data: &[u8]) -> Result<(), String> {
+        (**self).write_at(off, data)
+    }
+    fn size(&self) -> u64 {
+        (**self).size()
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        (**self).flush()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Fat12,

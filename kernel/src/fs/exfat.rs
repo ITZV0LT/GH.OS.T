@@ -188,6 +188,118 @@ fn load_upcase(raw: &[u8]) -> Vec<u16> {
     t
 }
 
+/// The recommended up-case table of Microsoft's exFAT specification, in its compressed form.
+static UPCASE: &[u8] = include_bytes!("exfat_upcase.bin");
+
+/// The boot region checksum (bytes 106, 107 and 112 of the boot sector don't count).
+fn boot_checksum(sectors: &[u8]) -> u32 {
+    let mut c: u32 = 0;
+    for (i, &b) in sectors.iter().enumerate() {
+        if i == 106 || i == 107 || i == 112 {
+            continue;
+        }
+        c = c.rotate_right(1).wrapping_add(b as u32);
+    }
+    c
+}
+
+/// Make an empty exFAT volume filling the device (Windows' cluster sizes: 4 KiB up to
+/// 256 MiB, 32 KiB up to 32 GiB, 128 KiB above).
+pub fn format<D: ByteIo>(dev: &mut D, label: &str, serial: u32) -> Result<(), String> {
+    let size = dev.size();
+    if size < 4 << 20 {
+        return Err("too small for exFAT (it needs at least 4 MiB)".into());
+    }
+    let bps = 512u64;
+    let sectors = size / bps;
+    let cluster: u64 = if size <= 256 << 20 { 4096 } else if size <= 32 << 30 { 32768 } else { 131072 };
+    let spc = cluster / bps;
+    let fat_off: u64 = if size < 1 << 30 { 128 } else { 2048 };
+    let max_clusters = (sectors - fat_off) / spc;
+    let fat_len = ((max_clusters + 2) * 4).div_ceil(bps);
+    let heap = (fat_off + fat_len).div_ceil(spc) * spc;
+    let clusters = ((sectors - heap) / spc) as u32;
+    let bitmap_len = (clusters as u64).div_ceil(8);
+    let n_bitmap = bitmap_len.div_ceil(cluster) as u32;
+    let n_upcase = (UPCASE.len() as u64).div_ceil(cluster) as u32;
+    let (c_bitmap, c_upcase) = (2u32, 2 + n_bitmap);
+    let c_root = c_upcase + n_upcase;
+    let used = n_bitmap + n_upcase + 1;
+    let off = |c: u32| heap * bps + (c as u64 - 2) * cluster;
+    // FAT: the two reserved entries, then a chain for each of bitmap, up-case table and root
+    let mut fat = vec![0u8; (fat_len * bps) as usize];
+    put32(&mut fat, 0, 0xFFFF_FFF8);
+    put32(&mut fat, 4, 0xFFFF_FFFF);
+    for (first, n) in [(c_bitmap, n_bitmap), (c_upcase, n_upcase), (c_root, 1)] {
+        for k in 0..n {
+            let c = first + k;
+            put32(&mut fat, c as usize * 4, if k + 1 == n { 0xFFFF_FFFF } else { c + 1 });
+        }
+    }
+    dev.write_at(fat_off * bps, &fat)?;
+    // allocation bitmap
+    let mut bm = vec![0u8; (n_bitmap as u64 * cluster) as usize];
+    for i in 0..used {
+        bm[(i / 8) as usize] |= 1 << (i % 8);
+    }
+    dev.write_at(off(c_bitmap), &bm)?;
+    // up-case table
+    let mut up = UPCASE.to_vec();
+    up.resize((n_upcase as u64 * cluster) as usize, 0);
+    dev.write_at(off(c_upcase), &up)?;
+    let up_sum = UPCASE.iter().fold(0u32, |c, &b| c.rotate_right(1).wrapping_add(b as u32));
+    // root folder: label, bitmap and up-case entries
+    let mut root = vec![0u8; cluster as usize];
+    let units: Vec<u16> = label.encode_utf16().take(11).collect();
+    root[0] = if units.is_empty() { 0x03 } else { 0x83 };
+    root[1] = units.len() as u8;
+    for (i, &u) in units.iter().enumerate() {
+        put16(&mut root, 2 + i * 2, u);
+    }
+    root[32] = 0x81;
+    put32(&mut root, 32 + 20, c_bitmap);
+    put64(&mut root, 32 + 24, bitmap_len);
+    root[64] = 0x82;
+    put32(&mut root, 64 + 4, up_sum);
+    put32(&mut root, 64 + 20, c_upcase);
+    put64(&mut root, 64 + 24, UPCASE.len() as u64);
+    dev.write_at(off(c_root), &root)?;
+    // boot region: boot sector, 8 extended boot sectors, OEM and reserved sectors, checksum
+    let mut region = vec![0u8; 12 * 512];
+    {
+        let b = &mut region[..512];
+        b[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+        b[3..11].copy_from_slice(b"EXFAT   ");
+        put64(b, 72, sectors);
+        put32(b, 80, fat_off as u32);
+        put32(b, 84, fat_len as u32);
+        put32(b, 88, heap as u32);
+        put32(b, 92, clusters);
+        put32(b, 96, c_root);
+        put32(b, 100, serial);
+        put16(b, 104, 0x0100);
+        b[108] = 9;
+        b[109] = spc.trailing_zeros() as u8;
+        b[110] = 1;
+        b[111] = 0x80;
+        b[112] = (used as u64 * 100 / clusters.max(1) as u64) as u8;
+        b[120..510].fill(0xF4);
+        b[510] = 0x55;
+        b[511] = 0xAA;
+    }
+    for s in 1..9 {
+        region[s * 512 + 510] = 0x55;
+        region[s * 512 + 511] = 0xAA;
+    }
+    let sum = boot_checksum(&region[..11 * 512]);
+    for i in 0..128 {
+        put32(&mut region, 11 * 512 + i * 4, sum);
+    }
+    dev.write_at(0, &region)?;
+    dev.write_at(12 * 512, &region)?;
+    dev.flush()
+}
+
 fn split(path: &str) -> Result<(String, String), String> {
     let p = path.trim_end_matches('/');
     match p.rsplit_once('/') {
