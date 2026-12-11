@@ -11,10 +11,12 @@ pub mod ext4;
 pub mod fat;
 pub mod hfsplus;
 pub mod hfsuni;
+pub mod iso9660;
 pub mod magic;
 pub mod ntfs;
 pub mod media;
 pub mod ramfs;
+pub mod udf;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};

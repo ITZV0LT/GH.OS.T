@@ -6,6 +6,8 @@ use super::exfat::ExFat;
 use super::ext4::Ext4;
 use super::fat::FatFs;
 use super::hfsplus::HfsPlus;
+use super::iso9660::Iso;
+use super::udf::Udf;
 use super::ntfs::Ntfs;
 use super::{DirEntry, FileSystem, FsError, FsResult, normalize};
 use crate::storage::PartIo;
@@ -408,6 +410,56 @@ impl Fs for Apfs<PartIo> {
     }
 }
 
+impl Fs for Iso<PartIo> {
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn type_name(&self) -> &'static str {
+        self.flavor
+    }
+    fn list(&mut self, path: &str) -> Result<Vec<DirEntry>, String> {
+        Ok(Iso::list(self, path)?.into_iter().map(|e| DirEntry { name: e.name, is_dir: e.is_dir, size: e.size, modified: e.mtime }).collect())
+    }
+    fn stat(&mut self, path: &str) -> Result<DirEntry, String> {
+        let e = Iso::stat(self, path)?;
+        Ok(DirEntry { name: name_of(path), is_dir: e.is_dir, size: e.size, modified: e.mtime })
+    }
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        Iso::read(self, path)
+    }
+    fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        Iso::read_head(self, path, max)
+    }
+    fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        Iso::read_at(self, path, off, buf)
+    }
+}
+
+impl Fs for Udf<PartIo> {
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn type_name(&self) -> &'static str {
+        "UDF"
+    }
+    fn list(&mut self, path: &str) -> Result<Vec<DirEntry>, String> {
+        Ok(Udf::list(self, path)?.into_iter().map(|e| DirEntry { name: e.name, is_dir: e.is_dir, size: e.size, modified: e.mtime }).collect())
+    }
+    fn stat(&mut self, path: &str) -> Result<DirEntry, String> {
+        let e = Udf::stat(self, path)?;
+        Ok(DirEntry { name: name_of(path), is_dir: e.is_dir, size: e.size, modified: e.mtime })
+    }
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        Udf::read(self, path)
+    }
+    fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        Udf::read_head(self, path, max)
+    }
+    fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        Udf::read_at(self, path, off, buf)
+    }
+}
+
 impl Driver {
     /// Try each filesystem driver on the partition.
     pub fn open(io: impl Fn() -> PartIo, read_only: bool) -> Result<Driver, String> {
@@ -420,6 +472,11 @@ impl Driver {
         } else if let Ok(x) = HfsPlus::open(io(), unix_now) {
             Box::new(x)
         } else if let Ok(x) = Apfs::open(io()) {
+            Box::new(x)
+        } else if let Ok(x) = Udf::open(io()) {
+            // before ISO 9660: discs with both (Windows' ISOs) keep only a note in that part
+            Box::new(x)
+        } else if let Ok(x) = Iso::open(io()) {
             Box::new(x)
         } else {
             Box::new(FatFs::open(io(), read_only, fat_clock).map_err(|_| "no supported filesystem".to_string())?)

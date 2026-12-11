@@ -99,6 +99,7 @@ fn mbr_type(t: u8) -> (&'static str, bool) {
         0x01 => ("FAT12", false),
         0x04 | 0x06 | 0x0E => ("FAT16", false),
         0x05 | 0x0F | 0x85 => ("Extended", false),
+        0x00 => ("Disc image", false),
         0x07 => ("NTFS / exFAT / HPFS", false),
         0x0B | 0x0C => ("FAT32", false),
         0x11 | 0x14 | 0x16 | 0x17 | 0x1B | 0x1C | 0x1E => ("Hidden FAT/NTFS", true),
@@ -119,6 +120,11 @@ fn mbr_type(t: u8) -> (&'static str, bool) {
 
 fn detect_fs(src: &mut Src, byte_off: u64) -> Option<&'static str> {
     let head = src.get(byte_off, 70_000);
+    match &head[32769..32774] {
+        b"CD001" => return Some("ISO 9660"),
+        b"BEA01" => return Some("UDF"),
+        _ => {}
+    }
     let t = magic::identify(&head);
     matches!(t.category, magic::Category::Filesystem | magic::Category::Encrypted).then_some(t.name)
 }
@@ -148,7 +154,13 @@ pub fn parse_src(src: &mut Src) -> (&'static str, Vec<Partition>) {
             return ("MBR", parts);
         }
     }
-    if let Some(fs) = detect_fs(src, 0) {
+    // a disc image: ISO 9660 descriptors at 32 KiB, or UDF's volume recognition there
+    let disc = match &src.get(32768, 6)[1..6] {
+        b"CD001" => Some("ISO 9660"),
+        b"BEA01" => Some("UDF"),
+        _ => None,
+    };
+    if let Some(fs) = disc.or_else(|| detect_fs(src, 0)) {
         let p = Partition {
             index: 1,
             start_lba: 0,
@@ -214,7 +226,9 @@ fn parse_mbr(src: &mut Src, d: &[u8]) -> Vec<Partition> {
         let t = e[4];
         let start = le32(e, 8) as u64;
         let len = le32(e, 12) as u64;
-        if t == 0 || len == 0 {
+        // type 0 is "empty", but hybrid ISOs use it on purpose for the disc itself (active, from
+        // sector 0) so Windows leaves it alone
+        if len == 0 || t == 0 && !(e[0] == 0x80 || start == 0) {
             continue;
         }
         if matches!(t, 0x05 | 0x0F | 0x85) {

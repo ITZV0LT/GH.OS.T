@@ -27,6 +27,10 @@ mod ntfs;
 mod hfsplus;
 #[path = "../../../kernel/src/fs/hfsuni.rs"]
 mod hfsuni;
+#[path = "../../../kernel/src/fs/iso9660.rs"]
+mod iso9660;
+#[path = "../../../kernel/src/fs/udf.rs"]
+mod udf;
 #[path = "../../../kernel/src/fs/bitlocker.rs"]
 mod bitlocker;
 #[path = "../../../kernel/src/fs/apfs.rs"]
@@ -343,6 +347,36 @@ impl Fs for hfsplus::HfsPlus<Img> {
     }
 }
 
+impl Fs for iso9660::Iso<Img> {
+    fn kind(&self) -> String {
+        self.flavor.into()
+    }
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
+        Ok(iso9660::Iso::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+    }
+    fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
+        iso9660::Iso::read(self, p)
+    }
+}
+
+impl Fs for udf::Udf<Img> {
+    fn kind(&self) -> String {
+        self.version.clone()
+    }
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
+        Ok(udf::Udf::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+    }
+    fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
+        udf::Udf::read(self, p)
+    }
+}
+
 impl Fs for apfs::Apfs<Img> {
     fn kind(&self) -> String {
         "APFS".into()
@@ -440,6 +474,15 @@ fn open(path: &str) -> Box<dyn Fs> {
         _ => {}
     }
     if let Ok(x) = ext4::Ext4::open(img(path), now) {
+        return Box::new(x);
+    }
+    // UDF first: discs with both (Windows' ISOs) keep only a note in their ISO 9660 part
+    match udf::Udf::open(img(path)) {
+        Ok(x) => return Box::new(x),
+        Err(e) if !e.starts_with("not a UDF") => die(&format!("UDF: {e}")),
+        _ => {}
+    }
+    if let Ok(x) = iso9660::Iso::open(img(path)) {
         return Box::new(x);
     }
     if let Ok(x) = fat::FatFs::open(img(path), true, fat_clock) {

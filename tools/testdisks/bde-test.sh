@@ -44,14 +44,14 @@ out = []
 for d, dirs, files in os.walk(root):
     rel = os.path.relpath(d, root)
     for n in dirs:
-        p = '/' + os.path.normpath(os.path.join(rel, n)).lstrip('./')
+        p = '/' + os.path.relpath(os.path.join(d, n), root)
         if p.lower().startswith('/system volume information'):
             continue
         out.append(p + '/\t-\t-')
     for n in files:
         p = os.path.join(d, n)
         data = open(p, 'rb').read()
-        q = '/' + os.path.normpath(os.path.join(rel, n)).lstrip('./')
+        q = '/' + os.path.relpath(os.path.join(d, n), root)
         if q.lower().startswith('/system volume information'):
             continue
         out.append('%s\t%d\t%08x' % (q, len(data), zlib.crc32(data) & 0xffffffff))
