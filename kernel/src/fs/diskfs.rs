@@ -440,7 +440,15 @@ impl Fs for Udf<PartIo> {
         self.label.clone()
     }
     fn type_name(&self) -> &'static str {
-        "UDF"
+        match self.version.as_str() {
+            "UDF 1.02" => "UDF 1.02",
+            "UDF 1.50" => "UDF 1.50",
+            "UDF 2.00" => "UDF 2.00",
+            "UDF 2.01" => "UDF 2.01",
+            "UDF 2.50" => "UDF 2.50",
+            "UDF 2.60" => "UDF 2.60",
+            _ => "UDF",
+        }
     }
     fn list(&mut self, path: &str) -> Result<Vec<DirEntry>, String> {
         Ok(Udf::list(self, path)?.into_iter().map(|e| DirEntry { name: e.name, is_dir: e.is_dir, size: e.size, modified: e.mtime }).collect())
