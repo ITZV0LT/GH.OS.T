@@ -35,12 +35,19 @@ pub struct Volume {
     pub mount: Option<String>,
     pub read_only: bool,
     pub is_boot: bool,
+    /// Encrypted with BitLocker: what protects it (unlock it to use what's inside).
+    pub bitlocker: Option<crate::fs::bitlocker::Info>,
 }
 
 impl Volume {
     pub fn display_name(&self) -> String {
         if !self.label.is_empty() {
             self.label.clone()
+        } else if let Some(n) = self.bitlocker.as_ref().and_then(|b| b.name()) {
+            n
+        } else if self.part.type_name == "Whole disk" {
+            // a volume filling its disk (an unlocked BitLocker volume, a superfloppy)
+            self.disk_model.clone()
         } else if !self.part.name.is_empty() && !self.part.name.starts_with("type 0x") {
             self.part.name.clone()
         } else {
@@ -117,6 +124,11 @@ fn part_io(disk_id: u32, p: &Partition) -> Option<PartIo> {
     Some(PartIo { disk: super::disk(disk_id)?, start: p.byte_start(), len: p.byte_len() })
 }
 
+/// Byte access to a volume (for layers over it, like BitLocker).
+pub fn io(v: &Volume) -> Option<PartIo> {
+    part_io(v.disk_id, &v.part)
+}
+
 /// Re-read every disk. Returns (new volume ids, removed volume ids with their mount points).
 pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
     DIRTY.store(false, Ordering::Relaxed);
@@ -150,7 +162,17 @@ pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
                 mount: None,
                 read_only: true,
                 is_boot: false,
+                bitlocker: None,
             };
+            // BitLocker first: a BitLocker To Go stick also looks like a FAT drive (the small
+            // volume holding its reader), which must not be mounted
+            if let Some(mut io) = part_io(disk_id, &v.part) {
+                v.bitlocker = crate::fs::bitlocker::probe(&mut io);
+            }
+            if v.bitlocker.is_some() {
+                found.push(v);
+                continue;
+            }
             if let Some(io) = part_io(disk_id, &v.part) {
                 let disk_id2 = disk_id;
                 let part2 = v.part.clone();
@@ -186,6 +208,11 @@ pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
     }
     st.volumes = found;
     st.disks = disk_views;
+    drop(st);
+    // unplugged encrypted drives take their unlocked volumes with them
+    for (id, _) in &removed {
+        super::unlock::forget(id);
+    }
     (added, removed)
 }
 

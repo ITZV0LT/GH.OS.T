@@ -744,6 +744,52 @@ impl Desktop {
                     }
                 }
             }
+            Action::Unlock(id) => {
+                use crate::storage::volumes;
+                let Some(v) = volumes::find(&id) else { return };
+                let suspended = v.bitlocker.as_ref().is_some_and(|b| b.suspended());
+                // Windows describes the volume by its PC and drive letter: which drive this is
+                let from = v.bitlocker.as_ref().map(|b| b.description.trim().to_string()).filter(|d| !d.is_empty()).map(|d| format!(" (\"{d}\")")).unwrap_or_default();
+                if suspended {
+                    // BitLocker is suspended: no secret needed
+                    self.sys.actions.push(Action::UnlockNow { id, secret: String::new() });
+                } else {
+                    self.sys.actions.push(Action::Ask {
+                        title: format!("Unlock \"{}\"", v.display_name()),
+                        body: format!("This drive is encrypted with BitLocker{from}. Type its password, or its 48-digit recovery key (for a Windows PC's drive, it's in the Microsoft account that set it up: aka.ms/myrecoverykey)."),
+                        initial: String::new(),
+                        ok: "Unlock".into(),
+                        then: AskThen::Unlock(id),
+                    });
+                }
+            }
+            Action::UnlockNow { id, secret } => {
+                use crate::storage::volumes;
+                let name = volumes::find(&id).map(|v| v.display_name()).unwrap_or_default();
+                let r = crate::storage::unlock::unlock(&id, &secret);
+                self.modal = None;
+                match r {
+                    Ok(disk) => {
+                        let (added, _) = volumes::rescan();
+                        let inner = volumes::volumes().into_iter().find(|v| v.disk_id == disk && v.fs_type.is_some());
+                        let point = inner.as_ref().and_then(|v| volumes::mount(&mut self.sys.vfs, &v.id, true).ok());
+                        let inner_id = inner.map(|v| v.id);
+                        self.offer_volumes(added.into_iter().filter(|a| Some(a) != inner_id.as_ref()).collect(), false);
+                        match point {
+                            Some(p) => self.sys.notify("Unlocked", &format!("\"{name}\" is open at {p}. Lock it again in Disk Manager."), Level::Success),
+                            None => self.sys.notify("Unlocked", &format!("\"{name}\" is unlocked, but GH.OS.T doesn't know the filesystem inside."), Level::Warning),
+                        }
+                    }
+                    Err(e) => {
+                        crate::klog!("bitlocker: couldn't unlock {name}: {e}");
+                        self.sys.notify("Couldn't unlock the drive", &e, Level::Warning)
+                    }
+                }
+            }
+            Action::LockDrive(id) => match crate::storage::unlock::lock(&mut self.sys.vfs, &id) {
+                Ok(()) => self.sys.notify("Locked", "The drive is encrypted again; its key is forgotten.", Level::Success),
+                Err(e) => self.sys.notify("Couldn't lock the drive", &e, Level::Warning),
+            },
             Action::DeletePartition(id) => match crate::storage::parted::delete(&mut self.sys.vfs, &id) {
                 Ok(()) => self.sys.notify("Partition deleted", "Its space is free for a new partition.", Level::Success),
                 Err(e) => self.sys.notify("Couldn't delete the partition", &e, Level::Warning),
@@ -1014,6 +1060,20 @@ impl Desktop {
                     None => self.sys.notify("Not a size", &format!("\"{text}\" isn't a size GH.OS.T understands. Try 500 MB, 20 GB or 50%."), Level::Warning),
                 }
             }
+            AskThen::Unlock(id) => {
+                let name = crate::storage::volumes::find(&id).map(|v| v.display_name()).unwrap_or_default();
+                self.modal = Some(Notice {
+                    title: format!("Unlocking \"{name}\"..."),
+                    body: "Checking the key takes a few seconds (it's meant to be slow for anyone guessing).".into(),
+                    level: Level::Info,
+                    born: 0,
+                    buttons: Vec::new(),
+                    check: None,
+                    input: None,
+                    then: None,
+                });
+                self.sys.actions.push(Action::Later(alloc::boxed::Box::new(Action::UnlockNow { id, secret: text.into() })));
+            }
             AskThen::DiskOp(op, kind) => {
                 // a "please wait" screen first: formatting can take a few seconds
                 let what = match &op {
@@ -1245,6 +1305,27 @@ impl Desktop {
         }
         for id in added {
             let Some(v) = volumes::find(&id) else { continue };
+            if let Some(b) = &v.bitlocker {
+                if crate::storage::unlock::unlocked_disk(&id).is_some() || (v.part.system && !settings::on("automount_hidden")) {
+                    continue;
+                }
+                if b.suspended() {
+                    self.sys.actions.push(Action::UnlockNow { id: id.clone(), secret: String::new() });
+                    continue;
+                }
+                let id2 = id.clone();
+                self.toasts.push(Notice {
+                    title: "Encrypted drive found".into(),
+                    body: format!("{} - {} BitLocker \"{}\"", v.disk_model, crate::fs::human_size(v.part.byte_len()), v.display_name()),
+                    level: Level::Info,
+                    born: crate::time::uptime_ms(),
+                    buttons: alloc::vec![("Unlock".into(), Action::Unlock(id2)), ("Ignore".into(), Action::Nothing)],
+                    check: None,
+                    input: None,
+                    then: None,
+                });
+                continue;
+            }
             if v.is_boot || v.mount.is_some() || v.fs_type.is_none() {
                 continue;
             }
@@ -3426,7 +3507,7 @@ impl Desktop {
         if let Some(text) = &m.input {
             let f = Rect::new(r.x + 28, r.y + 74 + lines.len() as i32 * 20, r.w - 56, 38);
             // passwords are shown as dots
-            let text = if matches!(m.then, Some(AskThen::WifiPassword(_))) { "\u{2022}".repeat(text.chars().count()) } else { text.clone() };
+            let text = if matches!(m.then, Some(AskThen::WifiPassword(_) | AskThen::Unlock(_))) { "\u{2022}".repeat(text.chars().count()) } else { text.clone() };
             widgets::text_field(&mut self.back, th, f, &text, "", true, self.sys.blink);
         }
         if let Some((got, total)) = self.progress {

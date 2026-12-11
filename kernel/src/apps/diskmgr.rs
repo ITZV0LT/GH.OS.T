@@ -25,6 +25,8 @@ const T_BTN: u32 = 1000; // + volume index * 8 + button
 const T_FREE: u32 = 20000; // + free-space index
 /// The volume row's menu button.
 const B_MORE: u32 = 4;
+const B_UNLOCK: u32 = 5;
+const B_LOCK: u32 = 6;
 
 type Found = Vec<(String, Vec<crate::partition::Partition>, &'static str)>;
 
@@ -135,7 +137,8 @@ impl App for DiskManager {
                 bx -= 10;
                 name_w -= 106;
             }
-            if !d.write_protected && parted::disk_protected(d.id).is_none() {
+            // (an unlocked BitLocker volume is one volume: it can be formatted, not partitioned)
+            if !d.write_protected && d.bus != Bus::Unlocked && parted::disk_protected(d.id).is_none() {
                 bx -= 110;
                 let b = Rect::new(bx, y, 110, 32);
                 self.hits.add(b, T_ERASE + d.id);
@@ -170,7 +173,10 @@ impl App for DiskManager {
                 let row = Rect::new(x, y, w, if v.write_refusal.is_some() { 74 } else { 52 });
                 cv.round_rect(row, th.radius.min(8), th.surface2, 255);
                 cv.round_rect(Rect::new(row.x + 12, row.y + 21, 10, 10), 2, palette[k % palette.len()], 255);
-                let mut buttons: Vec<(&str, u32, bool)> = if v.mount.is_some() {
+                let unlocked = crate::storage::unlock::unlocked_disk(&v.id);
+                let mut buttons: Vec<(&str, u32, bool)> = if v.bitlocker.is_some() {
+                    if unlocked.is_some() { alloc::vec![("Lock", B_LOCK, false)] } else { alloc::vec![("Unlock", B_UNLOCK, true)] }
+                } else if v.mount.is_some() {
                     if v.is_boot { alloc::vec![("Open", 0, true)] } else { alloc::vec![("Unmount", 3, false), ("Open", 0, true)] }
                 } else if v.fs_type.is_some() {
                     let mut b = alloc::vec![("Read-only", 2, false)];
@@ -188,7 +194,7 @@ impl App for DiskManager {
                 // the text gets whatever the buttons leave
                 let buttons_w: i32 = buttons.iter().map(|b| font::width(b.0, Style::Bold) + 34).sum();
                 let text_w = row.w - 34 - 16 - buttons_w;
-                let fs_name = v.fs_type.or(v.part.fs).unwrap_or("Unknown / raw");
+                let fs_name = if v.bitlocker.is_some() { "BitLocker" } else { v.fs_type.or(v.part.fs).unwrap_or("Unknown / raw") };
                 let title = format!("{}  ·  {}  ·  {}", v.display_name(), fs_name, fs::human_size(v.part.byte_len()));
                 font::draw_fit(cv, row.x + 34, row.y + 8, &title, th.text, Style::Bold, text_w);
                 let mut status = format!("#{} {}", v.part.index, v.part.type_name);
@@ -199,6 +205,14 @@ impl App for DiskManager {
                     status.push_str("  ·  GH.OS.T boot drive");
                 }
                 match &v.mount {
+                    _ if v.bitlocker.is_some() => {
+                        let b = v.bitlocker.as_ref().unwrap();
+                        match unlocked {
+                            Some(d) => status.push_str(&format!("  ·  unlocked: its files are on disk{d} below")),
+                            None if b.suspended() => status.push_str("  ·  encrypted, BitLocker suspended (no password needed)"),
+                            None => status.push_str(&format!("  ·  locked ({})", b.method_name())),
+                        }
+                    }
                     Some(m) => status.push_str(&format!("  ·  mounted at {m} ({})", if v.read_only { "read-only" } else { "read-write" })),
                     None if v.fs_type.is_none() => status.push_str("  ·  no driver yet"),
                     None => status.push_str("  ·  not mounted"),
@@ -327,6 +341,8 @@ impl App for DiskManager {
                                 }
                                 1 => sys.actions.push(Action::MountVolume { id, choice: Choice::Open, remember: false }),
                                 2 => sys.actions.push(Action::MountVolume { id, choice: Choice::ReadOnly, remember: false }),
+                                B_UNLOCK => sys.actions.push(Action::Unlock(id)),
+                                B_LOCK => sys.actions.push(Action::LockDrive(id)),
                                 B_MORE => {
                                     if let Some(v) = volumes::find(&id) {
                                         let why = parted::protected(&v);

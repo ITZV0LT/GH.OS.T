@@ -4,6 +4,7 @@
 //! [`FileSystem`] and get mounted under `/mnt/<volume>`.
 
 pub mod apfs;
+pub mod bitlocker;
 pub mod diskfs;
 pub mod exfat;
 pub mod ext4;

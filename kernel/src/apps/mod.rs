@@ -226,6 +226,11 @@ pub enum Action {
     /// Check a volume for problems (with `fix`: repair them), after a "please wait".
     CheckVolume { id: String, fix: bool },
     CheckVolumeNow { id: String, fix: bool },
+    /// Unlock a BitLocker volume: asks for its password or recovery key (not when suspended).
+    Unlock(String),
+    UnlockNow { id: String, secret: String },
+    /// Lock an unlocked BitLocker volume again.
+    LockDrive(String),
     /// Delete a partition (by volume id).
     DeletePartition(String),
     /// Run an action once the next frame has been drawn (so a "please wait" shows first).
@@ -323,6 +328,8 @@ pub enum AskThen {
     SetTime,
     /// Path to save a bootable GH.OS.T ISO at.
     SaveIso,
+    /// Password or recovery key for a BitLocker volume.
+    Unlock(String),
     /// Name for the volume a disk operation makes.
     DiskOp(crate::storage::parted::Op, crate::storage::parted::FsKind),
     /// Size of a new partition in free space (first..=last LBA).

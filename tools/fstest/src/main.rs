@@ -27,6 +27,8 @@ mod ntfs;
 mod hfsplus;
 #[path = "../../../kernel/src/fs/hfsuni.rs"]
 mod hfsuni;
+#[path = "../../../kernel/src/fs/bitlocker.rs"]
+mod bitlocker;
 #[path = "../../../kernel/src/fs/apfs.rs"]
 mod apfs;
 
@@ -36,12 +38,46 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::exit;
 
-struct Img {
+/// A volume image: the file itself, or (GHOST_UNLOCK=<password or recovery key>, or "-" for a
+/// suspended drive) the plain volume inside a BitLocker-encrypted one.
+enum Img {
+    Raw(RawImg),
+    Locked(Box<bitlocker::BitLocker<RawImg>>),
+}
+
+struct RawImg {
     f: File,
     len: u64,
 }
 
 impl ByteIo for Img {
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+        match self {
+            Img::Raw(r) => r.read_at(off, buf),
+            Img::Locked(b) => b.read_at(off, buf),
+        }
+    }
+    fn write_at(&mut self, off: u64, data: &[u8]) -> Result<(), String> {
+        match self {
+            Img::Raw(r) => r.write_at(off, data),
+            Img::Locked(b) => b.write_at(off, data),
+        }
+    }
+    fn size(&self) -> u64 {
+        match self {
+            Img::Raw(r) => r.size(),
+            Img::Locked(b) => b.size(),
+        }
+    }
+    fn flush(&mut self) -> Result<(), String> {
+        match self {
+            Img::Raw(r) => r.flush(),
+            Img::Locked(b) => b.flush(),
+        }
+    }
+}
+
+impl ByteIo for RawImg {
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {
         if off + buf.len() as u64 > self.len {
             return Err(format!("read past the end ({off} + {})", buf.len()));
@@ -362,10 +398,26 @@ impl Fs for ext4::Ext4<Img> {
     }
 }
 
-fn img(path: &str) -> Img {
+fn raw_img(path: &str) -> RawImg {
     let f = OpenOptions::new().read(true).write(true).open(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    Img { f, len }
+    RawImg { f, len }
+}
+
+/// The key material of the BitLocker volume unlocked once with GHOST_UNLOCK (unlocking is slow).
+static UNLOCKED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+fn img(path: &str) -> Img {
+    let Ok(secret) = std::env::var("GHOST_UNLOCK") else { return Img::Raw(raw_img(path)) };
+    // "-": no secret (a suspended drive; an empty variable doesn't survive the trip from WSL)
+    let secret = if secret == "-" { String::new() } else { secret };
+    let b = match UNLOCKED.get() {
+        Some(k) => bitlocker::BitLocker::reopen(raw_img(path), k),
+        None => bitlocker::BitLocker::unlock(raw_img(path), &secret).inspect(|b| {
+            let _ = UNLOCKED.set(b.key_material().to_vec());
+        }),
+    };
+    Img::Locked(Box::new(b.unwrap_or_else(|e| die(&format!("BitLocker: {e}")))))
 }
 
 fn open(path: &str) -> Box<dyn Fs> {
@@ -781,7 +833,7 @@ impl Torture {
 
 fn torture(image: &str, seed: u64, ops: usize) {
     let mut fs = open_rw(image);
-    let capacity = img(image).len;
+    let capacity = img(image).size();
     // start from whatever is on the volume
     let mut model = BTreeMap::new();
     for line in manifest(fs.as_mut()) {
@@ -883,6 +935,29 @@ fn main() {
             };
             r.unwrap_or_else(|e| die(&e));
             println!("formatted {} as {}", image, arg(3));
+        }
+        "bitlocker" => {
+            // fstest <image> bitlocker: what protects it; with GHOST_UNLOCK, also save the plain
+            // volume: fstest <image> bitlocker <out>
+            let mut raw = raw_img(image);
+            match bitlocker::probe(&mut raw) {
+                None => die("not BitLocker"),
+                Some(i) => println!("BitLocker, {}; protectors {:?}; \"{}\"", i.method_name(), i.protectors, i.description),
+            }
+            if let Some(out) = a.get(3) {
+                let mut v = img(image);
+                let mut f = File::create(out).unwrap_or_else(|e| die(&e.to_string()));
+                let mut off = 0;
+                let size = v.size();
+                let mut buf = vec![0u8; 1 << 20];
+                while off < size {
+                    let n = (size - off).min(buf.len() as u64) as usize;
+                    v.read_at(off, &mut buf[..n]).unwrap_or_else(|e| die(&e));
+                    f.write_all(&buf[..n]).unwrap();
+                    off += n as u64;
+                }
+                println!("saved the plain volume ({size} bytes) to {out}");
+            }
         }
         "check" | "repair" => {
             let mut fs = open(image);
