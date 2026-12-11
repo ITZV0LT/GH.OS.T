@@ -1,6 +1,6 @@
 //! fstest: run GH.OS.T's filesystem drivers (the kernel's own code) on raw volume images.
 //!
-//!   fstest <image> info | ls [path] | cat <path> [host-out] | manifest
+//!   fstest <image> info | ls [path] | cat <path> [host-out] | manifest | times
 //!   fstest <image> put <host-file> <path> | mkdir <path> | rm <path> | mv <from> <to>
 //!   fstest <image> torture <seed> <operations>
 //!   fstest <image> format <exfat|ext4|hfsplus|hfsx|ntfs> [label]
@@ -39,6 +39,8 @@ mod lvm;
 mod bitlocker;
 #[path = "../../../kernel/src/fs/apfs.rs"]
 mod apfs;
+#[path = "../../../kernel/src/fs/xfs.rs"]
+mod xfs;
 
 use fat::ByteIo;
 use std::collections::BTreeMap;
@@ -136,6 +138,8 @@ struct Node {
     name: String,
     is_dir: bool,
     size: u64,
+    /// Last modified (Unix seconds), where the driver's tests compare it.
+    mtime: Option<u64>,
 }
 
 /// What every driver offers here.
@@ -223,7 +227,7 @@ impl Fs for fat::FatFs<Img> {
         self.label.clone()
     }
     fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
-        Ok(fat::FatFs::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size as u64 }).collect())
+        Ok(fat::FatFs::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size as u64, mtime: None }).collect())
     }
     fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
         fat::FatFs::read(self, p)
@@ -255,7 +259,7 @@ impl Fs for exfat::ExFat<Img> {
         self.label.clone()
     }
     fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
-        Ok(exfat::ExFat::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+        Ok(exfat::ExFat::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size, mtime: None }).collect())
     }
     fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
         exfat::ExFat::read(self, p)
@@ -289,7 +293,7 @@ impl Fs for ntfs::Ntfs<Img> {
         self.label.clone()
     }
     fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
-        Ok(ntfs::Ntfs::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+        Ok(ntfs::Ntfs::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size, mtime: None }).collect())
     }
     fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
         ntfs::Ntfs::read(self, p)
@@ -326,7 +330,7 @@ impl Fs for hfsplus::HfsPlus<Img> {
         self.label.clone()
     }
     fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
-        Ok(hfsplus::HfsPlus::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+        Ok(hfsplus::HfsPlus::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size, mtime: None }).collect())
     }
     fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
         hfsplus::HfsPlus::read(self, p)
@@ -360,7 +364,7 @@ impl Fs for iso9660::Iso<Img> {
         self.label.clone()
     }
     fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
-        Ok(iso9660::Iso::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+        Ok(iso9660::Iso::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size, mtime: None }).collect())
     }
     fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
         iso9660::Iso::read(self, p)
@@ -375,7 +379,7 @@ impl Fs for udf::Udf<Img> {
         self.label.clone()
     }
     fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
-        Ok(udf::Udf::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+        Ok(udf::Udf::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size, mtime: None }).collect())
     }
     fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
         udf::Udf::read(self, p)
@@ -390,13 +394,42 @@ impl Fs for apfs::Apfs<Img> {
         self.label.clone()
     }
     fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
-        Ok(apfs::Apfs::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+        Ok(apfs::Apfs::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size, mtime: None }).collect())
     }
     fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
         apfs::Apfs::read(self, p)
     }
     fn want_write(&mut self) -> Result<(), String> {
         Err(self.write_refusal().unwrap_or("read-only").to_string())
+    }
+}
+
+impl Fs for xfs::Xfs<Img> {
+    fn kind(&self) -> String {
+        "XFS".into()
+    }
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
+        Ok(xfs::Xfs::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size, mtime: Some(e.mtime) }).collect())
+    }
+    fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
+        // in pieces, the way the kernel streams big files
+        let size = xfs::Xfs::stat(self, p)?.size as usize;
+        let mut out = vec![0u8; size];
+        let mut off = 0;
+        while off < size {
+            let n = xfs::Xfs::read_at(self, p, off as u64, &mut out[off..(off + 1_000_003).min(size)])?;
+            if n == 0 {
+                return Err("short read".into());
+            }
+            off += n;
+        }
+        Ok(out)
+    }
+    fn want_write(&mut self) -> Result<(), String> {
+        Err("GH.OS.T reads XFS but doesn't write it yet".into())
     }
 }
 
@@ -408,7 +441,7 @@ impl Fs for ext4::Ext4<Img> {
         self.label.clone()
     }
     fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
-        Ok(ext4::Ext4::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size }).collect())
+        Ok(ext4::Ext4::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size, mtime: None }).collect())
     }
     fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
         ext4::Ext4::read(self, p)
@@ -522,6 +555,11 @@ fn open(path: &str) -> Box<dyn Fs> {
             return Box::new(x);
         }
         Err(e) if !e.starts_with("not an APFS") => die(&format!("APFS: {e}")),
+        _ => {}
+    }
+    match xfs::Xfs::open(img(path)) {
+        Ok(x) => return Box::new(x),
+        Err(e) if !e.starts_with("not an XFS") => die(&format!("XFS: {e}")),
         _ => {}
     }
     if let Ok(x) = ext4::Ext4::open(img(path), now) {
@@ -1115,6 +1153,27 @@ fn main() {
         "manifest" => {
             let mut fs = open(image);
             for l in manifest(fs.as_mut()) {
+                println!("{l}");
+            }
+        }
+        "times" => {
+            // every entry's last-modified time, where the driver reports it: path<TAB>seconds
+            let mut fs = open(image);
+            let mut out = Vec::new();
+            let mut stack = vec!["/".to_string()];
+            while let Some(d) = stack.pop() {
+                for e in fs.list(&d).unwrap_or_else(|e| die(&e)) {
+                    let p = join(&d, &e.name);
+                    if let Some(t) = e.mtime {
+                        out.push(format!("{p}	{t}"));
+                    }
+                    if e.is_dir {
+                        stack.push(p);
+                    }
+                }
+            }
+            out.sort();
+            for l in out {
                 println!("{l}");
             }
         }

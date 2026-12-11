@@ -19,6 +19,7 @@ pub mod ntfs;
 pub mod media;
 pub mod ramfs;
 pub mod udf;
+pub mod xfs;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
