@@ -352,12 +352,9 @@ impl ImageDisk {
         chunks.retain(|c| c.count > 0);
         chunks.sort_by_key(|c| c.sector);
         let size = chunks.last().map(|c| (c.sector + c.count) * 512).ok_or("this .dmg is empty")?;
-        if let Some(c) = chunks.iter().find(|c| matches!(c.kind, 0x8000_0006 | 0x8000_0007 | 0x8000_0008)) {
-            let what = match c.kind {
-                0x8000_0006 => "bzip2",
-                _ => "LZFSE or LZMA",
-            };
-            return Err(format!("this .dmg is compressed with {what}; GH.OS.T opens raw, zlib and ADC images so far"));
+        if let Some(c) = chunks.iter().find(|c| matches!(c.kind, 0x8000_0006 | 0x8000_0008)) {
+            let what = if c.kind == 0x8000_0006 { "bzip2" } else { "LZMA" };
+            return Err(format!("this .dmg is compressed with {what}; GH.OS.T opens raw, zlib, LZFSE and ADC images so far"));
         }
         Ok((Layout::Dmg { chunks, cache: None }, size))
     }
@@ -424,6 +421,11 @@ impl ImageDisk {
                                 let mut d = match c.kind {
                                     0x8000_0005 => miniz_oxide::inflate::decompress_to_vec_zlib(&z).map_err(|_| "corrupt .dmg data".to_string())?,
                                     0x8000_0004 => adc(&z, want)?,
+                                    0x8000_0007 => {
+                                        let mut d = Vec::with_capacity(want);
+                                        crate::fs::lzfse::lzfse(&z, &mut d, want).map_err(|_| "corrupt .dmg data".to_string())?;
+                                        d
+                                    }
                                     k => return Err(format!("unsupported .dmg chunk type {k:#x}")),
                                 };
                                 d.resize(want, 0);

@@ -6,6 +6,7 @@
 pub mod apfs;
 pub mod bitlocker;
 pub mod btrfs;
+pub mod decmpfs;
 pub mod diskfs;
 pub mod exfat;
 pub mod ext4;
@@ -14,6 +15,7 @@ pub mod hfsplus;
 pub mod hfsuni;
 pub mod iso9660;
 pub mod luks;
+pub mod lzfse;
 pub mod lvm;
 pub mod magic;
 pub mod ntfs;

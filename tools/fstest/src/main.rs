@@ -5,6 +5,8 @@
 //!   fstest <image> torture <seed> <operations>
 //!   fstest <image> format <exfat|ext4|hfsplus|hfsx|ntfs> [label]
 //!   fstest <image> check | repair
+//!   fstest <stream> unlzfse|unlzvn <out> [size]
+//!   fstest <decmpfs header> decmpfs <resource fork|-> <out> [offset length]
 //!
 //! `manifest` prints every file as "path<TAB>size<TAB>crc32" (folders as "path/<TAB>-<TAB>-"),
 //! sorted, so tools/testdisks/fs-crosstest.sh can compare it with what Linux sees. `torture`
@@ -39,6 +41,10 @@ mod lvm;
 mod bitlocker;
 #[path = "../../../kernel/src/fs/apfs.rs"]
 mod apfs;
+#[path = "../../../kernel/src/fs/decmpfs.rs"]
+mod decmpfs;
+#[path = "../../../kernel/src/fs/lzfse.rs"]
+mod lzfse;
 #[path = "../../../kernel/src/fs/xfs.rs"]
 mod xfs;
 #[path = "../../../kernel/src/fs/btrfs.rs"]
@@ -1191,6 +1197,22 @@ fn main() {
             for l in manifest(fs.as_mut()) {
                 println!("{l}");
             }
+        }
+        // the decompressors on their own: <input> unlzfse|unlzvn <output> [size], and a macOS
+        // compressed file from its decmpfs header and resource fork ("-": none), whole or a range
+        "unlzfse" | "unlzvn" => {
+            let src = std::fs::read(image).unwrap_or_else(|e| die(&e.to_string()));
+            let mut out = Vec::new();
+            let r = if a[2] == "unlzfse" { lzfse::lzfse(&src, &mut out, 1 << 31) } else { lzfse::lzvn(&src, &mut out, 0, arg(4).parse().unwrap_or(1 << 31)) };
+            r.unwrap_or_else(|e| die(&e));
+            std::fs::write(arg(3), &out).unwrap_or_else(|e| die(&e.to_string()));
+        }
+        "decmpfs" => {
+            let h = std::fs::read(image).unwrap_or_else(|e| die(&e.to_string()));
+            let rsrc = arg(3);
+            let (off, len) = (a.get(5).and_then(|x| x.parse().ok()).unwrap_or(0u64), a.get(6).and_then(|x| x.parse().ok()).unwrap_or(usize::MAX));
+            let out = decmpfs::read(&h, || Ok((rsrc != "-").then(|| std::fs::read(rsrc).unwrap_or_else(|e| die(&e.to_string())))), off, len).unwrap_or_else(|e| die(&e));
+            std::fs::write(arg(4), &out).unwrap_or_else(|e| die(&e.to_string()));
         }
         "times" => {
             // every entry's last-modified time, where the driver reports it: path<TAB>seconds

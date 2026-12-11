@@ -2,9 +2,9 @@
 //!
 //! The newest valid checkpoint (Fletcher-64 checked), the container's and each volume's object
 //! maps, and each volume's file-system B-tree: folders, files and their extents, symlinks, hard
-//! links, zlib-compressed files (decmpfs). A container with several volumes (Data, Preboot,
-//! Recovery...) shows one folder per volume. FileVault-encrypted volumes and LZVN/LZFSE-compressed
-//! files say why they can't be opened.
+//! links, files macOS compressed (decmpfs: zlib, LZVN, LZFSE). A container with several volumes
+//! (Data, Preboot, Recovery...) shows one folder per volume. FileVault-encrypted volumes open
+//! with a user's password or the recovery key.
 
 // Shared with host tools, which use parts the kernel does not.
 #![allow(dead_code)]
@@ -13,7 +13,6 @@ use super::fat::ByteIo;
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -680,7 +679,7 @@ impl<D: ByteIo> Apfs<D> {
             return Ok(t[..t.len().min(max)].to_vec());
         }
         if le32(&ino, 68) & 0x20 != 0 {
-            return self.decmpfs(&v, id, max as u64);
+            return self.decmpfs(&v, id, 0, max);
         }
         let stream = le64(&ino, 8);
         let size = Self::inode_size(&ino);
@@ -696,8 +695,14 @@ impl<D: ByteIo> Apfs<D> {
         if mode == 0x4000 {
             return Err("is a directory".into());
         }
-        if mode == 0xA000 || le32(&ino, 68) & 0x20 != 0 {
-            // symlinks and compressed files: whole, then the range
+        if le32(&ino, 68) & 0x20 != 0 && mode != 0xA000 {
+            // compressed: just the pieces holding the range are unpacked
+            let part = self.decmpfs(&v, id, off, buf.len())?;
+            buf[..part.len()].copy_from_slice(&part);
+            return Ok(part.len());
+        }
+        if mode == 0xA000 {
+            // a symlink: whole, then the range
             let all = self.read_head(path, (off + buf.len() as u64) as usize)?;
             let s = (off as usize).min(all.len());
             let n = (all.len() - s).min(buf.len());
@@ -749,50 +754,10 @@ impl<D: ByteIo> Apfs<D> {
         Ok(buf.len())
     }
 
-    fn decmpfs(&mut self, v: &Vol, id: u64, max: u64) -> Result<Vec<u8>, String> {
+    /// Part of a file compressed by macOS (decmpfs): its data is in the attribute, or in the
+    /// resource fork (an attribute of its own on APFS).
+    fn decmpfs(&mut self, v: &Vol, id: u64, off: u64, len: usize) -> Result<Vec<u8>, String> {
         let h = self.xattr(v, id, "com.apple.decmpfs")?.ok_or("compressed file without its header")?;
-        if h.len() < 16 || &h[0..4] != b"fpmc" {
-            return Err("corrupt compressed file header".into());
-        }
-        let ty = le32(&h, 4);
-        let size = le64(&h, 8);
-        let inflate = |b: &[u8]| -> Result<Vec<u8>, String> {
-            if b.first().is_some_and(|&x| x & 0x0F == 0x0F) {
-                return Ok(b[1..].to_vec());
-            }
-            miniz_oxide::inflate::decompress_to_vec_zlib(b).map_err(|_| "corrupt compressed file".to_string())
-        };
-        let mut out = match ty {
-            3 => inflate(&h[16..])?,
-            4 => {
-                let r = self.xattr(v, id, "com.apple.ResourceFork")?.ok_or("compressed file without its data")?;
-                if r.len() < 0x104 + 4 {
-                    return Err("corrupt compressed file".into());
-                }
-                let base = u32::from_be_bytes([r[0], r[1], r[2], r[3]]) as usize + 4;
-                let count = le32(&r, base) as usize;
-                let mut out = Vec::new();
-                for i in 0..count {
-                    let e = base + 4 + i * 8;
-                    if e + 8 > r.len() {
-                        break;
-                    }
-                    let (off, len) = (le32(&r, e) as usize, le32(&r, e + 4) as usize);
-                    if base + off + len > r.len() {
-                        return Err("corrupt compressed file".into());
-                    }
-                    out.extend(inflate(&r[base + off..base + off + len])?);
-                    if out.len() as u64 >= max {
-                        break;
-                    }
-                }
-                out
-            }
-            7 | 8 => return Err("this file is compressed with LZVN; GH.OS.T can't open it yet".into()),
-            11 | 12 => return Err("this file is compressed with LZFSE; GH.OS.T can't open it yet".into()),
-            t => return Err(format!("this file uses macOS compression type {t}; GH.OS.T can't open it yet")),
-        };
-        out.truncate(size.min(max) as usize);
-        Ok(out)
+        super::decmpfs::read(&h, || self.xattr(v, id, "com.apple.ResourceFork"), off, len)
     }
 }

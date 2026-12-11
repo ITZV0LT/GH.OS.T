@@ -1,8 +1,8 @@
 //! HFS+ and HFSX (Macs before APFS, Mac-formatted USB drives, older Time Machine disks): read
 //! and write. Self-contained like `fat.rs` so host tools can test it.
 //!
-//! Reading: the catalog and extents-overflow B-trees, file hard links, zlib-compressed files
-//! (decmpfs). Names are stored decomposed and shown composed, as macOS does.
+//! Reading: the catalog and extents-overflow B-trees, file hard links, files macOS compressed
+//! (decmpfs: zlib, LZVN, LZFSE). Names are stored decomposed and shown composed, as macOS does.
 //! Writing: create, overwrite, mkdir, delete, rename and move. B-tree nodes are split and freed
 //! as needed (index keys always the first key of their child), the allocation bitmap, counters
 //! and both volume headers are kept right. GH.OS.T only writes a volume macOS unmounted
@@ -852,7 +852,7 @@ impl<D: ByteIo> HfsPlus<D> {
             None => (d.to_vec(), be32(d, 8)),
         };
         if d[41] & 0x20 != 0 {
-            return self.decmpfs(cnid, max);
+            return self.decmpfs(&d, cnid, 0, max.min(usize::MAX as u64) as usize);
         }
         let fork = self.full_fork(&d[88..168], cnid, 0)?;
         let size = fork.size.min(max);
@@ -934,62 +934,27 @@ impl<D: ByteIo> HfsPlus<D> {
     }
 
     fn compressed_size(&mut self, cnid: u32) -> Option<u64> {
-        let h = self.xattr(cnid, "com.apple.decmpfs").ok()??;
-        (h.len() >= 16 && &h[0..4] == b"fpmc").then(|| u64::from_le_bytes(h[8..16].try_into().unwrap()))
+        super::decmpfs::size(&self.xattr(cnid, "com.apple.decmpfs").ok()??)
     }
 
-    /// A file compressed by macOS (decmpfs): zlib, inline or in the resource fork.
-    fn decmpfs(&mut self, cnid: u32, max: u64) -> Result<Vec<u8>, String> {
+    /// Part of a file compressed by macOS (decmpfs): its data is in the attribute, or in the
+    /// file's resource fork.
+    fn decmpfs(&mut self, d: &[u8], cnid: u32, off: u64, len: usize) -> Result<Vec<u8>, String> {
         let h = self.xattr(cnid, "com.apple.decmpfs")?.ok_or("compressed file without its header")?;
-        if h.len() < 16 || &h[0..4] != b"fpmc" {
-            return Err("corrupt compressed file header".into());
-        }
-        let ty = u32::from_le_bytes(h[4..8].try_into().unwrap());
-        let size = u64::from_le_bytes(h[8..16].try_into().unwrap());
-        if size > 1 << 31 {
-            return Err("file too large to open in one piece yet".into());
-        }
-        let inflate = |b: &[u8]| -> Result<Vec<u8>, String> {
-            if b.first().is_some_and(|&x| x & 0x0F == 0x0F) {
-                return Ok(b[1..].to_vec()); // stored, not compressed
-            }
-            miniz_oxide::inflate::decompress_to_vec_zlib(b).map_err(|_| "corrupt compressed file".to_string())
-        };
-        let mut out = match ty {
-            3 => inflate(&h[16..])?,
-            4 => {
-                let rsrc = self.xattr(cnid, "com.apple.ResourceFork")?.ok_or("compressed file without its data")?;
-                if rsrc.len() < 0x104 + 4 {
-                    return Err("corrupt compressed file".into());
+        super::decmpfs::read(
+            &h,
+            || {
+                let fork = self.full_fork(&d[168..248], cnid, 0xFF)?;
+                if fork.size > 1 << 31 {
+                    return Err("file too large to open in one piece yet".into());
                 }
-                let data_off = be32(&rsrc, 0) as usize;
-                let base = data_off + 4;
-                let count = u32::from_le_bytes(rsrc[base..base + 4].try_into().unwrap()) as usize;
-                let mut out = Vec::with_capacity(size as usize);
-                for i in 0..count {
-                    let e = base + 4 + i * 8;
-                    if e + 8 > rsrc.len() {
-                        break;
-                    }
-                    let off = u32::from_le_bytes(rsrc[e..e + 4].try_into().unwrap()) as usize;
-                    let len = u32::from_le_bytes(rsrc[e + 4..e + 8].try_into().unwrap()) as usize;
-                    let s = base + off;
-                    if s + len > rsrc.len() {
-                        return Err("corrupt compressed file".into());
-                    }
-                    out.extend(inflate(&rsrc[s..s + len])?);
-                    if out.len() as u64 >= max {
-                        break;
-                    }
-                }
-                out
-            }
-            7 | 8 => return Err("this file is compressed with LZVN; GH.OS.T can't open it yet".into()),
-            11 | 12 => return Err("this file is compressed with LZFSE; GH.OS.T can't open it yet".into()),
-            t => return Err(format!("this file uses macOS compression type {t}; GH.OS.T can't open it yet")),
-        };
-        out.truncate(size.min(max) as usize);
-        Ok(out)
+                let mut r = vec![0u8; fork.size as usize];
+                self.read_fork(&fork, 0, &mut r)?;
+                Ok(Some(r))
+            },
+            off,
+            len,
+        )
     }
 
     // ------------------------------------------------------------ writing: plumbing
@@ -1882,12 +1847,10 @@ impl<D: ByteIo> HfsPlus<D> {
             None => (d.clone(), be32(&d, 8)),
         };
         if d[41] & 0x20 != 0 {
-            // compressed: decompressed whole, then the range
-            let all = self.decmpfs(cnid, off + buf.len() as u64)?;
-            let s = (off as usize).min(all.len());
-            let n = (all.len() - s).min(buf.len());
-            buf[..n].copy_from_slice(&all[s..s + n]);
-            return Ok(n);
+            // compressed: just the pieces holding the range are unpacked
+            let part = self.decmpfs(&d, cnid, off, buf.len())?;
+            buf[..part.len()].copy_from_slice(&part);
+            return Ok(part.len());
         }
         let fork = self.full_fork(&d[88..168], cnid, 0)?;
         if off >= fork.size || buf.is_empty() {
