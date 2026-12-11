@@ -4,6 +4,7 @@
 //!   fstest <image> put <host-file> <path> | mkdir <path> | rm <path> | mv <from> <to>
 //!   fstest <image> torture <seed> <operations>
 //!   fstest <image> format <exfat|ext4|hfsplus|hfsx> [label]
+//!   fstest <image> check | repair
 //!
 //! `manifest` prints every file as "path<TAB>size<TAB>crc32" (folders as "path/<TAB>-<TAB>-"),
 //! sorted, so tools/testdisks/fs-crosstest.sh can compare it with what Linux sees. `torture`
@@ -117,8 +118,9 @@ trait Fs {
     fn case_sensitive(&self) -> bool {
         false
     }
-    /// The driver's own consistency check, where it has one (None = no checker).
-    fn check(&mut self) -> Option<Vec<String>> {
+    /// The driver's own consistency check, where it has one (None = no checker). With `fix`,
+    /// it repairs what it can.
+    fn check(&mut self, _fix: bool) -> Option<Result<fat::Checked, String>> {
         None
     }
     /// Files can be written in pieces and read in ranges.
@@ -229,6 +231,9 @@ impl Fs for exfat::ExFat<Img> {
         exfat::ExFat::rename(self, a, b)
     }
     streams!(exfat::ExFat<Img>);
+    fn check(&mut self, fix: bool) -> Option<Result<fat::Checked, String>> {
+        Some(exfat::ExFat::check(self, fix))
+    }
 }
 
 impl Fs for ntfs::Ntfs<Img> {
@@ -260,8 +265,11 @@ impl Fs for ntfs::Ntfs<Img> {
         ntfs::Ntfs::rename(self, a, b)
     }
     streams!(ntfs::Ntfs<Img>);
-    fn check(&mut self) -> Option<Vec<String>> {
-        Some(ntfs::Ntfs::check(self))
+    fn check(&mut self, fix: bool) -> Option<Result<fat::Checked, String>> {
+        if fix {
+            return Some(Err("the NTFS checker doesn't repair".into()));
+        }
+        Some(Ok(fat::Checked { problems: ntfs::Ntfs::check(self), fixed: Vec::new() }))
     }
 }
 
@@ -873,16 +881,23 @@ fn main() {
             r.unwrap_or_else(|e| die(&e));
             println!("formatted {} as {}", image, arg(3));
         }
-        "check" => {
+        "check" | "repair" => {
             let mut fs = open(image);
-            match fs.check() {
+            match fs.check(arg(2) == "repair") {
                 None => println!("{}: no built-in checker", fs.kind()),
-                Some(p) if p.is_empty() => println!("{}: clean", fs.kind()),
-                Some(p) => {
-                    for l in p.iter().take(40) {
-                        println!("{l}");
+                Some(Err(e)) => die(&e),
+                Some(Ok(c)) => {
+                    for l in &c.fixed {
+                        println!("fixed: {l}");
                     }
-                    die(&format!("{} problems", p.len()));
+                    for l in c.problems.iter().take(40) {
+                        println!("problem: {l}");
+                    }
+                    if c.problems.is_empty() {
+                        println!("{}: clean", fs.kind());
+                    } else {
+                        die(&format!("{} problems", c.problems.len()));
+                    }
                 }
             }
         }

@@ -690,6 +690,60 @@ impl Desktop {
                     }
                 }
             }
+            Action::CheckVolume { id, fix } => {
+                let name = crate::storage::volumes::find(&id).map(|v| v.display_name()).unwrap_or_default();
+                let (title, body) = if fix {
+                    (format!("Repairing \"{name}\"..."), String::from("Checking every folder and file, and putting right what's wrong. Don't unplug the drive."))
+                } else {
+                    (format!("Checking \"{name}\"..."), String::from("Looking through every folder and file. Nothing is changed."))
+                };
+                self.modal = Some(Notice { title, body, level: Level::Info, born: 0, buttons: Vec::new(), check: None, input: None, then: None });
+                self.sys.actions.push(Action::Later(alloc::boxed::Box::new(Action::CheckVolumeNow { id, fix })));
+            }
+            Action::CheckVolumeNow { id, fix } => {
+                use crate::storage::volumes;
+                let v = volumes::find(&id);
+                let name = v.as_ref().map(|v| v.display_name()).unwrap_or_default();
+                let repairable = v.as_ref().is_some_and(|v| !v.is_boot && v.fs_type.is_some_and(volumes::can_repair));
+                let r = volumes::check(&mut self.sys.vfs, &id, fix);
+                self.modal = None;
+                let list = |lines: &[String]| {
+                    let mut s: String = lines.iter().take(8).map(|l| format!("\u{2022} {l}\n")).collect();
+                    if lines.len() > 8 {
+                        s.push_str(&format!("...and {} more\n", lines.len() - 8));
+                    }
+                    s
+                };
+                match r {
+                    Err(e) => self.sys.notify(if fix { "Couldn't repair the drive" } else { "Couldn't check the drive" }, &e, Level::Warning),
+                    Ok(c) if c.problems.is_empty() && c.fixed.is_empty() => {
+                        self.sys.notify("No problems found", &format!("\"{name}\" is in good order."), Level::Success);
+                    }
+                    Ok(c) if fix => {
+                        let mut body = String::new();
+                        if !c.fixed.is_empty() {
+                            body.push_str("Put right:\n");
+                            body.push_str(&list(&c.fixed));
+                        }
+                        if !c.problems.is_empty() {
+                            body.push_str("Still wrong (GH.OS.T leaves these alone; the drive stays read-only):\n");
+                            body.push_str(&list(&c.problems));
+                        }
+                        let title = if c.problems.is_empty() { format!("\"{name}\" is repaired") } else { format!("\"{name}\" is partly repaired") };
+                        self.sys.actions.push(Action::Prompt { title, body: body.trim_end().into(), buttons: alloc::vec![("OK".into(), Action::Nothing)] });
+                    }
+                    Ok(c) => {
+                        let mut body = list(&c.problems);
+                        let mut buttons = Vec::new();
+                        if repairable {
+                            body.push_str("GH.OS.T can try to repair this.");
+                            buttons.push(("Repair".into(), Action::CheckVolume { id: id.clone(), fix: true }));
+                        }
+                        buttons.push(("Close".into(), Action::Nothing));
+                        self.sys.actions.push(Action::Prompt { title: format!("Problems on \"{name}\""), body: body.trim_end().into(), buttons });
+                    }
+                }
+            }
             Action::DeletePartition(id) => match crate::storage::parted::delete(&mut self.sys.vfs, &id) {
                 Ok(()) => self.sys.notify("Partition deleted", "Its space is free for a new partition.", Level::Success),
                 Err(e) => self.sys.notify("Couldn't delete the partition", &e, Level::Warning),

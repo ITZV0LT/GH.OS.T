@@ -295,6 +295,50 @@ pub fn unmount(vfs: &mut Vfs, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Filesystems GH.OS.T can check (and the ones it can also repair).
+pub fn can_check(fs_type: &str) -> bool {
+    matches!(fs_type, "exFAT" | "NTFS")
+}
+
+pub fn can_repair(fs_type: &str) -> bool {
+    matches!(fs_type, "exFAT")
+}
+
+/// Check a volume for problems; with `fix`, repair them. A mounted volume is unmounted for a
+/// repair and mounted again afterwards (read-write, if that's allowed now).
+pub fn check(vfs: &mut Vfs, id: &str, fix: bool) -> Result<crate::fs::fat::Checked, String> {
+    let v = find(id).ok_or("volume not found")?;
+    if fix && v.is_boot {
+        return Err("GH.OS.T is running from this drive, so it can't repair it.".into());
+    }
+    let mounted = v.mount.is_some();
+    if fix && mounted {
+        unmount(vfs, id)?;
+    }
+    let shared = STATE.lock().open.iter().find(|(i, _)| *i == id).map(|(_, s)| s.clone());
+    let r = match shared {
+        // a mounted volume is checked through its own driver (it knows about files in use)
+        Some(s) if !fix => s.lock().fs().check(false),
+        _ => {
+            let (disk_id, part) = (v.disk_id, v.part.clone());
+            part_io(disk_id, &part).ok_or("disk is gone")?;
+            let mut drv = Driver::open(move || part_io(disk_id, &part).unwrap(), true)?;
+            let r = drv.fs().check(fix);
+            if let Some(d) = super::disk(v.disk_id) {
+                let _ = d.lock().flush();
+            }
+            r
+        }
+    };
+    if fix {
+        mark_dirty();
+        if mounted {
+            let _ = mount(vfs, id, true);
+        }
+    }
+    r.unwrap_or_else(|| Err(format!("GH.OS.T can't check {} drives yet.", v.fs_type.unwrap_or("these"))))
+}
+
 /// Flush every disk (before shutdown/restart).
 pub fn flush_all() {
     for (_, d) in super::disks() {

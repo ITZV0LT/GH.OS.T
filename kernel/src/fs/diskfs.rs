@@ -75,6 +75,11 @@ pub trait Fs: Send {
     fn write_in_place(&mut self, _path: &str, _off: u64, _data: &[u8]) -> Result<(), String> {
         Err("read-only filesystem".into())
     }
+    /// Look for problems (None = GH.OS.T has no checker for this filesystem); with `fix`,
+    /// repair what can be.
+    fn check(&mut self, _fix: bool) -> Option<Result<super::fat::Checked, String>> {
+        None
+    }
 }
 
 /// The streaming calls of a driver that has them.
@@ -223,6 +228,9 @@ impl Fs for ExFat<PartIo> {
     fn writable(&self) -> bool {
         !self.read_only
     }
+    fn check(&mut self, fix: bool) -> Option<Result<super::fat::Checked, String>> {
+        Some(ExFat::check(self, fix))
+    }
 }
 
 impl Fs for Ext4<PartIo> {
@@ -316,6 +324,12 @@ impl Fs for Ntfs<PartIo> {
     }
     fn writable(&self) -> bool {
         !self.read_only
+    }
+    fn check(&mut self, fix: bool) -> Option<Result<super::fat::Checked, String>> {
+        if fix {
+            return Some(Err("GH.OS.T checks NTFS drives but doesn't repair them yet; Windows can (chkdsk).".into()));
+        }
+        Some(Ok(super::fat::Checked { problems: Ntfs::check(self), fixed: alloc::vec::Vec::new() }))
     }
 }
 

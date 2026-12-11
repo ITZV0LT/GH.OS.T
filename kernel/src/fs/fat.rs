@@ -23,6 +23,30 @@ pub trait ByteIo {
     }
 }
 
+/// What a driver's check found: problems it couldn't fix (without `fix`: every problem it
+/// saw), and what it put right.
+#[derive(Default, Debug)]
+pub struct Checked {
+    pub problems: Vec<String>,
+    pub fixed: Vec<String>,
+}
+
+/// "12.5 MiB" (for check reports; whole-number maths, no floats).
+pub fn size_text(n: u64) -> String {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut u = 0;
+    let mut div = 1u64;
+    while u < units.len() - 1 && n / div >= 1024 {
+        div *= 1024;
+        u += 1;
+    }
+    if u == 0 {
+        return format!("{n} B");
+    }
+    let tenths = (n as u128 * 10 / div as u128) as u64;
+    format!("{}.{} {}", tenths / 10, tenths % 10, units[u])
+}
+
 /// A borrowed device works too (formatting runs a driver over the caller's device).
 impl<T: ByteIo + ?Sized> ByteIo for &mut T {
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {

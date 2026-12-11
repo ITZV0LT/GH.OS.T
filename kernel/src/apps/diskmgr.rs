@@ -330,7 +330,12 @@ impl App for DiskManager {
                                 B_MORE => {
                                     if let Some(v) = volumes::find(&id) {
                                         let why = parted::protected(&v);
-                                        let mut items = fs_menu("Format as", Op::Format { id: id.clone() }, why);
+                                        let mut items = Vec::new();
+                                        if v.fs_type.is_some_and(volumes::can_check) {
+                                            items.push(MenuItem::new("Check for problems", Action::CheckVolume { id: id.clone(), fix: false }));
+                                            items.push(MenuItem::sep());
+                                        }
+                                        items.extend(fs_menu("Format as", Op::Format { id: id.clone() }, why));
                                         if why.is_none() && v.part.type_name != "Whole disk" {
                                             items.push(MenuItem::sep());
                                             let name = v.display_name();

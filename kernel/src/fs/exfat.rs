@@ -9,8 +9,9 @@
 // Shared with host tools, which use parts the kernel does not.
 #![allow(dead_code)]
 
-use super::fat::ByteIo;
+use super::fat::{size_text, ByteIo, Checked};
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -68,6 +69,8 @@ pub struct ExFat<D: ByteIo> {
     flags: u16,
     /// Why this volume may only be read (None = writing is allowed).
     refusal: Option<String>,
+    /// The volume has an up-case table (without one, names compare by ASCII only).
+    has_upcase: bool,
     pub read_only: bool,
     bitmap_first: u32,
     bitmap_len: u64,
@@ -334,6 +337,7 @@ impl<D: ByteIo> ExFat<D> {
             upcase: Vec::new(),
             flags: le16(&b, 106),
             refusal: None,
+            has_upcase: false,
             read_only: true,
             bitmap_first: 0,
             bitmap_len: 0,
@@ -378,20 +382,25 @@ impl<D: ByteIo> ExFat<D> {
                 fs.upcase = (0..=0xFFFFu32).map(|c| if (b'a' as u32..=b'z' as u32).contains(&c) { c as u16 - 32 } else { c as u16 }).collect();
             }
         }
-        fs.refusal = if fs.flags & FLAG_DIRTY != 0 {
-            Some("This drive wasn't removed safely last time, so GH.OS.T only reads it. Let Windows scan and fix it (or run fsck.exfat), then GH.OS.T can write to it.".into())
+        fs.has_upcase = upcase.is_some();
+        fs.refusal = fs.why_read_only(&b);
+        Ok(fs)
+    }
+
+    fn why_read_only(&self, b: &[u8]) -> Option<String> {
+        if self.flags & FLAG_DIRTY != 0 {
+            Some("This drive wasn't removed safely last time, so GH.OS.T only reads it. Check it in Disk Manager (or let Windows scan and fix it), then GH.OS.T can write to it.".into())
         } else if b[110] != 1 {
             Some("This drive uses TexFAT (two FATs), which GH.OS.T reads but doesn't write.".into())
-        } else if fs.flags & 0x4 != 0 {
+        } else if self.flags & 0x4 != 0 {
             Some("This drive has recorded media failures, so GH.OS.T only reads it.".into())
         } else if b[105] != 1 {
             Some("This exFAT version is newer than GH.OS.T knows, so it only reads it.".into())
-        } else if fs.bitmap_first < 2 || fs.bitmap_len < (fs.clusters as u64).div_ceil(8) || upcase.is_none() {
+        } else if self.bitmap_first < 2 || self.bitmap_len < (self.clusters as u64).div_ceil(8) || !self.has_upcase {
             Some("This exFAT volume is missing its allocation bitmap or up-case table, so GH.OS.T only reads it.".into())
         } else {
             None
-        };
-        Ok(fs)
+        }
     }
 
     /// Why this volume can't be written (None = it can).
@@ -403,6 +412,192 @@ impl<D: ByteIo> ExFat<D> {
     pub fn set_read_only(&mut self, ro: bool) -> bool {
         self.read_only = ro || self.refusal.is_some();
         self.read_only == ro
+    }
+
+    // ------------------------------------------------------------ checking
+
+    /// Check every folder, file and the allocation bitmap. With `fix`, put right what can be:
+    /// entry checksums, clusters the bitmap has wrong, the in-use figure and, when nothing is
+    /// left wrong, the "not removed safely" flag (so GH.OS.T can write to the drive again).
+    pub fn check(&mut self, fix: bool) -> Result<Checked, String> {
+        if !self.pending.is_empty() || self.changes > 0 {
+            return Err("files are still being written".into());
+        }
+        let mut out = Checked::default();
+        let n = self.clusters as usize;
+        let cb = self.cluster_bytes;
+        let mut seen = vec![0u8; n.div_ceil(8)];
+        // mark clusters as claimed; how many were claimed already
+        fn claim(seen: &mut [u8], cl: &[u32]) -> usize {
+            let mut again = 0;
+            for &c in cl {
+                let i = (c - 2) as usize;
+                if seen[i / 8] & (1 << (i % 8)) != 0 {
+                    again += 1;
+                }
+                seen[i / 8] |= 1 << (i % 8);
+            }
+            again
+        }
+        let shown = |p: &str| if p.is_empty() { String::from("the top folder") } else { format!("\"{p}\"") };
+        let mut sums: Vec<(u64, u16, String)> = Vec::new();
+        let mut stack = vec![(self.root_ref(), String::new())];
+        while let Some((d, path)) = stack.pop() {
+            let (cl, raw) = match self.dir_raw(d) {
+                Ok(x) => x,
+                Err(e) => {
+                    out.problems.push(format!("{}: {e}", shown(&path)));
+                    continue;
+                }
+            };
+            if claim(&mut seen, &cl) > 0 {
+                out.problems.push(format!("{} shares clusters with another file", shown(&path)));
+            }
+            let count = raw.len() / 32;
+            let mut i = 0;
+            while i < count {
+                let s = &raw[i * 32..i * 32 + 32];
+                match s[0] {
+                    0 => break,
+                    0x81 | 0x82 if path.is_empty() => {
+                        let what = if s[0] == 0x81 { "the allocation bitmap" } else { "the up-case table" };
+                        match self.chain(le32(s, 20), Some(le64(s, 24)), false) {
+                            Ok(c) if claim(&mut seen, &c) > 0 => out.problems.push(format!("{what} shares clusters with a file")),
+                            Ok(_) => {}
+                            Err(e) => out.problems.push(format!("{what}: {e}")),
+                        }
+                        i += 1;
+                    }
+                    0x85 => {
+                        let sec = s[1] as usize;
+                        let stream_ok = sec >= 2 && i + sec < count && raw[(i + 1) * 32] == 0xC0;
+                        if !stream_ok {
+                            out.problems.push(format!("{}: a damaged entry", shown(&path)));
+                            i += 1;
+                            continue;
+                        }
+                        let set = &raw[i * 32..(i + 1 + sec) * 32];
+                        let stream = &set[32..64];
+                        let name_len = stream[3] as usize;
+                        let mut units = Vec::new();
+                        for e in set[64..].chunks(32).take_while(|e| e[0] == 0xC1) {
+                            units.extend((0..15).map(|j| le16(e, 2 + j * 2)));
+                        }
+                        units.truncate(name_len);
+                        let name: String = char::decode_utf16(units).map(|r| r.unwrap_or('?')).collect();
+                        let full = if path.is_empty() { name } else { format!("{path}/{name}") };
+                        let sum = set_checksum(set);
+                        if sum != le16(set, 2) {
+                            sums.push((self.entry_offset(&cl, i * 32) + 2, sum, full.clone()));
+                        }
+                        let (first, size, valid) = (le32(stream, 20), le64(stream, 24), le64(stream, 8));
+                        let contiguous = stream[1] & 0x02 != 0;
+                        let is_dir = le16(set, 4) & ATTR_DIR != 0;
+                        if valid > size {
+                            out.problems.push(format!("{}: more valid data than its size", shown(&full)));
+                        }
+                        if size > 0 && first == 0 {
+                            out.problems.push(format!("{} has a size but no clusters", shown(&full)));
+                        } else if size > 0 && !is_dir {
+                            // (a folder's clusters are counted when it is walked)
+                            match self.chain(first, Some(size), contiguous) {
+                                Ok(c) => {
+                                    if (c.len() as u64) < size.div_ceil(cb) {
+                                        out.problems.push(format!("{} is shorter than its size", shown(&full)));
+                                    }
+                                    if claim(&mut seen, &c) > 0 {
+                                        out.problems.push(format!("{} shares clusters with another file (cross-linked)", shown(&full)));
+                                    }
+                                }
+                                Err(e) => out.problems.push(format!("{}: {e}", shown(&full))),
+                            }
+                        }
+                        if is_dir && size > 0 && first != 0 {
+                            stack.push((DirRef { first, contiguous, len: Some(size) }, full));
+                        }
+                        i += 1 + sec;
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+        // the bitmap against what the files use
+        let bcl = self.chain(self.bitmap_first, Some(self.bitmap_len), false)?;
+        let bitmap = self.read_clusters(&bcl, Some(self.bitmap_len))?;
+        let mut good = bitmap.clone();
+        let (mut unmarked, mut lost) = (0u64, 0u64);
+        for c in 0..n {
+            let used = bitmap[c / 8] & (1 << (c % 8)) != 0;
+            let claimed = seen[c / 8] & (1 << (c % 8)) != 0;
+            if claimed && !used {
+                unmarked += 1;
+                good[c / 8] |= 1 << (c % 8);
+            } else if used && !claimed {
+                lost += 1;
+                good[c / 8] &= !(1 << (c % 8));
+            }
+        }
+        let unfixable = !out.problems.is_empty();
+        // with damage elsewhere, a damaged file's clusters look lost: they stay marked in use
+        if unfixable {
+            for c in 0..n {
+                good[c / 8] |= bitmap[c / 8] & (1 << (c % 8));
+            }
+        }
+        let human = |k: u64| size_text(k * cb);
+        let mut fixable: Vec<(String, String)> = Vec::new();
+        for (_, _, f) in &sums {
+            fixable.push((format!("{}: wrong entry checksum", shown(f)), format!("{}: entry checksum corrected", shown(f))));
+        }
+        if unmarked > 0 {
+            fixable.push((
+                format!("{} used by files were marked free (new files could overwrite them)", human(unmarked)),
+                format!("{} used by files marked in use again", human(unmarked)),
+            ));
+        }
+        if lost > 0 && !unfixable {
+            fixable.push((format!("{} marked in use belong to no file", human(lost)), format!("{} of lost space freed", human(lost))));
+        }
+        let dirty = self.flags & FLAG_DIRTY != 0;
+        if !fix {
+            out.problems.extend(fixable.into_iter().map(|(p, _)| p));
+            if dirty && out.problems.is_empty() {
+                out.problems.push("The drive is marked as not removed safely (nothing else is wrong)".into());
+            }
+            return Ok(out);
+        }
+        self.broken = false;
+        for (off, sum, _) in &sums {
+            self.put(*off, &sum.to_le_bytes())?;
+        }
+        if good != bitmap {
+            for (k, &c) in bcl.iter().enumerate() {
+                let s = k * cb as usize;
+                let e = (s + cb as usize).min(good.len());
+                if s < e && good[s..e] != bitmap[s..e] {
+                    let off = self.cluster_offset(c);
+                    let bytes = good[s..e].to_vec();
+                    self.put(off, &bytes)?;
+                }
+            }
+        }
+        let used = (0..n).filter(|&c| good[c / 8] & (1 << (c % 8)) != 0).count() as u64;
+        self.put(112, &[(used * 100 / n.max(1) as u64) as u8])?;
+        self.dev.flush()?;
+        out.fixed.extend(fixable.into_iter().map(|(_, f)| f));
+        if out.problems.is_empty() && dirty {
+            self.set_flags(self.flags & !FLAG_DIRTY)?;
+            self.dev.flush()?;
+            out.fixed.push("Marked as removed safely: GH.OS.T can write to it again".into());
+        }
+        // the bitmap is read again on the next change
+        self.bitmap = Vec::new();
+        self.bitmap_dirty = None;
+        self.chain_cache = None;
+        let mut b = [0u8; 512];
+        self.dev.read_at(0, &mut b)?;
+        self.refusal = self.why_read_only(&b);
+        Ok(out)
     }
 
     // ------------------------------------------------------------ clusters

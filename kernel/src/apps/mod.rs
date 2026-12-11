@@ -223,6 +223,9 @@ pub enum Action {
     PartSize { disk: u32, first: u64, last: u64, kind: crate::storage::parted::FsKind },
     /// Do it (after the "please wait" screen is up).
     DiskOpNow(crate::storage::parted::Op, crate::storage::parted::FsKind, String),
+    /// Check a volume for problems (with `fix`: repair them), after a "please wait".
+    CheckVolume { id: String, fix: bool },
+    CheckVolumeNow { id: String, fix: bool },
     /// Delete a partition (by volume id).
     DeletePartition(String),
     /// Run an action once the next frame has been drawn (so a "please wait" shows first).
