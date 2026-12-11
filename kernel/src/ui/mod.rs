@@ -753,6 +753,15 @@ impl Desktop {
                 if suspended {
                     // BitLocker is suspended: no secret needed
                     self.sys.actions.push(Action::UnlockNow { id, secret: String::new() });
+                } else if v.encryption().is_none() && !v.locked.is_empty() {
+                    let which = if v.locked.len() == 1 { format!("volume \"{}\" is", v.locked[0]) } else { format!("volumes {} are", v.locked.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ")) };
+                    self.sys.actions.push(Action::Ask {
+                        title: format!("Unlock \"{}\"", v.display_name()),
+                        body: format!("This Mac drive's {which} encrypted (FileVault). Type the password of one of the Mac's users, or its recovery key."),
+                        initial: String::new(),
+                        ok: "Unlock".into(),
+                        then: AskThen::Unlock(id),
+                    });
                 } else if let Some(l) = &v.luks {
                     let mem = if l.memory_kib >= 256 * 1024 { format!(" Checking it borrows {} MiB of memory for a few seconds.", l.memory_kib / 1024) } else { String::new() };
                     self.sys.actions.push(Action::Ask {
@@ -775,6 +784,23 @@ impl Desktop {
             Action::UnlockNow { id, secret } => {
                 use crate::storage::volumes;
                 let name = volumes::find(&id).map(|v| v.display_name()).unwrap_or_default();
+                // encrypted inside its filesystem (APFS): unlocked in place
+                if volumes::find(&id).is_some_and(|v| v.encryption().is_none() && !v.locked.is_empty()) {
+                    let r = volumes::unlock_inside(&mut self.sys.vfs, &id, &secret);
+                    self.modal = None;
+                    match r {
+                        Ok(p) => {
+                            let left = volumes::find(&id).map(|v| v.locked).unwrap_or_default();
+                            let more = if left.is_empty() { String::new() } else { format!(" Still locked (another password): {}.", left.join(", ")) };
+                            self.sys.notify("Unlocked", &format!("\"{name}\" is open at {p}. Lock it again in Disk Manager.{more}"), Level::Success)
+                        }
+                        Err(e) => {
+                            crate::klog!("apfs: couldn't unlock {name}: {e}");
+                            self.sys.notify("Couldn't unlock the drive", &e, Level::Warning)
+                        }
+                    }
+                    return;
+                }
                 let r = crate::storage::unlock::unlock(&id, &secret);
                 self.modal = None;
                 match r {
@@ -797,6 +823,10 @@ impl Desktop {
                     }
                 }
             }
+            Action::LockDrive(id) if crate::storage::unlock::unlocked_disk(&id).is_none() && crate::storage::volumes::unlocked_inside(&id) => match crate::storage::volumes::lock_inside(&mut self.sys.vfs, &id) {
+                Ok(()) => self.sys.notify("Locked", "The drive's encrypted volumes are locked again; their keys are forgotten.", Level::Success),
+                Err(e) => self.sys.notify("Couldn't lock the drive", &e, Level::Warning),
+            },
             Action::LockDrive(id) => match crate::storage::unlock::lock(&mut self.sys.vfs, &id) {
                 Ok(()) => self.sys.notify("Locked", "The drive is encrypted again; its key is forgotten.", Level::Success),
                 Err(e) => self.sys.notify("Couldn't lock the drive", &e, Level::Warning),
@@ -1328,6 +1358,21 @@ impl Desktop {
                 self.toasts.push(Notice {
                     title: "Encrypted drive found".into(),
                     body: format!("{} - {} {kind} \"{}\"", v.disk_model, crate::fs::human_size(v.part.byte_len()), v.display_name()),
+                    level: Level::Info,
+                    born: crate::time::uptime_ms(),
+                    buttons: alloc::vec![("Unlock".into(), Action::Unlock(id2)), ("Ignore".into(), Action::Nothing)],
+                    check: None,
+                    input: None,
+                    then: None,
+                });
+                continue;
+            }
+            // a Mac drive with FileVault: unlocked (and opened) with a user's password
+            if !v.locked.is_empty() && !volumes::unlocked_inside(&id) && !v.is_boot && v.mount.is_none() && !(v.part.system && !settings::on("automount_hidden")) {
+                let id2 = id.clone();
+                self.toasts.push(Notice {
+                    title: "Encrypted drive found".into(),
+                    body: format!("{} - {} Mac drive (FileVault) \"{}\"", v.disk_model, crate::fs::human_size(v.part.byte_len()), v.display_name()),
                     level: Level::Info,
                     born: crate::time::uptime_ms(),
                     buttons: alloc::vec![("Unlock".into(), Action::Unlock(id2)), ("Ignore".into(), Action::Nothing)],

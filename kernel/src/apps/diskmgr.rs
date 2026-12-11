@@ -187,6 +187,19 @@ impl App for DiskManager {
                 } else {
                     Vec::new()
                 };
+                // a Mac drive with FileVault volumes: unlocked in place
+                let inside = crate::storage::volumes::unlocked_inside(&v.id);
+                if v.encryption().is_none() && !v.locked.is_empty() {
+                    if v.mount.is_none() {
+                        buttons.clear();
+                    }
+                    for b in buttons.iter_mut() {
+                        b.2 = false;
+                    }
+                    buttons.push(("Unlock", B_UNLOCK, true));
+                } else if inside {
+                    buttons.push(("Lock", B_LOCK, false));
+                }
                 // the right-most button: format, delete
                 if !v.is_boot && !d.write_protected {
                     buttons.insert(0, ("More", B_MORE, false));
@@ -222,6 +235,11 @@ impl App for DiskManager {
                     Some(m) => status.push_str(&format!("  ·  mounted at {m} ({})", if v.read_only { "read-only" } else { "read-write" })),
                     None if v.fs_type.is_none() => status.push_str("  ·  no driver yet"),
                     None => status.push_str("  ·  not mounted"),
+                }
+                if !v.locked.is_empty() {
+                    status.push_str(&format!("  ·  locked (FileVault): {}", v.locked.join(", ")));
+                } else if inside {
+                    status.push_str("  ·  FileVault unlocked");
                 }
                 let sc = if v.mount.is_some() { th.ok } else { th.dim };
                 font::draw_fit(cv, row.x + 34, row.y + 29, &status, sc, Style::Body, text_w);

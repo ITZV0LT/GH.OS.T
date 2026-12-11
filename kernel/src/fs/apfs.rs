@@ -10,6 +10,9 @@
 #![allow(dead_code)]
 
 use super::fat::ByteIo;
+use aes::cipher::generic_array::GenericArray;
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::{Aes128, Aes256};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -67,6 +70,9 @@ fn valid(b: &[u8]) -> bool {
 
 #[derive(Clone, Debug)]
 struct Vol {
+    /// Its place in the container's list (and in `keys`).
+    idx: usize,
+    uuid: [u8; 16],
     name: String,
     omap_root: u64,
     root_tree: u64,
@@ -83,6 +89,123 @@ pub struct Apfs<D: ByteIo> {
     xid: u64,
     vols: Vec<Vol>,
     pub label: String,
+    /// The container's UUID and where its keybag is (encrypted volumes' keys).
+    uuid: [u8; 16],
+    keylocker: (u64, u64),
+    /// Unlocked volumes' keys (XTS data and tweak keys, and their bytes), by volume.
+    keys: Vec<Option<(Aes128, Aes128, [u8; 32])>>,
+}
+
+/// A locked volume's message.
+const LOCKED: &str = "This Mac volume is encrypted: unlock it with its password (Disk Manager) to open it.";
+
+/// AES-XTS on one 512-byte unit (`tweak` is its number), in place.
+fn xts_decrypt(k1: &Aes128, k2: &Aes128, tweak: u64, s: &mut [u8]) {
+    let mut t = [0u8; 16];
+    t[..8].copy_from_slice(&tweak.to_le_bytes());
+    k2.encrypt_block(GenericArray::from_mut_slice(&mut t));
+    for blk in s.chunks_mut(16) {
+        for i in 0..16 {
+            blk[i] ^= t[i];
+        }
+        k1.decrypt_block(GenericArray::from_mut_slice(blk));
+        for i in 0..16 {
+            blk[i] ^= t[i];
+        }
+        let carry = t[15] >> 7;
+        for i in (1..16).rev() {
+            t[i] = t[i] << 1 | t[i - 1] >> 7;
+        }
+        t[0] = t[0] << 1 ^ if carry != 0 { 0x87 } else { 0 };
+    }
+}
+
+/// RFC 3394 AES key unwrap; None if the key is wrong (the check value doesn't come out).
+fn key_unwrap(kek: &[u8], wrapped: &[u8]) -> Option<Vec<u8>> {
+    if wrapped.len() < 24 || wrapped.len() % 8 != 0 {
+        return None;
+    }
+    let n = wrapped.len() / 8 - 1;
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&wrapped[..8]);
+    let mut r: Vec<[u8; 8]> = wrapped[8..].chunks(8).map(|c| c.try_into().unwrap()).collect();
+    let dec = |b: &mut [u8; 16]| -> Option<()> {
+        match kek.len() {
+            16 => Aes128::new(GenericArray::from_slice(kek)).decrypt_block(GenericArray::from_mut_slice(b)),
+            32 => Aes256::new(GenericArray::from_slice(kek)).decrypt_block(GenericArray::from_mut_slice(b)),
+            _ => return None,
+        }
+        Some(())
+    };
+    for j in (0..6).rev() {
+        for i in (0..n).rev() {
+            let t = (n * j + i + 1) as u64;
+            let mut b = [0u8; 16];
+            for k in 0..8 {
+                b[k] = a[k] ^ t.to_be_bytes()[k];
+            }
+            b[8..].copy_from_slice(&r[i]);
+            dec(&mut b)?;
+            a.copy_from_slice(&b[..8]);
+            r[i].copy_from_slice(&b[8..]);
+        }
+    }
+    (a == [0xA6; 8]).then(|| r.concat())
+}
+
+/// The DER fields at a path of context tags (e.g. [0x30, 0xA3, 0x83]).
+fn der_field<'a>(mut d: &'a [u8], path: &[u8]) -> Option<&'a [u8]> {
+    for (depth, &want) in path.iter().enumerate() {
+        let mut found = None;
+        let mut p = 0;
+        while p + 2 <= d.len() {
+            let tag = d[p];
+            let mut len = d[p + 1] as usize;
+            p += 2;
+            if len & 0x80 != 0 {
+                let n = len & 0x7F;
+                if n == 0 || n > 4 || p + n > d.len() {
+                    return None;
+                }
+                len = d[p..p + n].iter().fold(0usize, |v, &b| v << 8 | b as usize);
+                p += n;
+            }
+            if p + len > d.len() {
+                return None;
+            }
+            if tag == want {
+                found = Some(&d[p..p + len]);
+                break;
+            }
+            p += len;
+        }
+        d = found?;
+        let _ = depth;
+    }
+    Some(d)
+}
+
+/// A keybag's entries: (UUID, tag, data).
+fn keybag_entries(b: &[u8]) -> Vec<([u8; 16], u16, Vec<u8>)> {
+    let mut out = Vec::new();
+    if b.len() < 0x30 {
+        return out;
+    }
+    let n = le16(b, 0x22) as usize;
+    let mut p = 0x30;
+    for _ in 0..n {
+        if p + 24 > b.len() {
+            break;
+        }
+        let uuid: [u8; 16] = b[p..p + 16].try_into().unwrap();
+        let (tag, len) = (le16(b, p + 16), le16(b, p + 18) as usize);
+        if p + 24 + len > b.len() {
+            break;
+        }
+        out.push((uuid, tag, b[p + 24..p + 24 + len].to_vec()));
+        p += (24 + len).next_multiple_of(16);
+    }
+    out
 }
 
 /// A B-tree node's records: (key, value) slices.
@@ -139,7 +262,7 @@ impl<D: ByteIo> Apfs<D> {
         if !(4096..=65536).contains(&bs) {
             return Err("unsupported APFS block size".into());
         }
-        let mut fs = Apfs { dev, bs, xid: 0, vols: Vec::new(), label: String::new() };
+        let mut fs = Apfs { dev, bs, xid: 0, vols: Vec::new(), label: String::new(), uuid: [0; 16], keylocker: (0, 0), keys: Vec::new() };
         // the newest valid container superblock in the checkpoint area
         let mut sb = fs.block(0)?;
         let (desc_base, desc_blocks) = (le64(&sb, 112), le32(&sb, 104));
@@ -152,6 +275,8 @@ impl<D: ByteIo> Apfs<D> {
             }
         }
         fs.xid = le64(&sb, 16);
+        fs.uuid.copy_from_slice(&sb[0x48..0x58]);
+        fs.keylocker = (le64(&sb, 0x510), le64(&sb, 0x518));
         let omap = fs.block(le64(&sb, 160))?;
         let omap_root = le64(&omap, 48);
         for i in 0..100 {
@@ -168,6 +293,8 @@ impl<D: ByteIo> Apfs<D> {
             let name_end = v[704..960].iter().position(|&c| c == 0).unwrap_or(256);
             let vomap = fs.block(le64(&v, 128))?;
             fs.vols.push(Vol {
+                idx: fs.vols.len(),
+                uuid: v[0xF0..0x100].try_into().unwrap(),
                 name: String::from_utf8_lossy(&v[704..704 + name_end]).into_owned(),
                 omap_root: le64(&vomap, 48),
                 root_tree: le64(&v, 136),
@@ -181,12 +308,121 @@ impl<D: ByteIo> Apfs<D> {
         if fs.vols.is_empty() {
             return Err("APFS container without volumes".into());
         }
+        fs.keys = vec![None; fs.vols.len()];
         fs.label = if fs.vols.len() == 1 { fs.vols[0].name.clone() } else { "APFS".into() };
         Ok(fs)
     }
 
     pub fn write_refusal(&self) -> Option<&str> {
         Some("GH.OS.T reads APFS (Mac) drives but doesn't write them yet.")
+    }
+
+    /// Encrypted volumes still locked: their names.
+    pub fn locked(&self) -> Vec<String> {
+        self.vols.iter().filter(|v| v.encrypted && self.keys[v.idx].is_none()).map(|v| v.name.clone()).collect()
+    }
+
+    /// Unlock the encrypted volumes this password opens (each user's password, or the recovery
+    /// key, unwraps the volume's key). Returns how many it opened.
+    pub fn unlock(&mut self, password: &str) -> Result<usize, String> {
+        let (kl, count) = self.keylocker;
+        if kl == 0 || count == 0 || count > 16 {
+            return Err("This Mac drive's keys are kept elsewhere (a T2 or Apple silicon Mac's chip), so GH.OS.T can't unlock it.".into());
+        }
+        let uuid = self.uuid;
+        let container = self.keybag(kl, count, &uuid)?;
+        let mut opened = 0;
+        for vi in 0..self.vols.len() {
+            let v = self.vols[vi].clone();
+            if !v.encrypted || self.keys[vi].is_some() {
+                continue;
+            }
+            let wrapped_vek = container.iter().find(|(u, tag, _)| *u == v.uuid && *tag == 2).and_then(|(_, _, d)| der_field(d, &[0x30, 0xA3, 0x83]).map(|x| x.to_vec()));
+            let recs = container.iter().find(|(u, tag, _)| *u == v.uuid && *tag == 3).map(|(_, _, d)| d.clone());
+            let (Some(wrapped_vek), Some(recs)) = (wrapped_vek, recs) else { continue };
+            if recs.len() < 16 {
+                continue;
+            }
+            let users = self.keybag(le64(&recs, 0), le64(&recs, 8), &v.uuid)?;
+            for (_, tag, blob) in users.iter().filter(|(_, t, _)| *t == 3) {
+                let _ = tag;
+                let (Some(wrapped), Some(iters), Some(salt)) = (der_field(blob, &[0x30, 0xA3, 0x83]), der_field(blob, &[0x30, 0xA3, 0x84]), der_field(blob, &[0x30, 0xA3, 0x85])) else { continue };
+                let iters = iters.iter().fold(0u32, |a, &b| a << 8 | b as u32);
+                let mut pk = [0u8; 32];
+                pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password.as_bytes(), salt, iters.max(1), &mut pk);
+                let Some(kek) = key_unwrap(&pk, wrapped).or_else(|| key_unwrap(&pk[..16], wrapped)) else { continue };
+                let Some(vek) = key_unwrap(&kek, &wrapped_vek).or_else(|| key_unwrap(&kek[..16.min(kek.len())], &wrapped_vek)) else { continue };
+                let mut key = [0u8; 32];
+                if vek.len() >= 32 {
+                    key.copy_from_slice(&vek[..32]);
+                } else {
+                    // a 128-bit key: the tweak key comes from it and the volume's UUID
+                    let h = <sha2::Sha256 as sha2::Digest>::digest([&vek[..], &v.uuid[..]].concat());
+                    key[..16].copy_from_slice(&vek[..16]);
+                    key[16..].copy_from_slice(&h[..16]);
+                }
+                self.set_key(vi, key);
+                opened += 1;
+                break;
+            }
+        }
+        if opened == 0 {
+            return Err("Wrong password.".into());
+        }
+        Ok(opened)
+    }
+
+    fn set_key(&mut self, vi: usize, key: [u8; 32]) {
+        self.keys[vi] = Some((Aes128::new(GenericArray::from_slice(&key[..16])), Aes128::new(GenericArray::from_slice(&key[16..])), key));
+    }
+
+    /// The unlocked volumes' keys (each volume's UUID and key), for a driver opened later on
+    /// the same container, so the password is asked once.
+    pub fn keys(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for v in &self.vols {
+            if let Some((_, _, k)) = &self.keys[v.idx] {
+                out.extend_from_slice(&v.uuid);
+                out.extend_from_slice(k);
+            }
+        }
+        out
+    }
+
+    pub fn set_keys(&mut self, keys: &[u8]) {
+        for rec in keys.chunks_exact(48) {
+            if let Some(vi) = self.vols.iter().position(|v| v.encrypted && v.uuid[..] == rec[..16]) {
+                self.set_key(vi, rec[16..].try_into().unwrap());
+            }
+        }
+    }
+
+    /// A keybag's blocks, decrypted with `key` (the container's or a volume's UUID), and its
+    /// entries.
+    fn keybag(&mut self, start: u64, count: u64, key: &[u8; 16]) -> Result<Vec<([u8; 16], u16, Vec<u8>)>, String> {
+        let k = Aes128::new(GenericArray::from_slice(key));
+        let mut out = Vec::new();
+        for i in 0..count.min(16) {
+            let mut b = self.block(start + i)?;
+            let per = self.bs / 512;
+            for (s, chunk) in b.chunks_mut(512).enumerate() {
+                xts_decrypt(&k, &k, (start + i) * per + s as u64, chunk);
+            }
+            if i == 0 && !matches!(&b[0x18..0x1C], b"syek" | b"scer") {
+                return Err("This Mac drive's keybag is damaged.".into());
+            }
+            out.extend(keybag_entries(&b));
+        }
+        Ok(out)
+    }
+
+    /// Decrypt `buf` in place: whole 512-byte units of volume `v` numbered from `tweak`.
+    fn decrypt(&self, v: &Vol, tweak: u64, buf: &mut [u8]) -> Result<(), String> {
+        let (k1, k2, _) = self.keys[v.idx].as_ref().ok_or(LOCKED)?;
+        for (i, s) in buf.chunks_mut(512).enumerate() {
+            xts_decrypt(k1, k2, tweak + i as u64, s);
+        }
+        Ok(())
     }
 
     fn block(&mut self, n: u64) -> Result<Vec<u8>, String> {
@@ -216,18 +452,21 @@ impl<D: ByteIo> Apfs<D> {
     }
 
     fn tree_node(&mut self, v: &Vol, oid: u64) -> Result<Node, String> {
-        let paddr = if v.physical_tree {
-            oid
+        let (paddr, encrypted) = if v.physical_tree {
+            (oid, false)
         } else {
             match self.omap_lookup(v.omap_root, oid)? {
-                Some((_, flags)) if flags & 4 != 0 => return Err("this volume is encrypted with FileVault; GH.OS.T can't unlock it yet".into()),
-                Some((p, _)) => p,
+                // the object map marks encrypted nodes
+                Some((p, flags)) => (p, flags & 4 != 0),
                 None => return Err("corrupt APFS: object missing from the object map".into()),
             }
         };
-        let b = self.block(paddr)?;
+        let mut b = self.block(paddr)?;
+        if encrypted {
+            self.decrypt(v, paddr * (self.bs / 512), &mut b)?;
+        }
         if !valid(&b) {
-            return Err(if v.encrypted { "this volume is encrypted with FileVault; GH.OS.T can't unlock it yet".to_string() } else { "corrupt APFS block (checksum)".to_string() });
+            return Err(if v.encrypted && self.keys[v.idx].is_none() { LOCKED.to_string() } else { "corrupt APFS block (checksum)".to_string() });
         }
         parse_node(&b, None)
     }
@@ -415,26 +654,11 @@ impl<D: ByteIo> Apfs<D> {
         if size > 1 << 31 {
             return Err("file too large to open in one piece yet".into());
         }
-        if v.encrypted {
-            return Err("this volume is encrypted with FileVault; GH.OS.T can't unlock it yet".into());
-        }
         if v.sealed {
             return Err("this is macOS's sealed system volume; GH.OS.T can list it but not open its files yet".into());
         }
         let mut out = vec![0u8; size as usize];
-        for (k, val) in self.records(v, id, T_FILE_EXTENT)? {
-            let logical = le64(&k, 8);
-            if logical >= size {
-                break;
-            }
-            let len = le64(&val, 0) & 0x00FF_FFFF_FFFF_FFFF;
-            let phys = le64(&val, 8);
-            if phys == 0 {
-                continue; // sparse
-            }
-            let end = (logical + len).min(size);
-            self.dev.read_at(phys * self.bs, &mut out[logical as usize..end as usize])?;
-        }
+        self.extents_into(v, id, 0, &mut out)?;
         Ok(out)
     }
 
@@ -484,27 +708,45 @@ impl<D: ByteIo> Apfs<D> {
         if off >= size || buf.is_empty() {
             return Ok(0);
         }
-        if v.encrypted {
-            return Err("this volume is encrypted with FileVault; GH.OS.T can't unlock it yet".into());
-        }
         if v.sealed {
             return Err("this is macOS's sealed system volume; GH.OS.T can list it but not open its files yet".into());
         }
         let want = (size - off).min(buf.len() as u64) as usize;
-        buf[..want].fill(0);
         let stream = le64(&ino, 8);
-        for (k, val) in self.records(&v, stream, T_FILE_EXTENT)? {
+        self.extents_into(&v, stream, off, &mut buf[..want])?;
+        let _ = id;
+        Ok(want)
+    }
+
+    /// Fill `buf` with a data stream's bytes from `off` (holes read as zeros); on encrypted
+    /// volumes each extent is decrypted from its crypto id, in 512-byte units.
+    fn extents_into(&mut self, v: &Vol, stream: u64, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        buf.fill(0);
+        let end = off + buf.len() as u64;
+        for (k, val) in self.records(v, stream, T_FILE_EXTENT)? {
             let logical = le64(&k, 8);
             let len = le64(&val, 0) & 0x00FF_FFFF_FFFF_FFFF;
             let phys = le64(&val, 8);
-            let (a, b) = (logical.max(off), (logical + len).min(off + want as u64));
+            let crypto = if val.len() >= 24 { le64(&val, 16) } else { 0 };
+            let (a, b) = (logical.max(off), (logical + len).min(end));
             if a >= b || phys == 0 {
                 continue;
             }
-            self.dev.read_at(phys * self.bs + (a - logical), &mut buf[(a - off) as usize..(b - off) as usize])?;
+            let dst = &mut buf[(a - off) as usize..(b - off) as usize];
+            if v.encrypted && crypto != 0 {
+                // whole 512-byte units around [a, b)
+                let s0 = (a - logical) / 512 * 512;
+                let s1 = (b - logical).next_multiple_of(512);
+                let mut tmp = vec![0u8; (s1 - s0) as usize];
+                self.dev.read_at(phys * self.bs + s0, &mut tmp)?;
+                self.decrypt(v, crypto * (self.bs / 512) + s0 / 512, &mut tmp)?;
+                let from = (a - logical - s0) as usize;
+                dst.copy_from_slice(&tmp[from..from + dst.len()]);
+            } else {
+                self.dev.read_at(phys * self.bs + (a - logical), dst)?;
+            }
         }
-        let _ = id;
-        Ok(want)
+        Ok(buf.len())
     }
 
     fn decmpfs(&mut self, v: &Vol, id: u64, max: u64) -> Result<Vec<u8>, String> {

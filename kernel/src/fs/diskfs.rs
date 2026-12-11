@@ -82,6 +82,19 @@ pub trait Fs: Send {
     fn check(&mut self, _fix: bool) -> Option<Result<super::fat::Checked, String>> {
         None
     }
+    /// Encrypted parts inside still locked (their names), like a Mac's FileVault volume.
+    fn locked(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Unlock those with a password (None = nothing here takes one). Returns how many opened.
+    fn unlock(&mut self, _secret: &str) -> Option<Result<usize, String>> {
+        None
+    }
+    /// What's unlocked, as bytes a driver opened later on the same volume takes back.
+    fn keys(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn set_keys(&mut self, _keys: &[u8]) {}
 }
 
 /// The streaming calls of a driver that has them.
@@ -407,6 +420,18 @@ impl Fs for Apfs<PartIo> {
     }
     fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
         Apfs::read_at(self, path, off, buf)
+    }
+    fn locked(&self) -> Vec<String> {
+        Apfs::locked(self)
+    }
+    fn unlock(&mut self, secret: &str) -> Option<Result<usize, String>> {
+        Some(Apfs::unlock(self, secret))
+    }
+    fn keys(&self) -> Vec<u8> {
+        Apfs::keys(self)
+    }
+    fn set_keys(&mut self, keys: &[u8]) {
+        Apfs::set_keys(self, keys)
     }
 }
 

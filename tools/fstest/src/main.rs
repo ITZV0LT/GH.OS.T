@@ -455,6 +455,10 @@ fn unlocked(path: &str) -> Box<dyn ByteIo> {
         Some((b, _)) => *b,
         None => bitlocker::probe(&mut raw_img(path)).is_some(),
     };
+    // neither: the secret is for what's inside (an encrypted APFS volume)
+    if !bitlocker && UNLOCKED.get().is_none() && luks::probe(&mut raw_img(path)).is_none() {
+        return Box::new(raw_img(path));
+    }
     if bitlocker {
         let b = match UNLOCKED.get() {
             Some((_, k)) => bitlocker::BitLocker::reopen(raw_img(path), k),
@@ -505,7 +509,18 @@ fn open(path: &str) -> Box<dyn Fs> {
         _ => {}
     }
     match apfs::Apfs::open(img(path)) {
-        Ok(x) => return Box::new(x),
+        Ok(mut x) => {
+            if let Ok(pw) = std::env::var("GHOST_UNLOCK") {
+                if !x.locked().is_empty() {
+                    x.unlock(&pw).unwrap_or_else(|e| die(&format!("APFS: {e}")));
+                    // the kernel hands the keys to drivers opened later: do the same
+                    let keys = x.keys();
+                    x = apfs::Apfs::open(img(path)).unwrap_or_else(|e| die(&format!("APFS: {e}")));
+                    x.set_keys(&keys);
+                }
+            }
+            return Box::new(x);
+        }
         Err(e) if !e.starts_with("not an APFS") => die(&format!("APFS: {e}")),
         _ => {}
     }

@@ -41,6 +41,8 @@ pub struct Volume {
     pub luks: Option<crate::fs::luks::Info>,
     /// An LVM physical volume: its volume group (whose logical volumes become drives).
     pub lvm: Option<Result<crate::fs::lvm::Group, String>>,
+    /// Encrypted parts of its filesystem still locked (a Mac's FileVault volume): their names.
+    pub locked: Vec<String>,
 }
 
 impl Volume {
@@ -184,6 +186,7 @@ pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
                 bitlocker: None,
                 luks: None,
                 lvm: None,
+                locked: Vec::new(),
             };
             // BitLocker first: a BitLocker To Go stick also looks like a FAT drive (the small
             // volume holding its reader), which must not be mounted
@@ -205,6 +208,10 @@ pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
                 let part2 = v.part.clone();
                 let mk = move || part_io(disk_id2, &part2).unwrap_or(PartIo { disk: io.disk.clone(), start: 0, len: 0 });
                 if let Ok(mut drv) = Driver::open(mk, true) {
+                    if let Some((_, k)) = KEYS.lock().iter().find(|(i, _)| *i == v.id) {
+                        drv.fs().set_keys(k);
+                    }
+                    v.locked = drv.fs().locked();
                     v.fs_type = Some(drv.type_name());
                     v.can_write = drv.can_write() && !info.write_protected;
                     v.write_refusal = drv.write_refusal();
@@ -236,9 +243,10 @@ pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
     st.volumes = found;
     st.disks = disk_views;
     drop(st);
-    // unplugged encrypted drives take their unlocked volumes with them
+    // unplugged encrypted drives take their unlocked volumes (and keys) with them
     for (id, _) in &removed {
         super::unlock::forget(id);
+        KEYS.lock().retain(|(i, _)| i != id);
     }
     // LVM physical volumes' logical volumes come and go with them
     super::lvm::sync(&volumes());
@@ -263,15 +271,79 @@ fn mount_name(vfs: &Vfs, v: &Volume) -> String {
     name
 }
 
+/// Keys of encrypted parts unlocked inside volumes' filesystems (APFS), by volume: every
+/// driver opened on the volume gets them, until it's locked again or unplugged.
+static KEYS: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// A volume's filesystem driver, with what's been unlocked in it.
+fn open_driver(v: &Volume, read_only: bool) -> Result<Driver, String> {
+    let (disk_id, part) = (v.disk_id, v.part.clone());
+    part_io(disk_id, &part).ok_or("disk is gone")?;
+    let mut drv = Driver::open(move || part_io(disk_id, &part).unwrap(), read_only)?;
+    if let Some((_, k)) = KEYS.lock().iter().find(|(i, _)| *i == v.id) {
+        drv.fs().set_keys(k);
+    }
+    Ok(drv)
+}
+
+/// Something inside this volume's filesystem was unlocked (and can be locked again).
+pub fn unlocked_inside(id: &str) -> bool {
+    KEYS.lock().iter().any(|(i, _)| i == id)
+}
+
+/// Unlock the encrypted parts of a volume's filesystem (a Mac drive's FileVault volume) with a
+/// password, and open the volume (read-only unless it was open for writing already). Returns
+/// where it's mounted.
+pub fn unlock_inside(vfs: &mut Vfs, id: &str, secret: &str) -> Result<String, String> {
+    let v = find(id).ok_or("That drive is gone.")?;
+    let shared = STATE.lock().open.iter().find(|(i, _)| *i == id).map(|(_, s)| s.clone());
+    let unlock = |d: &mut Driver| -> Result<(Vec<u8>, Vec<String>), String> {
+        d.fs().unlock(secret).unwrap_or_else(|| Err("Nothing on this drive takes a password.".into()))?;
+        Ok((d.fs().keys(), d.fs().locked()))
+    };
+    // a mounted volume is unlocked in its own driver: its files appear where it's mounted
+    let (keys, locked) = match &shared {
+        Some(s) => unlock(&mut *s.lock())?,
+        None => unlock(&mut open_driver(&v, true)?)?,
+    };
+    {
+        let mut k = KEYS.lock();
+        k.retain(|(i, _)| i != id);
+        k.push((id.into(), keys));
+    }
+    if let Some(x) = STATE.lock().volumes.iter_mut().find(|x| x.id == id) {
+        x.locked = locked;
+    }
+    vfs.version += 1;
+    crate::klog!("unlock: unlocked inside {}", v.display_name());
+    match v.mount {
+        Some(m) => Ok(m),
+        None => mount(vfs, id, false),
+    }
+}
+
+/// Lock it again: unmounted, and the keys forgotten.
+pub fn lock_inside(vfs: &mut Vfs, id: &str) -> Result<(), String> {
+    let v = find(id).ok_or("That drive is gone.")?;
+    if v.mount.is_some() {
+        unmount(vfs, id)?;
+    }
+    KEYS.lock().retain(|(i, _)| i != id);
+    let locked = open_driver(&v, true).map(|mut d| d.fs().locked()).unwrap_or_default();
+    if let Some(x) = STATE.lock().volumes.iter_mut().find(|x| x.id == id) {
+        x.locked = locked;
+    }
+    crate::klog!("unlock: locked {} again", v.display_name());
+    Ok(())
+}
+
 fn open_shared(v: &Volume, read_only: bool) -> Result<Shared, String> {
     let mut st = STATE.lock();
     if let Some((_, s)) = st.open.iter().find(|(i, _)| *i == v.id) {
         s.lock().set_read_only(read_only);
         return Ok(s.clone());
     }
-    let (disk_id, part) = (v.disk_id, v.part.clone());
-    part_io(disk_id, &part).ok_or("disk is gone")?;
-    let drv = Driver::open(move || part_io(disk_id, &part).unwrap(), read_only)?;
+    let drv = open_driver(v, read_only)?;
     let shared = Arc::new(Mutex::new(drv));
     st.open.push((v.id.clone(), shared.clone()));
     Ok(shared)
@@ -376,9 +448,7 @@ pub fn check(vfs: &mut Vfs, id: &str, fix: bool) -> Result<crate::fs::fat::Check
         // a mounted volume is checked through its own driver (it knows about files in use)
         Some(s) if !fix => s.lock().fs().check(false),
         _ => {
-            let (disk_id, part) = (v.disk_id, v.part.clone());
-            part_io(disk_id, &part).ok_or("disk is gone")?;
-            let mut drv = Driver::open(move || part_io(disk_id, &part).unwrap(), true)?;
+            let mut drv = open_driver(&v, true)?;
             let r = drv.fs().check(fix);
             if let Some(d) = super::disk(v.disk_id) {
                 let _ = d.lock().flush();
