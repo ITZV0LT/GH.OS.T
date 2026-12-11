@@ -56,6 +56,9 @@ pub struct DiskView {
     pub bytes: u64,
     pub sector_size: u32,
     pub scheme: &'static str,
+    /// Room for new partitions: (first, last) LBA.
+    pub free: Vec<(u64, u64)>,
+    pub write_protected: bool,
 }
 
 struct State {
@@ -99,7 +102,10 @@ pub fn disks() -> Vec<(DiskView, Vec<Volume>)> {
     let st = STATE.lock();
     st.disks
         .iter()
-        .map(|d| (DiskView { id: d.id, model: d.model.clone(), bus: d.bus, bytes: d.bytes, sector_size: d.sector_size, scheme: d.scheme }, st.volumes.iter().filter(|v| v.disk_id == d.id).cloned().collect()))
+        .map(|d| {
+            let view = DiskView { id: d.id, model: d.model.clone(), bus: d.bus, bytes: d.bytes, sector_size: d.sector_size, scheme: d.scheme, free: d.free.clone(), write_protected: d.write_protected };
+            (view, st.volumes.iter().filter(|v| v.disk_id == d.id).cloned().collect())
+        })
         .collect()
 }
 
@@ -125,7 +131,8 @@ pub fn rescan() -> (Vec<String>, Vec<(String, Option<String>)>) {
             v
         };
         let (scheme, parts) = partition::parse_src(&mut partition::Src { read: &mut read, size: info.bytes(), ss: info.sector_size as u64 });
-        disk_views.push(DiskView { id: disk_id, model: info.model.clone(), bus: info.bus, bytes: info.bytes(), sector_size: info.sector_size, scheme });
+        let free = super::parted::free_ranges(&mut read, info.sectors, info.sector_size as u64, parts.is_empty());
+        disk_views.push(DiskView { id: disk_id, model: info.model.clone(), bus: info.bus, bytes: info.bytes(), sector_size: info.sector_size, scheme, free, write_protected: info.write_protected });
         let disk_key = if info.serial.is_empty() { format!("{}-{}", info.model, info.sectors) } else { info.serial.clone() };
         for p in parts {
             let mut v = Volume {

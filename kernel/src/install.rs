@@ -20,7 +20,7 @@ pub const MIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 // ------------------------------------------------------------------ helpers
 
-fn rng() -> u64 {
+pub(crate) fn rng() -> u64 {
     static STATE: spin::Mutex<u64> = spin::Mutex::new(0);
     let mut s = STATE.lock();
     if *s == 0 {
@@ -32,7 +32,7 @@ fn rng() -> u64 {
     *s ^ crate::arch::rdtsc().rotate_left(17)
 }
 
-fn random_guid() -> [u8; 16] {
+pub(crate) fn random_guid() -> [u8; 16] {
     let mut g = [0u8; 16];
     g[..8].copy_from_slice(&rng().to_le_bytes());
     g[8..].copy_from_slice(&rng().to_le_bytes());
@@ -83,13 +83,13 @@ fn write(disk: &Disk, off: u64, data: &[u8]) -> Result<(), String> {
 
 // ------------------------------------------------------------------ GPT
 
-struct Geometry {
+pub(crate) struct Geometry {
     ss: u64,
     sectors: u64,
     align: u64,
 }
 
-fn geometry(disk: &Disk) -> Geometry {
+pub(crate) fn geometry(disk: &Disk) -> Geometry {
     let info = disk.lock().info.clone();
     let ss = info.sector_size as u64;
     Geometry { ss, sectors: info.sectors, align: (1024 * 1024 / ss).max(1) }
@@ -118,7 +118,7 @@ fn header(g: &Geometry, my: u64, alt: u64, entries_lba: u64, first: u64, last: u
     h
 }
 
-fn write_tables(disk: &Disk, g: &Geometry, entries: &[u8], disk_guid: &[u8; 16]) -> Result<(), String> {
+pub(crate) fn write_tables(disk: &Disk, g: &Geometry, entries: &[u8], disk_guid: &[u8; 16]) -> Result<(), String> {
     let es = entries_sectors(g.ss);
     let first = 2 + es;
     let last = g.sectors - 2 - es;
@@ -141,7 +141,7 @@ fn write_tables(disk: &Disk, g: &Geometry, entries: &[u8], disk_guid: &[u8; 16])
     disk.lock().flush()
 }
 
-fn set_entry(entries: &mut [u8], slot: usize, type_guid: &str, uuid: &[u8; 16], first: u64, last: u64, name: &str) {
+pub(crate) fn set_entry(entries: &mut [u8], slot: usize, type_guid: &str, uuid: &[u8; 16], first: u64, last: u64, name: &str) {
     let e = &mut entries[slot * 128..slot * 128 + 128];
     e.fill(0);
     e[0..16].copy_from_slice(&guid_bytes(type_guid));

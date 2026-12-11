@@ -2,6 +2,7 @@
 //! partition access with a sector cache.
 
 pub mod image;
+pub mod parted;
 pub mod volumes;
 
 use crate::fs::fat::ByteIo;

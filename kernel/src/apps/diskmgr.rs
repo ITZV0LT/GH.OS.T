@@ -1,5 +1,5 @@
-//! Disk Manager: real disks and partitions (GPT/MBR/APM), mount/unmount, plus partition
-//! tables inside disk-image files.
+//! Disk Manager: real disks and partitions (GPT/MBR/APM), mount/unmount, formatting, new and
+//! deleted partitions, erasing whole disks, plus partition tables inside disk-image files.
 
 use super::{Action, App, AppId, Mouse, Sys};
 use crate::fs::{self, magic};
@@ -7,8 +7,10 @@ use crate::gfx::font::{self, Style};
 use crate::gfx::icons::{self, Icon};
 use crate::gfx::{Canvas, Rect, blend};
 use crate::input::KeyEvent;
+use crate::storage::parted::{self, FsKind, Op};
 use crate::storage::volumes::{self, Choice};
 use crate::storage::Bus;
+use crate::ui::menu::MenuItem;
 use crate::ui::theme::Theme;
 use crate::ui::widgets::{self, Hits};
 use alloc::format;
@@ -17,8 +19,12 @@ use alloc::vec::Vec;
 
 const T_RESCAN: u32 = 1;
 const T_DETACH: u32 = 100; // + disk id
+const T_ERASE: u32 = 300; // + disk id
 const T_IMAGE: u32 = 500; // + image index
-const T_BTN: u32 = 1000; // + volume index * 4 + button
+const T_BTN: u32 = 1000; // + volume index * 8 + button
+const T_FREE: u32 = 20000; // + free-space index
+/// The volume row's menu button.
+const B_MORE: u32 = 4;
 
 type Found = Vec<(String, Vec<crate::partition::Partition>, &'static str)>;
 
@@ -28,6 +34,8 @@ pub struct DiskManager {
     scroll: i32,
     /// Volume ids in display order, for mapping button tags.
     ids: Vec<String>,
+    /// Free space in display order: (disk, first LBA, last LBA).
+    free: Vec<(u32, u64, u64)>,
     /// Disk images in the home folder, found again only when files change.
     images: Found,
     images_at: Option<u64>,
@@ -35,8 +43,26 @@ pub struct DiskManager {
 
 impl DiskManager {
     pub fn new() -> Self {
-        DiskManager { hits: Hits::default(), hover: None, scroll: 0, ids: Vec::new(), images: Vec::new(), images_at: None }
+        DiskManager { hits: Hits::default(), hover: None, scroll: 0, ids: Vec::new(), free: Vec::new(), images: Vec::new(), images_at: None }
     }
+}
+
+/// "Format as / New partition as / Erase as" + one entry per filesystem.
+fn fs_menu(title: &str, op: Op, why_not: Option<&str>) -> Vec<MenuItem> {
+    let mut v = alloc::vec![MenuItem::header(title)];
+    for k in FsKind::ALL {
+        // a new partition asks for its size first
+        let a = match op {
+            Op::NewPartition { disk, first, last } => Action::PartSize { disk, first, last, kind: k },
+            _ => Action::DiskOp(op.clone(), k),
+        };
+        v.push(MenuItem::new(k.name(), a).hint(k.about()).enabled(why_not.is_none()));
+    }
+    if let Some(w) = why_not {
+        v.push(MenuItem::sep());
+        v.push(MenuItem::header(w));
+    }
+    v
 }
 
 /// Disk images found in the home folder, with their parsed partition tables.
@@ -77,6 +103,7 @@ impl App for DiskManager {
     fn draw(&mut self, cv: &mut Canvas, r: Rect, th: &Theme, sys: &mut Sys) {
         self.hits.clear();
         self.ids.clear();
+        self.free.clear();
         cv.fill(r, th.surface);
         let x = r.x + 24;
         let w = r.w - 48;
@@ -99,11 +126,21 @@ impl App for DiskManager {
             };
             icons::draw(cv, icon, Rect::new(x, y, 30, 30), th.accent);
             let mut name_w = w - 42;
+            let mut bx = x + w;
             if d.bus == Bus::Image {
-                let b = Rect::new(x + w - 96, y, 96, 32);
+                bx -= 96;
+                let b = Rect::new(bx, y, 96, 32);
                 self.hits.add(b, T_DETACH + d.id);
                 widgets::button(cv, th, b, "Detach", false, self.hover == Some(T_DETACH + d.id));
-                name_w -= 110;
+                bx -= 10;
+                name_w -= 106;
+            }
+            if !d.write_protected && parted::disk_protected(d.id).is_none() {
+                bx -= 110;
+                let b = Rect::new(bx, y, 110, 32);
+                self.hits.add(b, T_ERASE + d.id);
+                widgets::button(cv, th, b, "Erase...", false, self.hover == Some(T_ERASE + d.id));
+                name_w -= 120;
             }
             font::draw_fit(cv, x + 42, y, &d.model, th.text, Style::Bold, name_w);
             let sub = format!("disk{}  ·  {}  ·  {}  ·  {}  ·  {} B sectors", d.id, d.bus.name(), fs::human_size(d.bytes), d.scheme, d.sector_size);
@@ -118,6 +155,13 @@ impl App for DiskManager {
                 let col = palette[k % palette.len()];
                 cv.round_rect(Rect::new(px + 1, bar.y + 3, pw - 2, bar.h - 6), 4, blend(th.bg, col, if v.mount.is_some() { 200 } else { 110 }), 255);
             }
+            for &(first, last) in &d.free {
+                let total = d.bytes.max(1) as f64;
+                let ss = d.sector_size as f64;
+                let px = bar.x + (first as f64 * ss / total * bar.w as f64) as i32;
+                let pw = (((last - first + 1) as f64 * ss / total * bar.w as f64) as i32).max(4);
+                cv.round_stroke(Rect::new(px + 1, bar.y + 3, pw - 2, bar.h - 6), 4, th.faint, 160);
+            }
             y += 40;
             for (k, v) in vols.iter().enumerate() {
                 let vi = self.ids.len() as u32;
@@ -126,7 +170,7 @@ impl App for DiskManager {
                 let row = Rect::new(x, y, w, if v.write_refusal.is_some() { 74 } else { 52 });
                 cv.round_rect(row, th.radius.min(8), th.surface2, 255);
                 cv.round_rect(Rect::new(row.x + 12, row.y + 21, 10, 10), 2, palette[k % palette.len()], 255);
-                let buttons: Vec<(&str, u32, bool)> = if v.mount.is_some() {
+                let mut buttons: Vec<(&str, u32, bool)> = if v.mount.is_some() {
                     if v.is_boot { alloc::vec![("Open", 0, true)] } else { alloc::vec![("Unmount", 3, false), ("Open", 0, true)] }
                 } else if v.fs_type.is_some() {
                     let mut b = alloc::vec![("Read-only", 2, false)];
@@ -137,6 +181,10 @@ impl App for DiskManager {
                 } else {
                     Vec::new()
                 };
+                // the right-most button: format, delete
+                if !v.is_boot && !d.write_protected {
+                    buttons.insert(0, ("More", B_MORE, false));
+                }
                 // the text gets whatever the buttons leave
                 let buttons_w: i32 = buttons.iter().map(|b| font::width(b.0, Style::Bold) + 34).sum();
                 let text_w = row.w - 34 - 16 - buttons_w;
@@ -165,10 +213,27 @@ impl App for DiskManager {
                     let bw = font::width(label, Style::Bold) + 26;
                     bx -= bw;
                     let b = Rect::new(bx, row.y + 10, bw, 32);
-                    let tag = T_BTN + vi * 4 + code;
+                    let tag = T_BTN + vi * 8 + code;
                     self.hits.add(b, tag);
                     widgets::button(cv, th, b, label, primary, self.hover == Some(tag));
                     bx -= 8;
+                }
+                y += row.h + 8;
+            }
+            for &(first, last) in &d.free {
+                let fi = self.free.len() as u32;
+                self.free.push((d.id, first, last));
+                let row = Rect::new(x, y, w, 44);
+                cv.round_stroke(row, th.radius.min(8), th.faint, 140);
+                let size = (last - first + 1) * d.sector_size as u64;
+                let what = if vols.is_empty() && d.scheme == "Unknown" { "Empty disk" } else { "Free space" };
+                font::draw_fit(cv, row.x + 34, row.y + 13, &format!("{what}  ·  {}", fs::human_size(size)), th.dim, Style::Body, row.w - 200);
+                if !d.write_protected {
+                    let label = "New partition...";
+                    let bw = font::width(label, Style::Bold) + 26;
+                    let b = Rect::new(row.right() - 12 - bw, row.y + 6, bw, 32);
+                    self.hits.add(b, T_FREE + fi);
+                    widgets::button(cv, th, b, label, false, self.hover == Some(T_FREE + fi));
                 }
                 y += row.h + 8;
             }
@@ -235,15 +300,24 @@ impl App for DiskManager {
                         volumes::mark_dirty();
                         self.images_at = None;
                     }
+                    Some(t) if t >= T_FREE => {
+                        if let Some(&(disk, first, last)) = self.free.get((t - T_FREE) as usize) {
+                            sys.actions.push(Action::ContextMenu(fs_menu("New partition as", Op::NewPartition { disk, first, last }, None)));
+                        }
+                    }
+                    Some(t) if (T_ERASE..T_IMAGE).contains(&t) => {
+                        let disk = t - T_ERASE;
+                        sys.actions.push(Action::ContextMenu(fs_menu("Erase the whole disk as", Op::Erase { disk }, parted::disk_protected(disk))));
+                    }
                     Some(t) if (T_IMAGE..T_BTN).contains(&t) => {
                         if let Some((p, _, _)) = self.images.get((t - T_IMAGE) as usize) {
                             sys.actions.push(Action::AttachImage(p.clone()));
                         }
                     }
-                    Some(t) if (T_DETACH..T_IMAGE).contains(&t) => sys.actions.push(Action::DetachImage(t - T_DETACH)),
+                    Some(t) if (T_DETACH..T_ERASE).contains(&t) => sys.actions.push(Action::DetachImage(t - T_DETACH)),
                     Some(t) if t >= T_BTN => {
-                        let vi = ((t - T_BTN) / 4) as usize;
-                        let code = (t - T_BTN) % 4;
+                        let vi = ((t - T_BTN) / 8) as usize;
+                        let code = (t - T_BTN) % 8;
                         if let Some(id) = self.ids.get(vi).cloned() {
                             match code {
                                 0 => {
@@ -253,6 +327,25 @@ impl App for DiskManager {
                                 }
                                 1 => sys.actions.push(Action::MountVolume { id, choice: Choice::Open, remember: false }),
                                 2 => sys.actions.push(Action::MountVolume { id, choice: Choice::ReadOnly, remember: false }),
+                                B_MORE => {
+                                    if let Some(v) = volumes::find(&id) {
+                                        let why = parted::protected(&v);
+                                        let mut items = fs_menu("Format as", Op::Format { id: id.clone() }, why);
+                                        if why.is_none() && v.part.type_name != "Whole disk" {
+                                            items.push(MenuItem::sep());
+                                            let name = v.display_name();
+                                            items.push(MenuItem::new(
+                                                "Delete partition",
+                                                Action::Prompt {
+                                                    title: format!("Delete \"{name}\"?"),
+                                                    body: "The partition and everything on it will be gone. Its space becomes free for a new partition.".into(),
+                                                    buttons: alloc::vec![("Delete".into(), Action::DeletePartition(id)), ("Cancel".into(), Action::Nothing)],
+                                                },
+                                            ));
+                                        }
+                                        sys.actions.push(Action::ContextMenu(items));
+                                    }
+                                }
                                 _ => sys.actions.push(Action::Unmount(id)),
                             }
                         }

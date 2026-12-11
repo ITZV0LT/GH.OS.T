@@ -217,6 +217,16 @@ pub enum Action {
     PowerNow(bool),
     /// Delete everything in every drive's Recycle Bin for good.
     EmptyRecycleBin,
+    /// Ask for a name, then format / make a partition / erase a disk with this filesystem.
+    DiskOp(crate::storage::parted::Op, crate::storage::parted::FsKind),
+    /// Ask how big a new partition in this free space should be, then go on as DiskOp.
+    PartSize { disk: u32, first: u64, last: u64, kind: crate::storage::parted::FsKind },
+    /// Do it (after the "please wait" screen is up).
+    DiskOpNow(crate::storage::parted::Op, crate::storage::parted::FsKind, String),
+    /// Delete a partition (by volume id).
+    DeletePartition(String),
+    /// Run an action once the next frame has been drawn (so a "please wait" shows first).
+    Later(alloc::boxed::Box<Action>),
     /// Attach a disk image file as a drive.
     AttachImage(String),
     /// Detach an attached disk image (by disk id).
@@ -310,6 +320,10 @@ pub enum AskThen {
     SetTime,
     /// Path to save a bootable GH.OS.T ISO at.
     SaveIso,
+    /// Name for the volume a disk operation makes.
+    DiskOp(crate::storage::parted::Op, crate::storage::parted::FsKind),
+    /// Size of a new partition in free space (first..=last LBA).
+    PartSize { disk: u32, first: u64, last: u64, kind: crate::storage::parted::FsKind },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

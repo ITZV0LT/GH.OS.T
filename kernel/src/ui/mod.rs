@@ -181,6 +181,10 @@ pub struct Desktop {
     flyout: Flyout,
     toasts: Vec<Notice>,
     modal: Option<Notice>,
+    /// Actions waiting for the frame after `.0` to be drawn (see [`Action::Later`]).
+    deferred: Vec<(u64, Action)>,
+    /// Frames drawn so far.
+    frames: u64,
     /// Download progress shown in the modal (received, total).
     progress: Option<(usize, Option<usize>)>,
     update_found: Option<crate::update::Release>,
@@ -282,6 +286,8 @@ impl Desktop {
             flyout: Flyout::None,
             toasts: Vec::new(),
             modal: None,
+            deferred: Vec::new(),
+            frames: 0,
             progress: None,
             update_found: None,
             update_boot_done: false,
@@ -621,6 +627,73 @@ impl Desktop {
                     buttons: alloc::vec![(if off { "Shut down anyway" } else { "Restart anyway" }.into(), Action::PowerNow(off)), ("Keep copying".into(), Action::Nothing)],
                 });
             }
+            Action::Later(a) => self.deferred.push((self.frames, *a)),
+            Action::DiskOp(op, kind) => {
+                use crate::storage::parted::Op;
+                let (title, body, initial, ok) = match &op {
+                    Op::Format { id } => {
+                        let v = crate::storage::volumes::find(id);
+                        let name = v.as_ref().map(|v| v.display_name()).unwrap_or_default();
+                        let label = v.map(|v| v.label).unwrap_or_default();
+                        (format!("Format \"{name}\" as {}", kind.name()), format!("Everything on \"{name}\" will be erased. Name for the drive:"), label, "Erase and format")
+                    }
+                    Op::NewPartition { disk, first, last } => {
+                        let ss = crate::storage::disk(*disk).map(|d| d.lock().info.sector_size as u64).unwrap_or(512);
+                        (format!("New {} partition", kind.name()), format!("A {} partition in the free space. Name for it:", crate::fs::human_size((last - first + 1) * ss)), String::new(), "Create")
+                    }
+                    Op::Erase { disk } => {
+                        let model = crate::storage::disk(*disk).map(|d| d.lock().info.model.trim().to_string()).unwrap_or_default();
+                        (format!("Erase {model}"), format!("Everything on the whole disk ({model}), every partition, will be erased. It gets one {} partition. Name for it:", kind.name()), String::new(), "Erase disk")
+                    }
+                };
+                let initial = if initial.is_empty() { String::from("New Volume") } else { initial };
+                self.sys.actions.push(Action::Ask { title, body, initial, ok: ok.into(), then: AskThen::DiskOp(op, kind) });
+            }
+            Action::PartSize { disk, first, last, kind } => {
+                let ss = crate::storage::disk(disk).map(|d| d.lock().info.sector_size as u64).unwrap_or(512);
+                let all = crate::fs::human_size((last - first + 1) * ss);
+                self.sys.actions.push(Action::Ask {
+                    title: format!("New {} partition", kind.name()),
+                    body: format!("How big? There's {all} free. For example 500 MB, 20 GB or 50%."),
+                    initial: all,
+                    ok: "Next".into(),
+                    then: AskThen::PartSize { disk, first, last, kind },
+                });
+            }
+            Action::DiskOpNow(op, kind, label) => {
+                use crate::storage::volumes;
+                let r = crate::storage::parted::run(&mut self.sys.vfs, &op, kind, &label);
+                self.modal = None;
+                match r {
+                    Ok((disk, start)) => {
+                        let (added, removed) = volumes::rescan();
+                        for (_, point) in removed {
+                            if let Some(p) = point {
+                                self.sys.vfs.mounts.retain(|m| m.point != p);
+                                self.sys.vfs.version += 1;
+                            }
+                        }
+                        let id = volumes::volumes().into_iter().find(|v| v.disk_id == disk && v.part.start_lba == start).map(|v| v.id);
+                        let point = id.as_ref().and_then(|id| volumes::mount(&mut self.sys.vfs, id, true).ok());
+                        self.offer_volumes(added.into_iter().filter(|a| Some(a) != id.as_ref()).collect(), false);
+                        let what = if label.trim().is_empty() { String::from("The new volume") } else { format!("\"{}\"", label.trim()) };
+                        let body = match point {
+                            Some(p) => format!("{what} is ready at {p}."),
+                            None => format!("{what} is ready."),
+                        };
+                        self.sys.notify(&format!("Formatted as {}", kind.name()), &body, Level::Success);
+                    }
+                    Err(e) => {
+                        crate::klog!("disk: {op:?} as {} failed: {e}", kind.name());
+                        volumes::mark_dirty();
+                        self.sys.notify("Couldn't format", &e, Level::Warning)
+                    }
+                }
+            }
+            Action::DeletePartition(id) => match crate::storage::parted::delete(&mut self.sys.vfs, &id) {
+                Ok(()) => self.sys.notify("Partition deleted", "Its space is free for a new partition.", Level::Success),
+                Err(e) => self.sys.notify("Couldn't delete the partition", &e, Level::Warning),
+            },
             Action::AttachImage(path) => match crate::storage::image::attach(&self.sys.vfs, &path) {
                 Ok(_) => self.sys.notify("Disk image attached", &format!("{}: its drives appear like any other. Detach it in Disk Manager.", crate::fs::file_name(&path)), Level::Success),
                 Err(e) => {
@@ -869,6 +942,42 @@ impl Desktop {
             AskThen::WifiPassword(ssid) => {
                 crate::wifi::connect(&ssid, text, "");
                 self.flyout = Flyout::Network;
+            }
+            AskThen::PartSize { disk, first, last, kind } => {
+                let ss = crate::storage::disk(disk).map(|d| d.lock().info.sector_size as u64).unwrap_or(512);
+                let free = (last - first + 1) * ss;
+                // whole MiBs, so the next partition starts aligned too
+                let align = (1u64 << 20) / ss;
+                // the size offered (rounded for showing) means all of it
+                let asked = if text.trim() == crate::fs::human_size(free) { Some(free) } else { crate::storage::parted::parse_size(text, free) };
+                match asked.map(|b| b / ss / align * align) {
+                    Some(n) if n * ss >= crate::storage::parted::MIN_FREE => {
+                        // no sliver too small to use is left behind
+                        let last = if n * ss + 2 * crate::storage::parted::MIN_FREE > free { last } else { first + n - 1 };
+                        self.sys.actions.push(Action::DiskOp(crate::storage::parted::Op::NewPartition { disk, first, last }, kind));
+                    }
+                    Some(_) => self.sys.notify("Too small", &format!("Partitions need at least {}.", crate::fs::human_size(crate::storage::parted::MIN_FREE)), Level::Warning),
+                    None => self.sys.notify("Not a size", &format!("\"{text}\" isn't a size GH.OS.T understands. Try 500 MB, 20 GB or 50%."), Level::Warning),
+                }
+            }
+            AskThen::DiskOp(op, kind) => {
+                // a "please wait" screen first: formatting can take a few seconds
+                let what = match &op {
+                    crate::storage::parted::Op::Format { .. } => "Formatting",
+                    crate::storage::parted::Op::NewPartition { .. } => "Making the partition",
+                    crate::storage::parted::Op::Erase { .. } => "Erasing the disk",
+                };
+                self.modal = Some(Notice {
+                    title: format!("{what}..."),
+                    body: format!("Writing an empty {} filesystem. This takes a few seconds; don't unplug the drive.", kind.name()),
+                    level: Level::Info,
+                    born: 0,
+                    buttons: Vec::new(),
+                    check: None,
+                    input: None,
+                    then: None,
+                });
+                self.sys.actions.push(Action::Later(alloc::boxed::Box::new(Action::DiskOpNow(op, kind, text.into()))));
             }
             AskThen::SaveIso => match crate::bootmaker::save(&mut self.sys, text) {
                 Ok(msg) => self.sys.notify("Bootable ISO saved", &msg, Level::Success),
@@ -1858,6 +1967,9 @@ impl Desktop {
             return;
         }
         if let Some(m) = &mut self.modal {
+            if m.buttons.is_empty() {
+                return;
+            }
             if let Some(text) = &mut m.input {
                 if !matches!(k.key, Key::Enter | Key::Escape) {
                     widgets::edit_line(text, k.key);
@@ -2231,6 +2343,14 @@ impl Desktop {
         for (t, b, l) in later {
             self.sys.notify(&t, &b, l);
         }
+        // work that waited for its "please wait" screen to be drawn
+        if self.deferred.iter().any(|(f, _)| *f < self.frames) {
+            let frames = self.frames;
+            let (ready, wait): (Vec<_>, Vec<_>) = core::mem::take(&mut self.deferred).into_iter().partition(|(f, _)| *f < frames);
+            self.deferred = wait;
+            self.sys.actions.extend(ready.into_iter().map(|(_, a)| a));
+            self.process_actions();
+        }
         self.update_tick();
         crate::apps::transfers::step(&mut self.sys, 12);
         // things kept in a Recycle Bin for 30 days go for good: a minute after start, then hourly
@@ -2400,6 +2520,7 @@ impl Desktop {
                 self.dirty = true;
             }
         }
+        self.frames += 1;
         if !self.dirty && self.partial.is_none() && !pointer_moved {
             return;
         }
@@ -3239,7 +3360,8 @@ impl Desktop {
         let lines = widgets::wrap(&m.body, 464);
         let w = 520;
         let input_h = if m.input.is_some() { 52 } else { 0 };
-        let h = 120 + lines.len() as i32 * 20 + 40 + input_h;
+        let buttons_h = if m.buttons.is_empty() { 0 } else { 40 };
+        let h = 120 + lines.len() as i32 * 20 + buttons_h + input_h;
         let r = Rect::new((self.w - w) / 2, (self.h - h) / 2, w, h);
         widgets::panel(&mut self.back, th, r);
         self.hits.add(r, T_MODAL);
