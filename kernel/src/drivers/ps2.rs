@@ -82,6 +82,25 @@ fn mouse_write(b: u8) -> bool {
     false
 }
 
+/// Reset the mouse (or touchpad): every mode a protocol probe may have set is undone, and
+/// reporting is off. The self-test answer (AA, then the device id) can take most of a second.
+fn reset_mouse() -> bool {
+    if !mouse_write(0xFF) {
+        return false;
+    }
+    for _ in 0..15 {
+        match read_data() {
+            Some(0xAA) => {
+                let _ = read_data(); // device id
+                return true;
+            }
+            Some(_) => continue,
+            None => {}
+        }
+    }
+    false
+}
+
 /// Read every pending controller byte into the right queue.
 fn pump() {
     let mut q = Q.lock();
@@ -321,6 +340,8 @@ pub struct Ps2Mouse {
     pad: Option<super::touchpad::Pad>,
     /// Packets in a row that didn't decode (too many: fall back to mouse mode).
     bad_run: u32,
+    /// Plain-mouse packets decoded (the first is logged: proof the device reports).
+    packets: u64,
 }
 
 impl Ps2Mouse {
@@ -352,16 +373,28 @@ impl Driver for Ps2Mouse {
         init_controller()
     }
     fn start(&mut self) -> Result<(), String> {
-        if !mouse_write(0xF6) {
+        // start from a known state: the firmware may have left the device reporting, or in a
+        // mode of its own
+        let reset = reset_mouse();
+        if !mouse_write(0xF5) && !mouse_write(0xF6) {
             return Err("mouse did not respond".into());
+        }
+        if !reset {
+            crate::klog!("ps2: the mouse didn't finish its reset (continuing)");
         }
         self.pad = None;
         // A laptop touchpad? Switch it to absolute mode for gestures.
         if crate::settings::on("touchpad") && !crate::drivers::vmmouse::ACTIVE.load(core::sync::atomic::Ordering::Relaxed) {
-            self.pad = super::touchpad::Pad::detect(&mut AuxPort);
-            match &self.pad {
-                Some(p) => crate::klog!("ps2: {} ({}x{} units, {} per mm)", p.name, p.g.x_max - p.g.x_min, p.g.y_max - p.g.y_min, p.g.res),
-                None => crate::klog!("ps2: no Synaptics or ELAN touchpad, using mouse mode"),
+            match super::touchpad::Pad::detect(&mut AuxPort) {
+                Ok(p) => {
+                    crate::klog!("ps2: {} ({}x{} units, {} per mm)", p.name, p.g.x_max - p.g.x_min, p.g.y_max - p.g.y_min, p.g.res);
+                    self.pad = Some(p);
+                }
+                Err(why) => {
+                    crate::klog!("ps2: no Synaptics or ELAN touchpad ({why}), using mouse mode");
+                    // a probe that got halfway may have left absolute mode on
+                    reset_mouse();
+                }
             }
         }
         if self.pad.is_none() {
@@ -425,14 +458,18 @@ impl Driver for Ps2Mouse {
                 }
                 // IntelliMouse counts wheel-down as positive; events use positive = up
                 out.push(InputEvent::Mouse { dx, dy: -dy, wheel: -wheel, buttons: p[0] & 7 });
+                self.packets += 1;
+                if self.packets == 1 {
+                    crate::klog!("ps2: first mouse packet");
+                }
             }
         }
     }
     fn details(&self) -> String {
         match &self.pad {
             Some(p) => alloc::format!("{} - {} packets", p.name, p.good),
-            None if self.wheel => "IntelliMouse (wheel)".into(),
-            None => "Standard 3-button".into(),
+            None if self.wheel => alloc::format!("IntelliMouse (wheel) - {} packets", self.packets),
+            None => alloc::format!("Standard 3-button - {} packets", self.packets),
         }
     }
 }
@@ -475,6 +512,7 @@ impl Ps2Mouse {
             crate::klog!("ps2: {} sent no valid packets, switching to mouse mode", pad.name);
             self.pad = None;
             Q.lock().mouse_on = false;
+            reset_mouse();
             self.mouse_mode();
             mouse_write(0xF4);
             self.idx = 0;

@@ -35,6 +35,8 @@ use touchpad::{Pad, Port};
 /// A simulated pad: answers the PS/2 commands like the real firmware does.
 struct Sim {
     elan: bool,
+    /// The ELAN firmware version it reports (v4 by default; a v2 pad's otherwise).
+    fw: [u8; 3],
     args: Vec<u8>,
     want_arg: Option<u8>,
     e6_run: u32,
@@ -46,7 +48,7 @@ struct Sim {
 
 impl Sim {
     fn new(elan: bool) -> Sim {
-        Sim { elan, args: Vec::new(), want_arg: None, e6_run: 0, f8: false, f8_cmd: None, out: VecDeque::new(), log: Vec::new() }
+        Sim { elan, fw: [0x38, 0x1F, 0x17], args: Vec::new(), want_arg: None, e6_run: 0, f8: false, f8_cmd: None, out: VecDeque::new(), log: Vec::new() }
     }
     fn sliced(&self) -> Option<u8> {
         (self.args.len() == 4).then(|| self.args[0] << 6 | self.args[1] << 4 | self.args[2] << 2 | self.args[3])
@@ -66,7 +68,9 @@ impl Sim {
                 return [0x3C, 0x03, 0xC8];
             }
             return match self.sliced() {
-                Some(0x01) => [0x38, 0x1F, 0x17], // fw 0x381f17: ic 8 -> v4, clickpad
+                Some(0x01) => self.fw,           // fw 0x381f17: ic 8 -> v4, clickpad
+                Some(0x02) => [0x00, 0x14, 0x0E], // v2 capabilities: 20 x 14 traces
+                Some(0x00) => [0x00, 0x00, 0x00], // v2: no fixed resolution
                 _ => [0x00, 0x00, 0x64],          // like a mouse's status
             };
         }
@@ -134,6 +138,21 @@ fn syn(x: i32, y: i32, z: u8, w: u8, click: bool) -> [u8; 6] {
     let b0 = 0x80 | ((w >> 2) & 3) << 4 | ((w >> 1) & 1) << 2;
     let b3 = 0xC0 | (((y >> 12) & 1) as u8) << 5 | (((x >> 12) & 1) as u8) << 4 | (w & 1) << 2 | click as u8;
     [b0, (((y >> 8) & 0x0F) as u8) << 4 | ((x >> 8) & 0x0F) as u8, z, b3, x as u8, y as u8]
+}
+
+/// ELAN v2 packets (the kind that reports pressure): no finger, one, or two.
+fn elan2_none() -> [u8; 6] {
+    [0x04, 0, 0, 0x02, 0, 0]
+}
+fn elan2_one(x: i32, y_raw: i32, click: bool) -> [u8; 6] {
+    [0x40 | 0x04 | click as u8, 0x30 | ((x >> 8) & 0x0F) as u8, x as u8, 0x02, 0x40 | ((y_raw >> 8) & 0x0F) as u8, y_raw as u8]
+}
+fn elan2_two(x1: i32, y1: i32, x2: i32, y2: i32) -> [u8; 6] {
+    // quarter resolution, 9 bits each
+    let (x1, y1, x2, y2) = (x1 >> 2, y1 >> 2, x2 >> 2, y2 >> 2);
+    let b0 = 0x80 | 0x04 | (((y1 >> 8) & 1) << 5) as u8 | (((x1 >> 8) & 1) << 4) as u8;
+    let b3 = 0x02 | (((y2 >> 8) & 1) << 5) as u8 | (((x2 >> 8) & 1) << 4) as u8;
+    [b0, x1 as u8, y1 as u8, b3, x2 as u8, y2 as u8]
 }
 
 /// ELAN v4 packets.
@@ -254,6 +273,26 @@ fn main() {
     // two-finger tap
     let ev = run(&mut pad, &[elan_head(0, 1500, 1000, ym, false), elan_head(1, 1900, 1000, ym, false), elan_status(0)], 37000, 30);
     check("elan two-finger tap", button_seq(&ev) == [2, 0], format!("{:?}", button_seq(&ev)));
+    // ------------------------------------------------ ELAN v2 (fw 0x040800: ic 4, reports pressure)
+    let mut sim = Sim::new(true);
+    sim.fw = [0x04, 0x08, 0x00];
+    let mut pad = Pad::detect(&mut sim).expect("ELAN v2 pad not detected");
+    check("elan v2 detect", pad.name.contains("v2") && pad.g.x_max == 1152 && pad.g.y_max == 768, format!("{} {:?}", pad.name, pad.g));
+    check("elan v2 absolute mode", sim.log.ends_with(&[0xF8, 0x11, 0xF8, 0x21, 0xF8, 0x60, 0xE6]), format!("tail {:02x?}", &sim.log[sim.log.len() - 7..]));
+    let mv: Vec<_> = (0..20).map(|i| elan2_one(300 + i * 12, 400, false)).collect();
+    let ev = run(&mut pad, &mv, 50000, 12);
+    let (dx, dy) = sum_motion(&ev);
+    check("elan v2 pointer", dx > 100 && dy.abs() < 5, format!("dx {dx} dy {dy}"));
+    run(&mut pad, &[elan2_none()], 50400, 12);
+    let sc: Vec<_> = (0..25).map(|i| elan2_two(400, 300 + i * 10, 700, 300 + i * 10)).collect();
+    let ev = run(&mut pad, &sc, 51000, 12);
+    let lines = sum_scroll(&ev);
+    check("elan v2 two-finger scroll", lines.abs() >= 4 && sum_motion(&ev) == (0, 0), format!("lines {lines}"));
+    run(&mut pad, &[elan2_none()], 51500, 12);
+    let ev = run(&mut pad, &[elan2_one(500, 400, false), elan2_none()], 54000, 30);
+    check("elan v2 tap", button_seq(&ev) == [1, 0], format!("{:?}", button_seq(&ev)));
+    check("elan v2 rejects a mouse packet", !pad.packet(&[0x08, 0x05, 0x00, 0x08, 0x05, 0x00], 56000, &mut Vec::new()), "ok".into());
+
     // ------------------------------------------------ I2C precision touchpads (HID descriptors)
     // Pass a file of "name hex-bytes" lines (e.g. the PTP descriptors in Linux's
     // tools/testing/selftests/hid/tests/test_multitouch.py) to check the HID parser.

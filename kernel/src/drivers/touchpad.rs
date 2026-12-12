@@ -294,7 +294,7 @@ fn elan_query(p: &mut dyn Port, c: u8, v3: bool) -> Option<[u8; 3]> {
 #[derive(Clone, Copy, Debug)]
 pub enum Proto {
     Synaptics { multi: bool, clickpad: bool, middle: bool },
-    /// ELAN hardware version 3 or 4.
+    /// ELAN hardware version 2, 3 or 4 (`crc`: version 2's pressure-reporting kind).
     Elan { v: u8, y_max: i32, crc: bool, ic: u8, samples1: u8 },
 }
 
@@ -312,25 +312,33 @@ pub struct Pad {
 }
 
 impl Pad {
-    /// Try Synaptics, then ELAN. On success the pad is in absolute mode (not yet enabled).
-    pub fn detect(p: &mut dyn Port) -> Option<Pad> {
-        Self::synaptics(p).or_else(|| Self::elan(p))
+    /// Try Synaptics, then ELAN. On success the pad is in absolute mode (not yet enabled);
+    /// otherwise, what each probe saw (for the log).
+    pub fn detect(p: &mut dyn Port) -> Result<Pad, String> {
+        let syn = match Self::synaptics(p) {
+            Ok(pad) => return Ok(pad),
+            Err(e) => e,
+        };
+        match Self::elan(p) {
+            Ok(pad) => Ok(pad),
+            Err(e) => Err(alloc::format!("Synaptics: {syn}; ELAN: {e}")),
+        }
     }
 
     fn new(proto: Proto, name: String, g: Geometry) -> Pad {
         Pad { proto, name, g, gest: Gestures::new(g), slots: [(0, 0, false); 5], v3_head: (0, 0), good: 0, bad: 0 }
     }
 
-    fn synaptics(p: &mut dyn Port) -> Option<Pad> {
+    fn synaptics(p: &mut dyn Port) -> Result<Pad, String> {
         // identify: SETRES 0 x4, GETINFO -> middle byte 0x47
         for _ in 0..4 {
             if !p.cmd(0xE8) || !p.cmd(0) {
-                return None;
+                return Err("no answer to SETRES".into());
             }
         }
-        let id = getinfo(p)?;
+        let id = getinfo(p).ok_or("no answer to GETINFO")?;
         if id[1] != 0x47 {
-            return None;
+            return Err(alloc::format!("identify {:02x} {:02x} {:02x}", id[0], id[1], id[2]));
         }
         let major = id[2] & 0x0F;
         let cap = syn_query(p, 0x02).map(|c| (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).unwrap_or(0);
@@ -366,24 +374,24 @@ impl Pad {
         // absolute mode, 80 packets/s, W mode (finger count and width)
         let mode = 0x80 | 0x40 | if extended { 0x01 } else { 0 };
         if !sliced(p, mode) || !p.cmd(0xF3) || !p.cmd(0x14) {
-            return None;
+            return Err(alloc::format!("v{major}.{} refused absolute mode", id[0]));
         }
         let name = alloc::format!("Synaptics TouchPad v{}.{}{}", major, id[0], if g.clickpad { " (ClickPad)" } else { "" });
-        Some(Pad::new(Proto::Synaptics { multi: g.multi_finger && extended, clickpad: g.clickpad, middle: cap & (1 << 18) != 0 }, name, g))
+        Ok(Pad::new(Proto::Synaptics { multi: g.multi_finger && extended, clickpad: g.clickpad, middle: cap & (1 << 18) != 0 }, name, g))
     }
 
-    fn elan(p: &mut dyn Port) -> Option<Pad> {
+    fn elan(p: &mut dyn Port) -> Result<Pad, String> {
         // magic knock: disable, SETSCALE11 x3, GETINFO -> 3c 03 (c8|00)
         if !p.cmd(0xF5) || !p.cmd(0xE6) || !p.cmd(0xE6) || !p.cmd(0xE6) {
-            return None;
+            return Err("no answer to the knock".into());
         }
-        let k = getinfo(p)?;
+        let k = getinfo(p).ok_or("no answer to GETINFO")?;
         if k[0] != 0x3C || k[1] != 0x03 || (k[2] != 0xC8 && k[2] != 0x00) {
-            return None;
+            return Err(alloc::format!("knock answer {:02x} {:02x} {:02x}", k[0], k[1], k[2]));
         }
-        let fw = syn_query(p, 0x01)?;
+        let fw = syn_query(p, 0x01).ok_or("no firmware version")?;
         if !elan_signature_ok(fw) {
-            return None;
+            return Err(alloc::format!("firmware signature {:02x} {:02x} {:02x}", fw[0], fw[1], fw[2]));
         }
         let fw_version = (fw[0] as u32) << 16 | (fw[1] as u32) << 8 | fw[2] as u32;
         let ic = ((fw_version & 0x0F_0000) >> 16) as u8;
@@ -394,20 +402,23 @@ impl Pad {
                 2 | 4 => 2,
                 5 => 3,
                 6..=15 => 4,
-                _ => return None,
+                _ => return Err(alloc::format!("firmware {fw_version:06x}: unknown hardware")),
             }
         };
-        if v < 3 {
-            return None; // older pads stay in mouse mode
+        if v == 1 {
+            return Err(alloc::format!("firmware {fw_version:06x}: hardware v1 (2008 and before)"));
+        }
+        if v == 2 {
+            return Self::elan_v2_setup(p, fw_version);
         }
         let crc = fw_version & 0x4000 != 0;
-        let caps = elan_query(p, 0x02, true)?;
+        let caps = elan_query(p, 0x02, true).ok_or("no capabilities")?;
         let samples = elan_query(p, 0x03, true).unwrap_or([0; 3]);
-        let id = elan_query(p, 0x00, true)?;
+        let id = elan_query(p, 0x00, true).ok_or("no size")?;
         let x_max = (id[0] as i32 & 0x0F) << 8 | id[1] as i32;
         let y_max = (id[0] as i32 & 0xF0) << 4 | id[2] as i32;
         if x_max < 100 || y_max < 100 {
-            return None;
+            return Err(alloc::format!("firmware {fw_version:06x}: size {x_max}x{y_max}"));
         }
         let mut res = 0;
         if v == 4 {
@@ -423,12 +434,47 @@ impl Pad {
         // absolute mode: v3 writes register 0x10, v4 register 0x07
         let ok = if v == 3 { elan_write_reg(p, 3, 0x10, 0x0B) } else { elan_write_reg(p, 4, 0x07, 0x01) };
         if !ok {
-            return None;
+            return Err(alloc::format!("firmware {fw_version:06x}: absolute mode refused"));
         }
         let clickpad = fw_version & 0x001000 != 0;
         let g = Geometry { x_min: 0, x_max, y_min: 0, y_max, res, clickpad, multi_finger: true };
         let name = alloc::format!("ELAN touchpad (v{v}, firmware {fw_version:06x}){}", if clickpad { " (ClickPad)" } else { "" });
-        Some(Pad::new(Proto::Elan { v, y_max, crc, ic, samples1: samples[1] }, name, g))
+        Ok(Pad::new(Proto::Elan { v, y_max, crc, ic, samples1: samples[1] }, name, g))
+    }
+
+    /// ELAN hardware version 2 (about 2009 to 2014): its size, then absolute mode. Its queries
+    /// are Synaptics-style sliced commands.
+    fn elan_v2_setup(p: &mut dyn Port, fw: u32) -> Result<Pad, String> {
+        let caps = syn_query(p, 0x02).ok_or("no capabilities")?;
+        let (x_max, y_max) = if matches!(fw, 0x020800 | 0x020B00 | 0x020030) {
+            (1152 - 8, 768 - 8)
+        } else {
+            let i = if fw > 0x020800 && fw < 0x020900 { 1 } else { 2 };
+            let id = syn_query(p, 0x00).ok_or("no size")?;
+            if fw >> 16 == 0x14 && id[1] & 0x10 != 0 {
+                let s = syn_query(p, 0x03).ok_or("no sample size")?;
+                ((caps[1] as i32 - i) * s[1] as i32 / 2, (caps[2] as i32 - i) * s[2] as i32 / 2)
+            } else if fw == 0x040216 {
+                (819, 405)
+            } else if fw == 0x040219 || fw == 0x040215 {
+                (900, 500)
+            } else {
+                ((caps[1] as i32 - i) * 64, (caps[2] as i32 - i) * 64)
+            }
+        };
+        if x_max < 100 || y_max < 100 {
+            return Err(alloc::format!("firmware {fw:06x}: size {x_max}x{y_max}"));
+        }
+        // absolute mode: the register values the Windows driver uses
+        for (reg, val) in [(0x10u8, 0x54u8), (0x11, 0x88), (0x21, 0x60)] {
+            if ![0xF8, 0x11, 0xF8, reg, 0xF8, val, 0xE6].iter().all(|&b| p.cmd(b)) {
+                return Err(alloc::format!("firmware {fw:06x}: absolute mode refused"));
+            }
+        }
+        let pressure = fw >= 0x020800;
+        let g = Geometry { x_min: 0, x_max, y_min: 0, y_max, res: (x_max / 80).max(1), clickpad: false, multi_finger: true };
+        let name = alloc::format!("ELAN touchpad (v2, firmware {fw:06x})");
+        Ok(Pad::new(Proto::Elan { v: 2, y_max, crc: pressure, ic: 0, samples1: 0 }, name, g))
     }
 
     /// Is `b` a plausible first byte of a packet (used to re-synchronize the stream)?
@@ -445,6 +491,7 @@ impl Pad {
         let ok = match self.proto {
             Proto::Synaptics { multi, clickpad, middle } => self.syn_packet(pk, multi, clickpad, middle, now, out),
             Proto::Elan { v: 4, y_max, crc, ic, samples1, .. } => self.elan_v4(pk, y_max, crc, ic, samples1, now, out),
+            Proto::Elan { v: 2, y_max, crc: pressure, .. } => self.elan_v2(pk, y_max, pressure, now, out),
             Proto::Elan { y_max, crc, .. } => self.elan_v3(pk, y_max, crc, now, out),
         };
         if ok {
@@ -561,6 +608,45 @@ impl Pad {
         }
         let buttons = if self.g.clickpad { (b[0] & 3 != 0) as u8 } else { b[0] & 3 };
         self.elan_frame(buttons, now, out);
+        true
+    }
+
+    /// Version 2: one packet per frame: one finger's position, or two fingers' at a quarter of
+    /// the resolution. `pressure`: the newer kind, whose packets all share their constant bits.
+    fn elan_v2(&mut self, b: &[u8; 6], y_max: i32, pressure: bool, now: u64, out: &mut Vec<InputEvent>) -> bool {
+        let sane = if pressure {
+            b[0] & 0x0C == 0x04 && b[3] & 0x0F == 0x02
+        } else if b[0] & 0xC0 == 0x80 {
+            b[0] & 0x0C == 0x0C && b[3] & 0x0E == 0x08
+        } else {
+            b[0] & 0x3C == 0x3C && b[1] & 0xF0 == 0 && b[3] & 0x3E == 0x38 && b[4] & 0xF0 == 0
+        };
+        if !sane {
+            return false;
+        }
+        self.slots = [(0, 0, false); 5];
+        match (b[0] & 0xC0) >> 6 {
+            0 => {}
+            2 => {
+                let x1 = (((b[0] as i32 & 0x10) << 4) | b[1] as i32) << 2;
+                let y1 = y_max - ((((b[0] as i32 & 0x20) << 3) | b[2] as i32) << 2);
+                let x2 = (((b[3] as i32 & 0x10) << 4) | b[4] as i32) << 2;
+                let y2 = y_max - ((((b[3] as i32 & 0x20) << 3) | b[5] as i32) << 2);
+                self.slots[0] = (x1, y1, true);
+                self.slots[1] = (x2, y2, true);
+            }
+            n => {
+                let x = (b[1] as i32 & 0x0F) << 8 | b[2] as i32;
+                let y = y_max - ((b[4] as i32 & 0x0F) << 8 | b[5] as i32);
+                self.slots[0] = (x, y, true);
+                if n == 3 {
+                    // three fingers: one position is reported
+                    self.slots[1] = (x, y, true);
+                    self.slots[2] = (x, y, true);
+                }
+            }
+        }
+        self.elan_frame(b[0] & 3, now, out);
         true
     }
 
