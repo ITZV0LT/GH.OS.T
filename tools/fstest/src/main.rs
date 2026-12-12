@@ -1135,7 +1135,7 @@ fn main() {
             }
         }
         "format" => {
-            // fstest <image> format <exfat|ext4|hfsplus|hfsx|ntfs> [label]
+            // fstest <image> format <exfat|ext4|hfsplus|hfsx|ntfs|apfs|apfs-cs> [label]
             let mut dev = img(image);
             let label = a.get(4).map(|s| s.as_str()).unwrap_or("");
             let serial = now() as u32 ^ 0x5A5A_1234;
@@ -1145,6 +1145,8 @@ fn main() {
                 "hfsx" => hfsplus::format(&mut dev, label, now, true),
                 "ext4" => ext4::format(&mut dev, label, now() ^ 0x6E78_7434_F00D, now),
                 "ntfs" => ntfs::format(&mut dev, label, (now() << 20) ^ 0x4E54_4653_1234_5678, now, 0),
+                "apfs" => apfs::format(&mut dev, label, now() * 1_000_000_000, now() ^ 0x4150_4653, false),
+                "apfs-cs" => apfs::format(&mut dev, label, now() * 1_000_000_000, now() ^ 0x4150_4653, true),
                 k => Err(format!("fstest can't format {k}")),
             };
             r.unwrap_or_else(|e| die(&e));

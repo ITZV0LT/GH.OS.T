@@ -761,3 +761,554 @@ impl<D: ByteIo> Apfs<D> {
         super::decmpfs::read(&h, || self.xattr(v, id, "com.apple.ResourceFork"), off, len)
     }
 }
+
+// ---------------------------------------------------------------- formatting
+
+fn put16(b: &mut [u8], o: usize, v: u16) {
+    b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+}
+fn put32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(b: &mut [u8], o: usize, v: u64) {
+    b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// CRC-32C, continuing from `crc` (no inversion at either end, as APFS's name hashes use it).
+fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0x82F6_3B78 & (crc & 1).wrapping_neg());
+        }
+    }
+    crc
+}
+
+/// A directory entry's name hash (22 bits), from the name as the volume compares it.
+fn name_hash(name: &str, case_insensitive: bool) -> u32 {
+    let mut crc = 0xFFFF_FFFF;
+    for c in name.chars() {
+        if case_insensitive {
+            for l in c.to_lowercase() {
+                crc = crc32c(crc, &(l as u32).to_le_bytes());
+            }
+        } else {
+            crc = crc32c(crc, &(c as u32).to_le_bytes());
+        }
+    }
+    crc & 0x3F_FFFF
+}
+
+/// Fill in an object's header (its id, transaction, type) and checksum.
+fn seal(b: &mut [u8], oid: u64, xid: u64, ty: u32, subtype: u32) {
+    put64(b, 8, oid);
+    put64(b, 16, xid);
+    put32(b, 24, ty);
+    put32(b, 28, subtype);
+    let c = fletcher64(b);
+    put64(b, 0, c);
+}
+
+const OBJ_EPHEMERAL: u32 = 0x8000_0000;
+const T_NX_SUPERBLOCK: u32 = 1;
+const T_BTREE: u32 = 2;
+const T_SPACEMAN: u32 = 5;
+const T_CAB: u32 = 6;
+const T_CIB: u32 = 7;
+const T_FREE_QUEUE: u32 = 9;
+const T_OMAP: u32 = 0x0B;
+const T_CHECKPOINT_MAP: u32 = 0x0C;
+const T_FS: u32 = 0x0D;
+const T_FSTREE: u32 = 0x0E;
+const T_BLOCKREFTREE: u32 = 0x0F;
+const T_SNAPMETATREE: u32 = 0x10;
+const T_REAPER: u32 = 0x11;
+const BTREE_EPHEMERAL: u32 = 0x08;
+const BTREE_ALLOW_GHOSTS: u32 = 0x04;
+const BTREE_PHYSICAL: u32 = 0x10;
+const BTREE_KV_NONALIGNED: u32 = 0x40;
+const NODE_HEADER: usize = 56;
+const INFO: usize = 40;
+
+/// What GH.OS.T writes in a volume it formats (`formatted_by`): how it tells its own volumes.
+pub const FORMATTED_BY: &str = "GH.OS.T newfs";
+
+/// Checkpoint area sizes for a container of `blocks` 4 KiB blocks (the sizes macOS's newfs_apfs
+/// uses, as apfsprogs measured them).
+fn checkpoint_desc_blocks(blocks: u64) -> u64 {
+    if blocks < 128 * 1024 {
+        8
+    } else if blocks < 256 * 1024 {
+        12
+    } else if blocks < 50 * 256 * 1024 {
+        20 + 60 * ((blocks - 256 * 1024) / (128 * 1024)) / 23
+    } else {
+        280
+    }
+}
+
+fn checkpoint_data_blocks(blocks: u64) -> u64 {
+    match blocks {
+        0..4545 => 52,
+        4545..13633 => 124,
+        13633..36353 => 160 + 36 * ((blocks - 13633) / 4544),
+        36353..131777 => 308 + 4 * ((blocks - 36353) / 4544),
+        131777..262144 => 648 + 4 * ((blocks - 131777) / 4544),
+        262144 => 992,
+        262145..1048576 => {
+            let off = (blocks - 262144) / 131072;
+            (1248 + 488 * off as i64 + 4 * ((blocks as i64 - (261280 + off as i64 * 131776)) / 2272)) as u64
+        }
+        1048576..4063232 => 4112 + 256 * ((blocks - 1048576) / 131072),
+        4063232..13107200 => 10000 + 256 * ((blocks - 4063232) / 131072),
+        _ => 27672,
+    }
+}
+
+fn main_fq_node_limit(blocks: u64) -> u16 {
+    let r = if blocks < 0x40000 {
+        1 + (blocks - 1) / 4544
+    } else if blocks < 0x100000 {
+        116 + (blocks - 261281) / 2272
+    } else {
+        512
+    } as u16;
+    if r == 2 { 3 } else { r }
+}
+
+fn ip_fq_node_limit(chunks: u64) -> u16 {
+    let r = (3 * (chunks + 751) / 1127 - 1) as u16;
+    if r == 2 { 3 } else { r }
+}
+
+/// An empty B-tree root: the extent-reference and snapshot trees (physical), or a free queue
+/// (ephemeral, fixed 16-byte keys and 8-byte values).
+fn empty_root(bs: usize, oid: u64, xid: u64, subtype: u32) -> Vec<u8> {
+    let mut b = vec![0u8; bs];
+    let fq = subtype == T_FREE_QUEUE;
+    put16(&mut b, 32, BTNODE_ROOT | BTNODE_LEAF | if fq { BTNODE_FIXED } else { 0 });
+    let toc = if fq { (bs - NODE_HEADER) / (16 + 8 + 4) * 4 } else { 8 * 16 };
+    put16(&mut b, 42, toc as u16);
+    put16(&mut b, 46, (bs - NODE_HEADER - toc - INFO) as u16);
+    put16(&mut b, 48, 0xFFFF);
+    put16(&mut b, 52, 0xFFFF);
+    let i = bs - INFO;
+    put32(&mut b, i, if fq { BTREE_EPHEMERAL | BTREE_ALLOW_GHOSTS } else { BTREE_PHYSICAL | BTREE_KV_NONALIGNED });
+    put32(&mut b, i + 4, bs as u32);
+    if fq {
+        put32(&mut b, i + 8, 16);
+        put32(&mut b, i + 12, 8);
+        put32(&mut b, i + 16, 16);
+        put32(&mut b, i + 20, 8);
+    }
+    put64(&mut b, i + 32, 1);
+    seal(&mut b, oid, xid, T_BTREE | if fq { OBJ_EPHEMERAL } else { OBJ_PHYSICAL }, subtype);
+    b
+}
+
+/// An object map holding one mapping (`oid` at `paddr`), and its root node.
+fn omap_with(bs: usize, at: u64, root_at: u64, oid: u64, paddr: u64, container: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut om = vec![0u8; bs];
+    put32(&mut om, 32, if container { 1 } else { 0 });
+    put32(&mut om, 40, T_BTREE | OBJ_PHYSICAL);
+    put32(&mut om, 44, T_BTREE | OBJ_PHYSICAL);
+    put64(&mut om, 48, root_at);
+    seal(&mut om, at, 1, T_OMAP | OBJ_PHYSICAL, 0);
+    let mut r = vec![0u8; bs];
+    put16(&mut r, 32, BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED);
+    put32(&mut r, 36, 1);
+    let toc = (bs - NODE_HEADER) / (16 + 16 + 4) * 4;
+    put16(&mut r, 42, toc as u16);
+    put16(&mut r, 44, 16);
+    put16(&mut r, 46, (bs - NODE_HEADER - toc - 16 - 16 - INFO) as u16);
+    put16(&mut r, 48, 0xFFFF);
+    put16(&mut r, 52, 0xFFFF);
+    put16(&mut r, NODE_HEADER + 2, 16);
+    let k = NODE_HEADER + toc;
+    put64(&mut r, k, oid);
+    put64(&mut r, k + 8, 1);
+    let v = bs - INFO - 16;
+    put32(&mut r, v + 4, bs as u32);
+    put64(&mut r, v + 8, paddr);
+    let i = bs - INFO;
+    put32(&mut r, i, BTREE_PHYSICAL);
+    put32(&mut r, i + 4, bs as u32);
+    for o in [8, 12, 16, 20] {
+        put32(&mut r, i + o, 16);
+    }
+    put64(&mut r, i + 24, 1);
+    put64(&mut r, i + 32, 1);
+    seal(&mut r, root_at, 1, T_BTREE | OBJ_PHYSICAL, T_OMAP);
+    (om, r)
+}
+
+/// Make a new APFS container holding one empty volume, filling `dev` (4 KiB blocks). `now` is
+/// in nanoseconds since 1970; `seed` makes the UUIDs.
+pub fn format<D: ByteIo>(dev: &mut D, label: &str, now: u64, seed: u64, case_sensitive: bool) -> Result<(), String> {
+    const BS: usize = 4096;
+    let bsu = BS as u64;
+    let blocks = dev.size() / bsu;
+    if blocks < 4096 {
+        return Err("APFS needs at least 16 MB.".into());
+    }
+    let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut uuid = || {
+        let mut u = [0u8; 16];
+        for c in u.chunks_mut(8) {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            c.copy_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+        }
+        u[6] = (u[6] & 0x0F) | 0x40;
+        u[8] = (u[8] & 0x3F) | 0x80;
+        u
+    };
+    let (nx_uuid, vol_uuid) = (uuid(), uuid());
+
+    // where everything goes (the layout mkapfs and newfs_apfs use)
+    let desc_blocks = checkpoint_desc_blocks(blocks);
+    let data_blocks = checkpoint_data_blocks(blocks);
+    let (desc_base, data_base) = (1u64, 1 + desc_blocks);
+    let end = data_base + data_blocks;
+    let (nx_omap, nx_omap_root, vol_at, vol_omap, vol_omap_root, cat_at, extref_at, snap_at) = (end, end + 1, end + 2, end + 3, end + 4, end + 5, end + 6, end + 7);
+    let ip_bmap_base = end + 10;
+    const SPACEMAN_OID: u64 = 1024;
+    const REAPER_OID: u64 = 1025;
+    const VOL_OID: u64 = 1026;
+    const CAT_OID: u64 = 1027;
+    const IP_FQ_OID: u64 = 1028;
+    const MAIN_FQ_OID: u64 = 1029;
+
+    // the space manager: one bitmap block per chunk of 32768 blocks, chunk-info blocks (and
+    // their address blocks on big disks) and the bitmaps in an internal pool
+    let bpc = 8 * bsu;
+    let chunks_per_cib = ((BS - 40) / 32) as u64;
+    let cibs_per_cab = ((BS - 40) / 8) as u64;
+    let chunks = blocks.div_ceil(bpc);
+    let cibs = chunks.div_ceil(chunks_per_cib);
+    let cabs = match cibs.div_ceil(cibs_per_cab) {
+        1 => 0,
+        n => n,
+    };
+    let ip_blocks = (chunks + cibs + cabs) * 3;
+    let ip_bm_size = ip_blocks.div_ceil(bpc);
+    let ip_bmap_blocks = 16 * ip_bm_size;
+    let ip_base = ip_bmap_base + ip_bmap_blocks;
+    let bm_xid_off = 0x150u64;
+    let bm_addr_off = bm_xid_off + 8 * ip_bm_size;
+    let bm_free_next_off = bm_addr_off + (2 * ip_bm_size).div_ceil(8) * 8;
+    let cib_addr_off = bm_free_next_off + ip_bmap_blocks * 2;
+    let tier2_addr_off = cib_addr_off + 8 * if cabs > 0 { cabs } else { cibs };
+    let used_end = ip_base + ip_blocks;
+    let used_chunks = used_end.div_ceil(bpc);
+    let first_bmap = ip_base;
+    let first_cib = first_bmap + used_chunks;
+    let first_cab = first_cib + cibs;
+    let entries = if cabs > 1 { cabs } else { cibs };
+    let sm_size = (entries * 8 + cib_addr_off).div_ceil(bsu) * bsu;
+    let sm_blocks = sm_size / bsu;
+    let (reaper_at, sm_at) = (data_base, data_base + 1);
+    let (ip_fq_at, main_fq_at) = (sm_at + sm_blocks, sm_at + sm_blocks + 1);
+    let eph_blocks = main_fq_at - reaper_at + 1;
+    if used_end > blocks || eph_blocks >= data_blocks / 4 {
+        return Err("This partition is too small for APFS.".into());
+    }
+    // blocks in use per chunk
+    let first_chunk_ip = ip_blocks.min(bpc.saturating_sub(ip_base));
+    let used_in = |c: u64| -> u64 {
+        if c >= used_chunks {
+            0
+        } else if c == 0 {
+            1 + desc_blocks + data_blocks + 2 + 6 + ip_bmap_blocks + first_chunk_ip
+        } else if c != used_chunks - 1 {
+            bpc
+        } else {
+            (ip_blocks - first_chunk_ip) % bpc
+        }
+    };
+    let used_total: u64 = (0..used_chunks).map(used_in).sum();
+
+    // the allocation bitmaps of the chunks in use
+    let mut bmap = vec![0u8; (used_chunks * bsu) as usize];
+    let mut mark = |s: u64, n: u64| {
+        for i in s..s + n {
+            bmap[(i / 8) as usize] |= 1 << (i % 8);
+        }
+    };
+    mark(0, 1);
+    mark(desc_base, desc_blocks);
+    mark(data_base, data_blocks);
+    mark(nx_omap, 2);
+    mark(vol_at, 6);
+    mark(ip_bmap_base, ip_bmap_blocks);
+    mark(ip_base, ip_blocks);
+    dev.write_at(first_bmap * bsu, &bmap)?;
+    // chunk-info blocks (and address blocks)
+    let mut start = 0u64;
+    let mut cib_addrs = Vec::new();
+    for ci in 0..cibs {
+        let at = first_cib + ci;
+        cib_addrs.push(at);
+        let mut b = vec![0u8; BS];
+        put32(&mut b, 32, ci as u32);
+        let mut n = 0;
+        while n < chunks_per_cib && start < blocks {
+            let c = start / bpc;
+            let e = 40 + n as usize * 32;
+            let count = bpc.min(blocks - start);
+            put64(&mut b, e, 1);
+            put64(&mut b, e + 8, start);
+            put32(&mut b, e + 16, count as u32);
+            put32(&mut b, e + 20, (count - used_in(c)) as u32);
+            if start < used_end {
+                put64(&mut b, e + 24, first_bmap + c);
+            }
+            start += count;
+            n += 1;
+        }
+        put32(&mut b, 36, n as u32);
+        seal(&mut b, at, 1, T_CIB | OBJ_PHYSICAL, 0);
+        dev.write_at(at * bsu, &b)?;
+    }
+    let mut cab_addrs = Vec::new();
+    for ai in 0..cabs {
+        let at = first_cab + ai;
+        cab_addrs.push(at);
+        let mut b = vec![0u8; BS];
+        put32(&mut b, 32, ai as u32);
+        let list: Vec<u64> = cib_addrs.iter().skip((ai * cibs_per_cab) as usize).take(cibs_per_cab as usize).copied().collect();
+        for (i, a) in list.iter().enumerate() {
+            put64(&mut b, 40 + i * 8, *a);
+        }
+        put32(&mut b, 36, list.len() as u32);
+        seal(&mut b, at, 1, T_CAB | OBJ_PHYSICAL, 0);
+        dev.write_at(at * bsu, &b)?;
+    }
+    // the internal pool's bitmaps: the pool's own blocks in use (chunk bitmaps, cibs, cabs)
+    let mut ipb = vec![0u8; (ip_bmap_blocks * bsu) as usize];
+    for (s, n) in [(first_cab - ip_base, cabs), (first_cib - ip_base, cibs), (first_bmap - ip_base, used_chunks)] {
+        for i in s..s + n {
+            ipb[(i / 8) as usize] |= 1 << (i % 8);
+        }
+    }
+    dev.write_at(ip_bmap_base * bsu, &ipb)?;
+    // the space manager itself
+    let mut sm = vec![0u8; sm_size as usize];
+    put32(&mut sm, 32, BS as u32);
+    put32(&mut sm, 36, bpc as u32);
+    put32(&mut sm, 40, chunks_per_cib as u32);
+    put32(&mut sm, 44, cibs_per_cab as u32);
+    let d = 48;
+    put64(&mut sm, d, blocks);
+    put64(&mut sm, d + 8, chunks);
+    put32(&mut sm, d + 16, cibs as u32);
+    put32(&mut sm, d + 20, cabs as u32);
+    put64(&mut sm, d + 24, blocks - used_total);
+    put32(&mut sm, d + 32, cib_addr_off as u32);
+    put32(&mut sm, d + 48 + 32, tier2_addr_off as u32);
+    for (i, a) in if cabs > 0 { &cab_addrs } else { &cib_addrs }.iter().enumerate() {
+        put64(&mut sm, cib_addr_off as usize + i * 8, *a);
+    }
+    put32(&mut sm, 148, 16);
+    put64(&mut sm, 152, ip_blocks);
+    put32(&mut sm, 160, ip_bm_size as u32);
+    put32(&mut sm, 164, ip_bmap_blocks as u32);
+    put64(&mut sm, 168, ip_bmap_base);
+    put64(&mut sm, 176, ip_base);
+    // free queues: internal pool, main device
+    put64(&mut sm, 200 + 8, IP_FQ_OID);
+    put16(&mut sm, 200 + 24, ip_fq_node_limit(chunks));
+    put64(&mut sm, 240 + 8, MAIN_FQ_OID);
+    put16(&mut sm, 240 + 24, main_fq_node_limit(blocks));
+    put16(&mut sm, 320, ip_bm_size as u16);
+    put16(&mut sm, 322, (ip_bmap_blocks - 1) as u16);
+    put32(&mut sm, 324, bm_xid_off as u32);
+    put32(&mut sm, 328, bm_addr_off as u32);
+    put32(&mut sm, 332, bm_free_next_off as u32);
+    for i in 0..ip_bm_size as usize {
+        put64(&mut sm, bm_xid_off as usize + i * 8, 1);
+        put16(&mut sm, bm_addr_off as usize + i * 2, i as u16);
+    }
+    for i in 0..ip_bmap_blocks as usize {
+        let next = if i < ip_bm_size as usize || i == ip_bmap_blocks as usize - 1 { 0xFFFF } else { i as u16 + 1 };
+        put16(&mut sm, bm_free_next_off as usize + i * 2, next);
+    }
+    seal(&mut sm, SPACEMAN_OID, 1, T_SPACEMAN | OBJ_EPHEMERAL, 0);
+    dev.write_at(sm_at * bsu, &sm)?;
+    dev.write_at(ip_fq_at * bsu, &empty_root(BS, IP_FQ_OID, 1, T_FREE_QUEUE))?;
+    dev.write_at(main_fq_at * bsu, &empty_root(BS, MAIN_FQ_OID, 1, T_FREE_QUEUE))?;
+    // the reaper (nothing to reap)
+    let mut r = vec![0u8; BS];
+    put64(&mut r, 32, 1);
+    put32(&mut r, 64, 1);
+    put32(&mut r, 108, (BS - 112) as u32);
+    seal(&mut r, REAPER_OID, 1, T_REAPER | OBJ_EPHEMERAL, 0);
+    dev.write_at(reaper_at * bsu, &r)?;
+    // the container's object map: the volume superblock
+    let (om, omr) = omap_with(BS, nx_omap, nx_omap_root, VOL_OID, vol_at, true);
+    dev.write_at(nx_omap * bsu, &om)?;
+    dev.write_at(nx_omap_root * bsu, &omr)?;
+    // the volume: its object map (the catalog root), catalog, and empty extent and snapshot trees
+    let (om, omr) = omap_with(BS, vol_omap, vol_omap_root, CAT_OID, cat_at, false);
+    dev.write_at(vol_omap * bsu, &om)?;
+    dev.write_at(vol_omap_root * bsu, &omr)?;
+    dev.write_at(extref_at * bsu, &empty_root(BS, extref_at, 1, T_BLOCKREFTREE))?;
+    dev.write_at(snap_at * bsu, &empty_root(BS, snap_at, 1, T_SNAPMETATREE))?;
+    dev.write_at(cat_at * bsu, &catalog_root(BS, CAT_OID, now, !case_sensitive))?;
+    let mut v = vec![0u8; BS];
+    v[32..36].copy_from_slice(b"APSB");
+    put64(&mut v, 40, 2); // hard link map records
+    put64(&mut v, 56, if case_sensitive { 8 } else { 1 });
+    put16(&mut v, 96, 5);
+    put32(&mut v, 96 + 8, 6);
+    put16(&mut v, 96 + 16, 1);
+    put32(&mut v, 116, T_BTREE);
+    put32(&mut v, 120, T_BTREE | OBJ_PHYSICAL);
+    put32(&mut v, 124, T_BTREE | OBJ_PHYSICAL);
+    put64(&mut v, 128, vol_omap);
+    put64(&mut v, 136, CAT_OID);
+    put64(&mut v, 144, extref_at);
+    put64(&mut v, 152, snap_at);
+    put64(&mut v, 176, 16);
+    v[240..256].copy_from_slice(&vol_uuid);
+    put64(&mut v, 256, now);
+    put64(&mut v, 264, 1); // unencrypted
+    v[272..272 + FORMATTED_BY.len()].copy_from_slice(FORMATTED_BY.as_bytes());
+    put64(&mut v, 272 + 32, now);
+    put64(&mut v, 272 + 40, 1);
+    let name = label.as_bytes();
+    let n = name.len().min(255);
+    v[704..704 + n].copy_from_slice(&name[..n]);
+    put32(&mut v, 960, 3);
+    put64(&mut v, 88, 5);
+    seal(&mut v, VOL_OID, 1, T_FS, 0);
+    dev.write_at(vol_at * bsu, &v)?;
+
+    // the checkpoint: its map of the ephemeral objects, then the superblock
+    let mut nx = vec![0u8; BS];
+    nx[32..36].copy_from_slice(b"NXSB");
+    put32(&mut nx, 36, BS as u32);
+    put64(&mut nx, 40, blocks);
+    put64(&mut nx, 64, 2); // version 2
+    nx[72..88].copy_from_slice(&nx_uuid);
+    put64(&mut nx, 88, 1024 + 100);
+    put64(&mut nx, 96, 2);
+    put32(&mut nx, 104, desc_blocks as u32);
+    put32(&mut nx, 108, data_blocks as u32);
+    put64(&mut nx, 112, desc_base);
+    put64(&mut nx, 120, data_base);
+    put32(&mut nx, 128, 2);
+    put32(&mut nx, 132, eph_blocks as u32);
+    put32(&mut nx, 140, 2);
+    put32(&mut nx, 148, eph_blocks as u32);
+    put64(&mut nx, 152, SPACEMAN_OID);
+    put64(&mut nx, 160, nx_omap);
+    put64(&mut nx, 168, REAPER_OID);
+    put32(&mut nx, 180, (blocks * bsu).div_ceil(512 << 20).min(100) as u32);
+    put64(&mut nx, 184, VOL_OID);
+    let min_blocks = if blocks * bsu < 128 << 20 { main_fq_node_limit(blocks) as u64 } else { 8 };
+    put64(&mut nx, 1312, min_blocks << 32 | 4 << 16 | 1);
+    seal(&mut nx, 1, 1, T_NX_SUPERBLOCK | OBJ_EPHEMERAL, 0);
+    for i in 0..desc_blocks {
+        dev.write_at((desc_base + i) * bsu, &[0u8; BS])?;
+    }
+    let mut map = vec![0u8; BS];
+    put32(&mut map, 32, 1);
+    let maps = [
+        (T_REAPER | OBJ_EPHEMERAL, 0, BS as u64, REAPER_OID, reaper_at),
+        (T_SPACEMAN | OBJ_EPHEMERAL, 0, sm_size, SPACEMAN_OID, sm_at),
+        (T_BTREE | OBJ_EPHEMERAL, T_FREE_QUEUE, BS as u64, IP_FQ_OID, ip_fq_at),
+        (T_BTREE | OBJ_EPHEMERAL, T_FREE_QUEUE, BS as u64, MAIN_FQ_OID, main_fq_at),
+    ];
+    for (i, (ty, sub, size, oid, at)) in maps.iter().enumerate() {
+        let e = 40 + i * 40;
+        put32(&mut map, e, *ty);
+        put32(&mut map, e + 4, *sub);
+        put32(&mut map, e + 8, *size as u32);
+        put64(&mut map, e + 24, *oid);
+        put64(&mut map, e + 32, *at);
+    }
+    put32(&mut map, 36, maps.len() as u32);
+    seal(&mut map, desc_base, 1, T_CHECKPOINT_MAP | OBJ_PHYSICAL, 0);
+    dev.write_at(desc_base * bsu, &map)?;
+    dev.write_at((desc_base + 1) * bsu, &nx)?;
+    dev.write_at(0, &nx)?;
+    dev.flush()
+}
+
+/// The catalog of a new volume: the root folder and the private folder, and their entries in
+/// their (invisible) parent.
+fn catalog_root(bs: usize, oid: u64, now: u64, case_insensitive: bool) -> Vec<u8> {
+    let mut b = vec![0u8; bs];
+    put16(&mut b, 32, BTNODE_ROOT | BTNODE_LEAF);
+    put32(&mut b, 36, 4);
+    let toc = 8 * 16;
+    put16(&mut b, 42, toc as u16);
+    let key_area = NODE_HEADER + toc;
+    let val_end = bs - INFO;
+    let (mut kpos, mut vpos) = (0usize, 0usize);
+    let mut recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    // entries in the root folder's parent (id 1), in hash order
+    let mut entries: Vec<(u32, &str, u64)> = [("root", ROOT_DIR), ("private-dir", 3)].iter().map(|&(n, ino)| (name_hash(n, case_insensitive), n, ino)).collect();
+    entries.sort_by_key(|e| e.0);
+    for (hash, name, ino) in entries {
+        let mut k = vec![0u8; 12];
+        put64(&mut k, 0, T_DIR_REC << 60 | 1);
+        put32(&mut k, 8, hash << 10 | (name.len() as u32 + 1));
+        k.extend_from_slice(name.as_bytes());
+        k.push(0);
+        let mut v = vec![0u8; 18];
+        put64(&mut v, 0, ino);
+        put64(&mut v, 8, now);
+        put16(&mut v, 16, 4); // a folder
+        recs.push((k, v));
+    }
+    for (ino, name) in [(ROOT_DIR, "root"), (3, "private-dir")] {
+        let mut k = vec![0u8; 8];
+        put64(&mut k, 0, T_INODE << 60 | ino);
+        let nl = name.len() + 1;
+        let padded = nl.div_ceil(8) * 8;
+        let mut v = vec![0u8; 92 + 4 + 4 + padded];
+        put64(&mut v, 0, 1);
+        put64(&mut v, 8, ino);
+        for o in [16, 24, 32, 40] {
+            put64(&mut v, o, now);
+        }
+        put64(&mut v, 48, 0x8000); // no resource fork
+        put16(&mut v, 80, 0o040755);
+        put16(&mut v, 92, 1);
+        put16(&mut v, 94, padded as u16);
+        v[96] = 4; // the name
+        v[97] = 2;
+        put16(&mut v, 98, nl as u16);
+        v[100..100 + name.len()].copy_from_slice(name.as_bytes());
+        recs.push((k, v));
+    }
+    for (i, (k, v)) in recs.iter().enumerate() {
+        b[key_area + kpos..key_area + kpos + k.len()].copy_from_slice(k);
+        vpos += v.len();
+        b[val_end - vpos..val_end - vpos + v.len()].copy_from_slice(v);
+        let t = NODE_HEADER + i * 8;
+        put16(&mut b, t, kpos as u16);
+        put16(&mut b, t + 2, k.len() as u16);
+        put16(&mut b, t + 4, vpos as u16);
+        put16(&mut b, t + 6, v.len() as u16);
+        kpos += k.len();
+    }
+    put16(&mut b, 44, kpos as u16);
+    put16(&mut b, 46, (bs - NODE_HEADER - toc - kpos - vpos - INFO) as u16);
+    put16(&mut b, 48, 0xFFFF);
+    put16(&mut b, 52, 0xFFFF);
+    let i = bs - INFO;
+    put32(&mut b, i, BTREE_KV_NONALIGNED);
+    put32(&mut b, i + 4, bs as u32);
+    put32(&mut b, i + 16, (12 + "private-dir".len() + 1) as u32);
+    put32(&mut b, i + 20, (92 + 4 + 4 + 16) as u32);
+    put64(&mut b, i + 24, 4);
+    put64(&mut b, i + 32, 1);
+    seal(&mut b, oid, 1, T_BTREE, T_FSTREE);
+    b
+}

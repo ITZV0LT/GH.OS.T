@@ -4,7 +4,7 @@
 
 use super::volumes;
 use super::{Bus, Disk, PartIo};
-use crate::fs::{exfat, ext4, fat, hfsplus, ntfs, Vfs};
+use crate::fs::{apfs, exfat, ext4, fat, hfsplus, ntfs, Vfs};
 use crate::install;
 use alloc::format;
 use alloc::string::String;
@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 
 const LINUX_TYPE: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 const HFS_TYPE: &str = "48465300-0000-11AA-AA11-00306543ECAC";
+const APFS_TYPE: &str = "7C3457EF-0000-11AA-AA11-00306543ECAC";
 /// Free space smaller than this isn't offered for new partitions.
 pub const MIN_FREE: u64 = 8 << 20;
 
@@ -23,10 +24,11 @@ pub enum FsKind {
     Fat32,
     Ext4,
     HfsPlus,
+    Apfs,
 }
 
 impl FsKind {
-    pub const ALL: [FsKind; 5] = [FsKind::ExFat, FsKind::Ntfs, FsKind::Fat32, FsKind::Ext4, FsKind::HfsPlus];
+    pub const ALL: [FsKind; 6] = [FsKind::ExFat, FsKind::Ntfs, FsKind::Fat32, FsKind::Ext4, FsKind::HfsPlus, FsKind::Apfs];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -35,6 +37,7 @@ impl FsKind {
             FsKind::Fat32 => "FAT32",
             FsKind::Ext4 => "ext4",
             FsKind::HfsPlus => "Mac OS Extended (HFS+)",
+            FsKind::Apfs => "APFS",
         }
     }
 
@@ -46,6 +49,7 @@ impl FsKind {
             FsKind::Fat32 => "Almost any device, files up to 4 GB",
             FsKind::Ext4 => "Linux",
             FsKind::HfsPlus => "Macs, and Linux",
+            FsKind::Apfs => "Macs (macOS 10.13 and later)",
         }
     }
 
@@ -55,7 +59,7 @@ impl FsKind {
             FsKind::ExFat | FsKind::Fat32 => 11,
             FsKind::Ntfs => 32,
             FsKind::Ext4 => 16,
-            FsKind::HfsPlus => 255,
+            FsKind::HfsPlus | FsKind::Apfs => 255,
         }
     }
 
@@ -64,6 +68,7 @@ impl FsKind {
             FsKind::ExFat | FsKind::Ntfs | FsKind::Fat32 => install::DATA_TYPE,
             FsKind::Ext4 => LINUX_TYPE,
             FsKind::HfsPlus => HFS_TYPE,
+            FsKind::Apfs => APFS_TYPE,
         }
     }
 
@@ -72,7 +77,7 @@ impl FsKind {
             FsKind::ExFat | FsKind::Ntfs => 0x07,
             FsKind::Fat32 => 0x0C,
             FsKind::Ext4 => 0x83,
-            FsKind::HfsPlus => 0xAF,
+            FsKind::HfsPlus | FsKind::Apfs => 0xAF,
         }
     }
 }
@@ -335,6 +340,7 @@ fn format_region(disk_id: u32, first: u64, sectors: u64, kind: FsKind, label: &s
         FsKind::Fat32 => fat::format_fat32(&mut io, &label, install::rng() as u32),
         FsKind::Ext4 => ext4::format(&mut io, &label, install::rng(), unix_now),
         FsKind::HfsPlus => hfsplus::format(&mut io, &label, unix_now, false),
+        FsKind::Apfs => apfs::format(&mut io, &label, unix_now() * 1_000_000_000, install::rng(), false),
     };
     let flushed = disk.lock().flush();
     r.and(flushed)?;
