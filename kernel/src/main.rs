@@ -21,6 +21,7 @@ mod install;
 mod devinfo;
 mod dma;
 mod drivers;
+mod firmware;
 mod formats;
 mod fs;
 mod gfx;
@@ -388,12 +389,13 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let _ = write!(serial::SERIAL.lock(), "\n[ghost] PANIC: {msg}\n");
     if let Some(fb) = FB_FOR_PANIC.get() {
         let w = fb.width.min(900) as i32;
-        let mut c = gfx::Canvas::new(w, 140);
+        let mut c = gfx::Canvas::new(w, 164);
         c.fill(c.bounds(), 0x3A0A12);
         c.text(20, 16, "GH.OS.T stopped: kernel panic", 0xFFFFFF, gfx::font::Style::Title);
         for (i, line) in ui::widgets::wrap(&msg, w - 40).iter().take(4).enumerate() {
             c.text(20, 52 + i as i32 * 20, line, 0xFFC9D2, gfx::font::Style::Body);
         }
+        c.text(20, 136, "Hold the power button to turn the PC off. A photo of this screen helps find the cause.", 0xC8A0A8, gfx::font::Style::Body);
         fb.present_at(&c, 20, 20);
     }
     arch::halt_forever()

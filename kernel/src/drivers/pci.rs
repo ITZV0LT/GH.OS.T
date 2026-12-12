@@ -1,7 +1,7 @@
 //! PCI bus enumeration through legacy configuration ports 0xCF8/0xCFC.
 
 use super::{Driver, Kind, Manifest};
-use crate::arch::{inl, outl};
+use crate::arch::{inl, outb, outl};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -56,7 +56,19 @@ pub fn write32(bus: u8, dev: u8, func: u8, off: u8, val: u32) {
     }
 }
 
+/// Write one byte of configuration space (registers whose other bytes mustn't be rewritten).
+pub fn write8(bus: u8, dev: u8, func: u8, off: u8, val: u8) {
+    let addr = 0x8000_0000u32 | (bus as u32) << 16 | (dev as u32) << 11 | (func as u32) << 8 | (off as u32 & 0xFC);
+    unsafe {
+        outl(0xCF8, addr);
+        outb(0xCFC + (off & 3) as u16, val);
+    }
+}
+
 impl Device {
+    pub fn write8(&self, off: u8, v: u8) {
+        write8(self.bus, self.dev, self.func, off, v)
+    }
     pub fn read(&self, off: u8) -> u32 {
         read32(self.bus, self.dev, self.func, off)
     }
@@ -278,6 +290,8 @@ impl Driver for PciBus {
             crate::klog!("pci {} {:04x}:{:04x} {}", d.location(), d.vendor, d.device, d.friendly());
         }
         *DEVICES.lock() = devs;
+        // before the PS/2 drivers start: the firmware's USB keyboard emulation sits on the PS/2 ports
+        super::usblegacy::take_all();
         Ok(())
     }
     fn stop(&mut self) {

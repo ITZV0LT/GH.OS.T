@@ -84,21 +84,19 @@ fn mouse_write(b: u8) -> bool {
 
 /// Reset the mouse (or touchpad): every mode a protocol probe may have set is undone, and
 /// reporting is off. The self-test answer (AA, then the device id) can take most of a second.
-fn reset_mouse() -> bool {
+/// The device id, or None if it didn't finish.
+fn reset_mouse() -> Option<u8> {
     if !mouse_write(0xFF) {
-        return false;
+        return None;
     }
     for _ in 0..15 {
         match read_data() {
-            Some(0xAA) => {
-                let _ = read_data(); // device id
-                return true;
-            }
+            Some(0xAA) => return Some(read_data().unwrap_or(0xFF)),
             Some(_) => continue,
             None => {}
         }
     }
-    false
+    None
 }
 
 /// Read every pending controller byte into the right queue.
@@ -375,12 +373,14 @@ impl Driver for Ps2Mouse {
     fn start(&mut self) -> Result<(), String> {
         // start from a known state: the firmware may have left the device reporting, or in a
         // mode of its own
+        let t0 = crate::time::uptime_ms();
         let reset = reset_mouse();
         if !mouse_write(0xF5) && !mouse_write(0xF6) {
             return Err("mouse did not respond".into());
         }
-        if !reset {
-            crate::klog!("ps2: the mouse didn't finish its reset (continuing)");
+        match reset {
+            Some(id) => crate::klog!("ps2: mouse reset: device id {id:02x} ({} ms)", crate::time::uptime_ms() - t0),
+            None => crate::klog!("ps2: the mouse didn't finish its reset (continuing)"),
         }
         self.pad = None;
         // A laptop touchpad? Switch it to absolute mode for gestures.
@@ -399,8 +399,11 @@ impl Driver for Ps2Mouse {
         }
         if self.pad.is_none() {
             self.mouse_mode();
+            crate::klog!("ps2: mouse mode, {}", if self.wheel { "IntelliMouse wheel" } else { "3 buttons, no wheel" });
         }
-        mouse_write(0xF4);
+        if !mouse_write(0xF4) {
+            crate::klog!("ps2: the mouse didn't accept 'start reporting'");
+        }
         self.idx = 0;
         self.bad_run = 0;
         Q.lock().mouse_on = true;

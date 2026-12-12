@@ -227,19 +227,21 @@ fn add_boot_entry(slot: u32, start: u64, size: u64, part_guid: &[u8; 16], make_d
     let attrs = VariableAttributes::NON_VOLATILE | VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
     let num: u16 = 0x6057;
     let name = uefi::CString16::try_from(format!("Boot{num:04X}").as_str()).map_err(|_| "bad variable name")?;
-    runtime::set_variable(&name, &VariableVendor::GLOBAL_VARIABLE, attrs, &opt).map_err(|e| format!("firmware refused the boot entry ({:?})", e.status()))?;
-    let mut order: Vec<u16> = runtime::get_variable_boxed(uefi::cstr16!("BootOrder"), &VariableVendor::GLOBAL_VARIABLE)
-        .map(|(d, _)| d.chunks(2).filter(|c| c.len() == 2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
-        .unwrap_or_default();
-    order.retain(|&n| n != num);
-    if make_default {
-        order.insert(0, num);
-    } else {
-        order.push(num);
-    }
-    let bytes: Vec<u8> = order.iter().flat_map(|n| n.to_le_bytes()).collect();
-    runtime::set_variable(uefi::cstr16!("BootOrder"), &VariableVendor::GLOBAL_VARIABLE, attrs, &bytes).map_err(|e| format!("firmware refused the boot order ({:?})", e.status()))?;
-    Ok(())
+    // the firmware's own code: on some machines it crashes when called after boot
+    crate::firmware::call("adding the boot menu entry", || -> Result<(), String> {
+        runtime::set_variable(&name, &VariableVendor::GLOBAL_VARIABLE, attrs, &opt).map_err(|e| format!("firmware refused the boot entry ({:?})", e.status()))?;
+        let mut order: Vec<u16> = runtime::get_variable_boxed(uefi::cstr16!("BootOrder"), &VariableVendor::GLOBAL_VARIABLE)
+            .map(|(d, _)| d.chunks(2).filter(|c| c.len() == 2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+            .unwrap_or_default();
+        order.retain(|&n| n != num);
+        if make_default {
+            order.insert(0, num);
+        } else {
+            order.push(num);
+        }
+        let bytes: Vec<u8> = order.iter().flat_map(|n| n.to_le_bytes()).collect();
+        runtime::set_variable(uefi::cstr16!("BootOrder"), &VariableVendor::GLOBAL_VARIABLE, attrs, &bytes).map_err(|e| format!("firmware refused the boot order ({:?})", e.status()))
+    })?
 }
 
 // ------------------------------------------------------------------ password hashing
@@ -367,6 +369,8 @@ pub const STEPS: &[&str] = &[
     "Adding GH.OS.T to the boot menu",
     "Finishing",
 ];
+/// The step that calls the firmware (STEPS above).
+pub const BOOT_MENU_STEP: usize = 6;
 
 fn clock() -> (u32, u32, u32, u32, u32, u32) {
     let t = crate::drivers::rtc::now(crate::tz::display_offset());
@@ -474,7 +478,7 @@ impl Job {
                 fs.write("/GHOST/home/.ghost-seeded", b"installed\n")?;
                 Ok(())
             }
-            6 => {
+            BOOT_MENU_STEP => {
                 let (first, last, uuid, slot) = self.esp.ok_or("no system partition")?;
                 match add_boot_entry(slot, first, last - first + 1, &uuid, self.plan.make_default) {
                     Ok(()) => Ok(()),

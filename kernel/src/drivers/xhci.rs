@@ -336,7 +336,7 @@ impl Hc {
         let db = base + (r32(base + 0x14) & !3) as usize;
         let rt = base + (r32(base + 0x18) & !0x1F) as usize;
         let scratch = (((hcs2 >> 21) & 0x1F) << 5 | ((hcs2 >> 27) & 0x1F)) as usize;
-        Self::take_ownership(base, hcc1);
+        super::usblegacy::xhci(base);
         // stop and reset
         w32(op, r32(op) & !1);
         for _ in 0..200 {
@@ -419,37 +419,6 @@ impl Hc {
         }
         hc.last_scan = uptime_ms();
         Ok(hc)
-    }
-
-    /// Ask the firmware to let go of the controller (USB legacy support capability).
-    fn take_ownership(base: usize, hcc1: u32) {
-        let mut off = ((hcc1 >> 16) & 0xFFFF) as usize * 4;
-        for _ in 0..64 {
-            if off == 0 {
-                return;
-            }
-            let p = base + off;
-            let cap = r32(p);
-            if cap & 0xFF == 1 {
-                if cap & (1 << 16) != 0 {
-                    unsafe { ((p + 3) as *mut u8).write_volatile(1) };
-                    for _ in 0..1000 {
-                        if r32(p) & (1 << 16) == 0 {
-                            break;
-                        }
-                        busy_wait_us(1000);
-                    }
-                }
-                // no SMIs from the controller; clear any pending ones
-                w32(p + 4, (r32(p + 4) & 0x000E_1FEE) | 0xE000_0000);
-                return;
-            }
-            let next = ((cap >> 8) & 0xFF) as usize;
-            if next == 0 {
-                return;
-            }
-            off += next * 4;
-        }
     }
 
     fn port(&self, p: usize) -> usize {

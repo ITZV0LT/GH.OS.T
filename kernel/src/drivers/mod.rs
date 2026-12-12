@@ -27,6 +27,7 @@ pub mod sd;
 pub mod sdhci;
 pub mod serial_uart;
 pub mod touchpad;
+pub mod usblegacy;
 pub mod virtio;
 pub mod vmmouse;
 pub mod wifi;

@@ -158,7 +158,7 @@ extern "C" fn ignore_stub() {
     naked_asm!("iretq")
 }
 
-const NAMES: [&str; 32] = [
+pub const NAMES: [&str; 32] = [
     "divide error", "debug", "NMI", "breakpoint", "overflow", "bound range", "invalid opcode",
     "device not available", "double fault", "coprocessor overrun", "invalid TSS", "segment not present",
     "stack fault", "general protection fault", "page fault", "reserved", "x87 floating point",
@@ -173,6 +173,8 @@ extern "C" fn exception_handler(frame: *const u64) -> ! {
     let v = f[0] as usize;
     let cr2: u64;
     unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack)) };
+    // inside a guarded firmware call: back to its caller instead of a panic
+    crate::firmware::catch(f[0], f[2], f[1], cr2);
     let extra = if v == 14 { alloc::format!(" accessing {cr2:#x}") } else { alloc::string::String::new() };
     panic!("CPU exception {v} ({}) at rip {:#x}, error {:#x}{extra}", NAMES.get(v).unwrap_or(&"?"), f[2], f[1]);
 }

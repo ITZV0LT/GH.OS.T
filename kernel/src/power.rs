@@ -23,7 +23,9 @@ pub fn reboot() {
     unsafe { outb(0x64, 0xFE) };
     busy_wait_us(200_000);
     crate::klog!("power: reset via UEFI");
-    uefi::runtime::reset(uefi::runtime::ResetType::COLD, uefi::Status::SUCCESS, None);
+    let _ = crate::firmware::call("restart", || {
+        uefi::runtime::reset(uefi::runtime::ResetType::COLD, uefi::Status::SUCCESS, None);
+    });
 }
 
 pub fn shutdown() {
@@ -38,5 +40,7 @@ pub fn shutdown() {
         }
     }
     busy_wait_us(200_000);
-    uefi::runtime::reset(uefi::runtime::ResetType::SHUTDOWN, uefi::Status::SUCCESS, None);
+    let _ = crate::firmware::call("power off", || {
+        uefi::runtime::reset(uefi::runtime::ResetType::SHUTDOWN, uefi::Status::SUCCESS, None);
+    });
 }

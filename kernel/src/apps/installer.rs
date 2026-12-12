@@ -335,6 +335,11 @@ impl App for Installer {
         if self.finished || self.failed.is_some() {
             return false;
         }
+        if job.step() == install::BOOT_MENU_STEP {
+            // the log on the stick, up to here, in case the firmware takes the machine down
+            crate::klog!("install: asking the firmware to add GH.OS.T to its boot menu");
+            crate::hwreport::installer_logs(sys, "boot-log.txt", crate::syslog::text().as_bytes());
+        }
         match job.run_step() {
             Ok(()) if job.done() => {
                 self.finished = true;
