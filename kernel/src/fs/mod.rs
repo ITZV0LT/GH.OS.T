@@ -21,6 +21,7 @@ pub mod magic;
 pub mod ntfs;
 pub mod media;
 pub mod ramfs;
+pub mod refs;
 pub mod udf;
 pub mod xfs;
 

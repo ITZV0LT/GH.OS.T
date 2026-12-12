@@ -49,6 +49,8 @@ mod lzfse;
 mod xfs;
 #[path = "../../../kernel/src/fs/btrfs.rs"]
 mod btrfs;
+#[path = "../../../kernel/src/fs/refs.rs"]
+mod refs;
 
 use fat::ByteIo;
 use std::collections::BTreeMap;
@@ -67,6 +69,8 @@ enum Img {
 struct RawImg {
     f: File,
     len: u64,
+    /// Where the volume starts in the file (GHOST_OFFSET, bytes: a partition of a disk image).
+    base: u64,
 }
 
 impl ByteIo for Img {
@@ -101,14 +105,14 @@ impl ByteIo for RawImg {
         if off + buf.len() as u64 > self.len {
             return Err(format!("read past the end ({off} + {})", buf.len()));
         }
-        self.f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
+        self.f.seek(SeekFrom::Start(self.base + off)).map_err(|e| e.to_string())?;
         self.f.read_exact(buf).map_err(|e| e.to_string())
     }
     fn write_at(&mut self, off: u64, data: &[u8]) -> Result<(), String> {
         if off + data.len() as u64 > self.len {
             return Err(format!("write past the end ({off} + {})", data.len()));
         }
-        self.f.seek(SeekFrom::Start(off)).map_err(|e| e.to_string())?;
+        self.f.seek(SeekFrom::Start(self.base + off)).map_err(|e| e.to_string())?;
         self.f.write_all(data).map_err(|e| e.to_string())
     }
     fn size(&self) -> u64 {
@@ -470,6 +474,35 @@ impl Fs for btrfs::Btrfs<Img> {
     }
 }
 
+impl Fs for refs::Refs<Img> {
+    fn kind(&self) -> String {
+        format!("ReFS {}.{}", self.version.0, self.version.1)
+    }
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn list(&mut self, p: &str) -> Result<Vec<Node>, String> {
+        Ok(refs::Refs::list(self, p)?.into_iter().map(|e| Node { name: e.name, is_dir: e.is_dir, size: e.size, mtime: Some(e.mtime) }).collect())
+    }
+    fn read(&mut self, p: &str) -> Result<Vec<u8>, String> {
+        // in pieces, the way the kernel streams big files
+        let size = refs::Refs::stat(self, p)?.size as usize;
+        let mut out = vec![0u8; size];
+        let mut off = 0;
+        while off < size {
+            let n = refs::Refs::read_at(self, p, off as u64, &mut out[off..(off + 1_000_003).min(size)])?;
+            if n == 0 {
+                return Err("short read".into());
+            }
+            off += n;
+        }
+        Ok(out)
+    }
+    fn want_write(&mut self) -> Result<(), String> {
+        Err("GH.OS.T reads ReFS but doesn't write it".into())
+    }
+}
+
 impl Fs for ext4::Ext4<Img> {
     fn kind(&self) -> String {
         self.version.into()
@@ -509,8 +542,9 @@ impl Fs for ext4::Ext4<Img> {
 
 fn raw_img(path: &str) -> RawImg {
     let f = OpenOptions::new().read(true).write(true).open(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    RawImg { f, len }
+    let base: u64 = std::env::var("GHOST_OFFSET").ok().and_then(|o| o.parse().ok()).unwrap_or(0);
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0).saturating_sub(base);
+    RawImg { f, len, base }
 }
 
 /// The key material of the volume unlocked once with GHOST_UNLOCK (unlocking is slow): BitLocker
@@ -592,6 +626,11 @@ fn open(path: &str) -> Box<dyn Fs> {
             return Box::new(x);
         }
         Err(e) if !e.starts_with("not an APFS") => die(&format!("APFS: {e}")),
+        _ => {}
+    }
+    match refs::Refs::open(img(path)) {
+        Ok(x) => return Box::new(x),
+        Err(e) if !e.starts_with("not a ReFS") => die(&format!("ReFS: {e}")),
         _ => {}
     }
     match btrfs::Btrfs::open(img(path)) {

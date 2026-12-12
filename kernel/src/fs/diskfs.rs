@@ -4,6 +4,7 @@
 use super::apfs::Apfs;
 use super::xfs::Xfs;
 use super::btrfs::Btrfs;
+use super::refs::Refs;
 use super::exfat::ExFat;
 use super::ext4::Ext4;
 use super::fat::FatFs;
@@ -487,6 +488,38 @@ impl Fs for Btrfs<PartIo> {
     }
 }
 
+impl Fs for Refs<PartIo> {
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+    fn type_name(&self) -> &'static str {
+        match self.version {
+            (3, 4) => "ReFS 3.4",
+            (3, 7) => "ReFS 3.7",
+            (3, 9) => "ReFS 3.9",
+            (3, 10) => "ReFS 3.10",
+            (3, 14) => "ReFS 3.14",
+            _ => "ReFS",
+        }
+    }
+    fn list(&mut self, path: &str) -> Result<Vec<DirEntry>, String> {
+        Ok(Refs::list(self, path)?.into_iter().map(|e| DirEntry { name: e.name, is_dir: e.is_dir, size: e.size, modified: e.mtime }).collect())
+    }
+    fn stat(&mut self, path: &str) -> Result<DirEntry, String> {
+        let e = Refs::stat(self, path)?;
+        Ok(DirEntry { name: name_of(path), is_dir: e.is_dir, size: e.size, modified: e.mtime })
+    }
+    fn read(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        Refs::read(self, path)
+    }
+    fn read_head(&mut self, path: &str, max: usize) -> Result<Vec<u8>, String> {
+        Refs::read_head(self, path, max)
+    }
+    fn read_at(&mut self, path: &str, off: u64, buf: &mut [u8]) -> Result<usize, String> {
+        Refs::read_at(self, path, off, buf)
+    }
+}
+
 impl Fs for Iso<PartIo> {
     fn label(&self) -> String {
         self.label.clone()
@@ -561,6 +594,8 @@ impl Driver {
         } else if let Ok(x) = Xfs::open(io()) {
             Box::new(x)
         } else if let Ok(x) = Btrfs::open(io()) {
+            Box::new(x)
+        } else if let Ok(x) = Refs::open(io()) {
             Box::new(x)
         } else if let Ok(x) = Udf::open(io()) {
             // before ISO 9660: discs with both (Windows' ISOs) keep only a note in that part
