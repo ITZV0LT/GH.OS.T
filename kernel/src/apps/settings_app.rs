@@ -213,8 +213,8 @@ impl SettingsApp {
                         ]
                     })
                     .collect();
-                if let Some(d) = crate::drivers::rtl8188e::usb_dongle() {
-                    let id = crate::drivers::rtl8188e::USB_ID;
+                if let Some(d) = crate::drivers::usbwifi::dongle() {
+                    let id = d.driver();
                     let status = match &d.error {
                         Some(e) => format!("Didn't start: {e}"),
                         None => crate::drivers::wifi::running_status(id).unwrap_or_else(|| "Starting".into()),

@@ -585,12 +585,13 @@ fn network(out: &mut Vec<Dev>) {
         }
         out.push(Dev { cat: Cat::Network, name: format!("Connection: {name}"), ids: a.mac.clone(), state: State::Info, props });
     }
-    if let Some(d) = crate::drivers::rtl8188e::usb_dongle() {
+    if let Some(d) = crate::drivers::usbwifi::dongle() {
         let props = alloc::vec![
             kv("Adapter", format!("{} (USB)", d.name)),
             kv("USB ID", format!("{:04X}:{:04X}", d.vid, d.pid)),
-            kv("Driver", crate::drivers::rtl8188e::USB_ID),
-            kv("Status", d.error.clone().map(|e| format!("Didn't start: {e}")).or_else(|| crate::drivers::wifi::running_status(crate::drivers::rtl8188e::USB_ID)).unwrap_or_else(|| "Starting".into())),
+            kv("Chip", d.chip.label()),
+            kv("Driver", d.driver()),
+            kv("Status", d.error.clone().map(|e| format!("Didn't start: {e}")).or_else(|| crate::drivers::wifi::running_status(d.driver())).unwrap_or_else(|| "Starting".into())),
         ];
         let state = if d.error.is_some() { State::NotRunning("didn't start".into()) } else { State::Working };
         out.push(Dev { cat: Cat::Network, name: format!("{} Wi-Fi (USB)", d.name), ids: format!("USB {:04X}:{:04X}", d.vid, d.pid), state, props });

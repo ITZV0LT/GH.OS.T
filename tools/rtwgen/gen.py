@@ -3,7 +3,7 @@
     python tools/rtwgen/gen.py <linux>/drivers/net/wireless/realtek/rtw88 kernel/src/drivers/rtw88
 
 For each supported chip this writes tables<chip>.rs with:
-  * the power-on / power-off sequences (only the PCIe steps),
+  * the power-on / power-off sequences, once with the PCIe steps and once with the USB steps,
   * the MAC, BB, AGC and RF register tables, still carrying their if/else conditions
     (they depend on the chip cut and RFE type, which are only known at run time).
 
@@ -99,13 +99,13 @@ def pwr_arrays(src):
     return arrays, flows
 
 
-def flow_cmds(arrays, names):
+def flow_cmds(arrays, names, intf_bit=4):
     out = []
     for n in names:
         for (off, cut, intf, base, cmd, mask, val) in arrays[n]:
             if cmd == 4:
                 break
-            if not intf & 4 or base == 3:
+            if not intf & intf_bit or base == 3:
                 continue
             out.append((off, cut, cmd, mask, val))
     return out
@@ -142,6 +142,12 @@ CHIPS = {
         'tables': [('MAC', 'rtw8821c_mac'), ('BB', 'rtw8821c_bb'), ('AGC', 'rtw8821c_agc'),
                    ('AGC_BTG_TYPE2', 'rtw8821c_agc_btg_type2'), ('RF_A', 'rtw8821c_rf_a')],
     },
+    '8822b': {
+        'chip_c': 'rtw8822b.c', 'table_c': 'rtw8822b_table.c',
+        'on': 'card_enable_flow_8822b', 'off': 'card_disable_flow_8822b',
+        'tables': [('MAC', 'rtw8822b_mac'), ('BB', 'rtw8822b_bb'), ('AGC', 'rtw8822b_agc'),
+                   ('RF_A', 'rtw8822b_rf_a'), ('RF_B', 'rtw8822b_rf_b')],
+    },
 }
 
 
@@ -155,7 +161,9 @@ def main():
         parts = [NOTICE, f'//! RTL{chip.upper()} power sequences and PHY register tables (generated: do not edit).\n',
                  'use super::PwrCmd;\n',
                  emit_pwr('PWR_ON', flow_cmds(arrays, flows[c['on']])),
-                 emit_pwr('PWR_OFF', flow_cmds(arrays, flows[c['off']]))]
+                 emit_pwr('PWR_OFF', flow_cmds(arrays, flows[c['off']])),
+                 emit_pwr('PWR_ON_USB', flow_cmds(arrays, flows[c['on']], 2)),
+                 emit_pwr('PWR_OFF_USB', flow_cmds(arrays, flows[c['off']], 2))]
         for rust_name, c_name in c['tables']:
             parts.append(emit_u32(rust_name, tabs[c_name]))
         out = os.path.join(out_dir, f'tables{chip}.rs')

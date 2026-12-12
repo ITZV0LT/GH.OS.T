@@ -1775,51 +1775,21 @@ impl Driver for Rtl8188ee {
 
 // ---------------------------------------------------------------- USB dongles (RTL8188EU)
 
-/// The plugged-in dongle, for Settings: name, USB ID, and why it didn't start (if it didn't).
-#[derive(Clone)]
-pub struct Dongle {
-    pub name: String,
-    pub vid: u16,
-    pub pid: u16,
-    pub error: Option<String>,
-    /// Which plugging-in of the device (UsbLink::id).
-    id: u64,
-}
-
-static DONGLE: spin::Mutex<Option<Dongle>> = spin::Mutex::new(None);
-
-pub fn usb_dongle() -> Option<Dongle> {
-    DONGLE.lock().clone()
-}
-
-/// Bring up a dongle the USB driver found. Runs outside the USB controller's lock and takes a
-/// second or two: every register access is a USB request.
-pub fn start_usb(link: UsbLink) {
-    let name = usb_name(link.vid, link.pid).unwrap_or("Realtek RTL8188EU");
+/// Bring up a dongle the USB driver found (drivers/usbwifi.rs keeps track of it). Runs outside
+/// the USB controller's lock and takes a second or two: every register access is a USB request.
+pub fn start_usb(link: UsbLink, name: &str) -> Result<(), String> {
     crate::klog!("{USB_ID}: {name} ({:04x}:{:04x}), {} bulk OUT endpoint(s), firmware {} bytes", link.vid, link.pid, link.out_endpoints(), FW_8188EU.len());
-    *DONGLE.lock() = Some(Dongle { name: name.into(), vid: link.vid, pid: link.pid, error: None, id: link.id() });
     let t = crate::time::uptime_ms();
     let mut card = Card::new(Io::Usb(link));
     match card.bring_up() {
         Ok(()) => {
             crate::klog!("{USB_ID}: started in {} ms", crate::time::uptime_ms() - t);
             crate::wifi::attach(USB_ID, format!("{name} (USB)"), Box::new(RealtekRadio { card }));
+            Ok(())
         }
         Err(e) => {
             crate::klog!("{USB_ID}: start failed: {e}");
-            if let Some(d) = DONGLE.lock().as_mut() {
-                d.error = Some(e);
-            }
+            Err(e)
         }
-    }
-}
-
-/// A dongle was unplugged (or USB stopped): `id` is its UsbLink::id.
-pub fn usb_gone(id: u64) {
-    let mut g = DONGLE.lock();
-    if g.as_ref().is_some_and(|d| d.id == id) {
-        *g = None;
-        drop(g);
-        crate::wifi::detach(USB_ID);
     }
 }

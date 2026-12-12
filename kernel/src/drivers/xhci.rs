@@ -725,7 +725,7 @@ impl Hc {
             [i.manufacturer, i.product, i.serial] = strings;
         }
         // Wi-Fi dongles speak a vendor protocol: only known ones are claimed
-        let wifi = super::rtl8188e::usb_name(vid, pid).is_some();
+        let wifi = super::usbwifi::claims(vid, pid);
         // look at every configuration: USB Ethernet adapters often offer the standard CDC
         // interface only in their second one
         let mut best: Option<(Iface, Vec<u8>)> = None;
@@ -752,7 +752,11 @@ impl Hc {
             None => (None, Vec::new()),
         };
         let Some(chosen) = chosen else {
-            crate::klog!("usb: {vid:04x}:{pid:04x} on {at}: nothing GH.OS.T drives (class {:02x})", dd[4]);
+            match super::usbwifi::lookup(vid, pid) {
+                // a Wi-Fi dongle whose chip has no driver yet: say what it is
+                Some((name, chip)) => crate::klog!("usb: Wi-Fi adapter {name} ({vid:04x}:{pid:04x}) on {at}: {} isn't supported yet", chip.label()),
+                None => crate::klog!("usb: {vid:04x}:{pid:04x} on {at}: nothing GH.OS.T drives (class {:02x})", dd[4]),
+            }
             if let Some(d) = self.devs.last_mut() {
                 d.name = format!("USB device {vid:04x}:{pid:04x}");
             }
@@ -872,6 +876,7 @@ impl Hc {
                     mps: first.mps.max(64) as usize,
                     vid,
                     pid,
+                    speed,
                 };
                 crate::klog!("usb: Wi-Fi adapter {vid:04x}:{pid:04x} on {at}");
                 NEW_WIFI.lock().push(link);
@@ -1763,6 +1768,8 @@ pub struct UsbLink {
     mps: usize,
     pub vid: u16,
     pub pid: u16,
+    /// xHCI port speed: 1 full, 2 low, 3 high (USB 2), 4 and up SuperSpeed (USB 3).
+    pub speed: u8,
 }
 
 /// Dongles found while enumerating; their driver starts them once the controller lock is free.
@@ -1775,18 +1782,14 @@ static GONE_WIFI: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
 fn service_wifi() {
     let gone: Vec<u64> = core::mem::take(&mut *GONE_WIFI.lock());
     for g in &gone {
-        super::rtl8188e::usb_gone(*g);
+        super::usbwifi::gone(*g);
     }
     let new: Vec<UsbLink> = core::mem::take(&mut *NEW_WIFI.lock());
     for link in new {
         if gone.contains(&link.generation) {
             continue;
         }
-        if super::rtl8188e::usb_dongle().is_some() {
-            crate::klog!("usb: Wi-Fi adapter {:04x}:{:04x} not used: another USB Wi-Fi adapter is running", link.vid, link.pid);
-            continue;
-        }
-        super::rtl8188e::start_usb(link);
+        super::usbwifi::start(link);
     }
 }
 

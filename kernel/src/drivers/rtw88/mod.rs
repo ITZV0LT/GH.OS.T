@@ -1,13 +1,20 @@
-//! Realtek 802.11ac PCIe Wi-Fi: RTL8821CE (the "rtw88" family).
+//! Realtek 802.11ac Wi-Fi (the "rtw88" family): the RTL8821CE PCIe card, and USB dongles with
+//! the RTL8821CU / RTL8811CU or the RTL8812BU / RTL8822BU (TP-Link Archer T3U, T3U Plus and
+//! T4U v3, ASUS USB-AC53/55/58, D-Link DWA-181/182/183, Edimax EW-7822U..., Netgear A6150).
 //!
 //! Written for GH.OS.T following Linux's rtw88 driver (Realtek's own, dual BSD/GPL), which
-//! served as the reference for registers, power sequences and the firmware interface. The
-//! chip's register tables are generated from it (tools/rtwgen, tables8821c.rs) and Realtek's
-//! firmware (rtw8821c_fw.bin, redistributable) is built in.
+//! served as the reference for registers, power sequences, the USB transport and the firmware
+//! interface. The chips' register tables are generated from it (tools/rtwgen, tables8821c.rs and
+//! tables8822b.rs) and Realtek's firmware (rtw8821c_fw.bin, rtw8822b_fw.bin, redistributable)
+//! is built in.
 //!
-//! How the card works:
-//! * the host talks to it through DMA rings: a TX ring per hardware queue (each entry = two
-//!   buffer descriptors: the 48-byte TX descriptor and the frame) and one RX ring;
+//! How the chips work:
+//! * PCIe: the host talks to the card through DMA rings: a TX ring per hardware queue (each
+//!   entry = two buffer descriptors: the 48-byte TX descriptor and the frame) and one RX ring;
+//! * USB: every register access is a vendor control request (0x05, the address in wValue).
+//!   Frames go out as one bulk transfer each (the TX descriptor, with a checksum, then the
+//!   frame) on the endpoint the chip maps that queue to; received frames arrive on the bulk IN
+//!   endpoint, each behind a 24-byte status and the PHY status;
 //! * firmware is loaded by sending each chunk as a "beacon" into the TX buffer's reserved
 //!   pages, then copying it into the CPU's memory with the chip's DDMA engine;
 //! * after that the MAC, baseband and radio are programmed from the register tables, and
@@ -15,11 +22,13 @@
 //!   layer; encryption stays in software).
 //!
 //! Everything is polled; interrupts stay masked. Each step logs to the boot log, so a test on
-//! real hardware shows how far bring-up got.
+//! real hardware shows how far bring-up got. The USB dongles are untested on real hardware.
 
 mod tables8821c;
+mod tables8822b;
 
 use super::pci::Device;
+use super::xhci::UsbLink;
 use super::{Driver, Kind, Manifest};
 use crate::time::busy_wait_us;
 use crate::wifi::{Bands, WifiHw};
@@ -42,6 +51,12 @@ static MANIFEST: Manifest = Manifest {
 
 /// Firmware built into the driver (fetched by tools/firmware, Realtek redistribution licence).
 static FW_8821C: &[u8] = include_bytes!("../../../firmware/rtw8821c_fw.bin");
+static FW_8822B: &[u8] = include_bytes!("../../../firmware/rtw8822b_fw.bin");
+
+/// Driver id the Wi-Fi layer knows a USB dongle by.
+pub const USB_ID: &str = "rtw88u";
+/// Vendor request for register access over USB.
+const USB_REQ: u8 = 0x05;
 
 /// PCI device IDs (vendor 10EC) handled here.
 const IDS: &[u16] = &[0xC821, 0xB821, 0xC820, 0xC82A, 0xC82B];
@@ -54,6 +69,54 @@ pub struct PwrCmd {
     pub mask: u8,
     pub value: u8,
 }
+
+/// What differs between the chips this driver runs (rtw_chip_info in Linux).
+struct ChipInfo {
+    name: &'static str,
+    /// The RTL8822B (two RF paths); otherwise the RTL8821C.
+    b: bool,
+    fw: &'static [u8],
+    txff_pages: u16,
+    rxff_size: u32,
+    sys_func_en: u8,
+    efuse_phys: usize,
+    efuse_log: usize,
+    /// FIFO pages (high, normal, low, extra, gap) for PCIe, then USB with 2, 3 or 4 bulk OUT
+    /// endpoints.
+    pages: [[u16; 5]; 4],
+    /// DMA queue of each traffic class (VO, VI, BE, BK, management, high) for the same cases:
+    /// 0 extra, 1 low, 2 normal, 3 high.
+    rqpn: [[u8; 6]; 4],
+    paths: u8,
+}
+
+static C8821C: ChipInfo = ChipInfo {
+    name: "RTL8821C",
+    b: false,
+    fw: FW_8821C,
+    txff_pages: (65536 / 128) as u16,
+    rxff_size: 16384,
+    sys_func_en: 0xD8,
+    efuse_phys: 512,
+    efuse_log: 512,
+    pages: [[16, 16, 16, 14, 1], [16, 16, 0, 0, 1], [16, 16, 16, 0, 1], [16, 16, 16, 14, 1]],
+    rqpn: [[2, 2, 1, 1, 0, 3], [2, 2, 2, 3, 3, 3], [2, 2, 1, 1, 3, 3], [2, 2, 1, 1, 0, 3]],
+    paths: 1,
+};
+
+static C8822B: ChipInfo = ChipInfo {
+    name: "RTL8822B",
+    b: true,
+    fw: FW_8822B,
+    txff_pages: (262144 / 128) as u16,
+    rxff_size: 24576,
+    sys_func_en: 0xDC,
+    efuse_phys: 1024,
+    efuse_log: 768,
+    pages: [[64, 64, 64, 64, 1], [64, 64, 0, 0, 1], [64, 64, 64, 0, 1], [64, 64, 64, 64, 1]],
+    rqpn: [[2, 2, 1, 1, 0, 3], [2, 2, 2, 3, 3, 3], [2, 2, 1, 1, 3, 3], [2, 2, 1, 1, 0, 3]],
+    paths: 2,
+};
 
 // ---------------------------------------------------------------- registers
 const REG_SYS_FUNC_EN: u32 = 0x0002;
@@ -74,6 +137,7 @@ const REG_MCUFW_CTRL: u32 = 0x0080;
 const REG_WIFI_BT_INFO: u32 = 0x00AA;
 const REG_WLRF1: u32 = 0x00EC;
 const REG_SYS_CFG1: u32 = 0x00F0;
+const REG_SYS_STATUS1: u32 = 0x00F4;
 const REG_CR: u32 = 0x0100;
 const REG_TXDMA_PQ_MAP: u32 = 0x010C;
 const REG_TRXFF_BNDY: u32 = 0x0114;
@@ -96,6 +160,8 @@ const REG_H2C_HEAD: u32 = 0x0244;
 const REG_H2C_TAIL: u32 = 0x0248;
 const REG_H2C_READ_ADDR: u32 = 0x024C;
 const REG_H2C_INFO: u32 = 0x0254;
+const REG_RXDMA_AGG_PG_TH: u32 = 0x0280;
+const REG_RXDMA_MODE: u32 = 0x0290;
 const REG_FWHW_TXQ_CTRL: u32 = 0x0420;
 const REG_BCNQ_BDNY_V1: u32 = 0x0424;
 const REG_CCK_CHECK: u32 = 0x0454;
@@ -104,6 +170,7 @@ const REG_BCNQ1_BDNY_V1: u32 = 0x0456;
 const REG_TX_HANG_CTRL: u32 = 0x045E;
 const REG_INIRTS_RATE_SEL: u32 = 0x0480;
 const REG_DATA_SC: u32 = 0x0483;
+const REG_SW_AMPDU_BURST_MODE_CTRL: u32 = 0x04BC;
 const REG_QUEUE_CTRL: u32 = 0x04C6;
 const REG_PROT_MODE_CTRL: u32 = 0x04C8;
 const REG_BAR_MODE_CTRL: u32 = 0x04CC;
@@ -182,6 +249,37 @@ const REG_LTECOEX_WDATA: u32 = 0x1704;
 const REG_LTECOEX_RDATA: u32 = 0x1708;
 const REG_TXAGC_BASE: u32 = 0x1D00;
 const RPWM: u32 = 0x03D9;
+const RPWM_USB: u32 = 0xFE58;
+
+// RTL8822B baseband (rtw8822b.h and reg.h)
+const REG_HTSTFWT: u32 = 0x0800;
+const REG_TXPSEL: u32 = 0x080C;
+const REG_CCASEL: u32 = 0x082C;
+const REG_PDMFTH: u32 = 0x0830;
+const REG_CCA2ND: u32 = 0x0838;
+const REG_L1WT: u32 = 0x083C;
+const REG_MRC: u32 = 0x0850;
+const REG_CDDTXP: u32 = 0x093C;
+const REG_TXPSEL1: u32 = 0x0940;
+const REG_ACGG2TBL: u32 = 0x0958;
+const REG_ADCINI: u32 = 0x0A04;
+const REG_RXDESC: u32 = 0x0A2C;
+const REG_AGCTR_A: u32 = 0x0C08;
+const REG_RXIGI_A: u32 = 0x0C50;
+const REG_TRSW: u32 = 0x0CA0;
+const REG_RFESEL0: u32 = 0x0CB0;
+const REG_RFESEL8: u32 = 0x0CB4;
+const REG_RFEINV: u32 = 0x0CBC;
+const REG_AGCTR_B: u32 = 0x0E08;
+const REG_RXIGI_B: u32 = 0x0E50;
+const REG_ANTWT: u32 = 0x1904;
+const RF_LUTWA: u32 = 0x33;
+const RF_LUTWD1: u32 = 0x3E;
+const RF_LUTWD0: u32 = 0x3F;
+const RF_XTALX2: u32 = 0xB8;
+const RF_MALSEL: u32 = 0xBE;
+const RF_LUTDBG: u32 = 0xDF;
+const RF_LUTWE: u32 = 0xEF;
 
 // PCIe interface registers
 const PCI_CTRL: u32 = 0x300;
@@ -231,14 +329,12 @@ const BIT_AB: u32 = 1 << 3;
 const BIT_AM: u32 = 1 << 2;
 const BIT_APM: u32 = 1 << 1;
 
-// chip constants (rtw8821c_hw_spec)
+// chip constants (rtw8821c_hw_spec, rtw8822b_hw_spec)
 const TX_PKT_DESC: usize = 48;
 const RX_PKT_DESC: usize = 24;
-const TXFF_PAGES: u16 = (65536u32 / 128) as u16;
-const RXFF_SIZE: u32 = 16384;
-const SYS_FUNC_EN_8821C: u8 = 0xD8;
-const RF_BASE: u32 = 0x2800;
-const RF_SIPI: u32 = 0x0C90;
+/// Per RF path: the direct-read window and the serial write port.
+const RF_BASE: [u32; 2] = [0x2800, 0x2C00];
+const RF_SIPI: [u32; 2] = [0x0C90, 0x0E90];
 const RFREG_MASK: u32 = 0xFFFFF;
 
 // TX queues: (descriptor base, entry count, index register, entries)
@@ -265,6 +361,7 @@ const RX_ENTRIES: usize = 256;
 const RX_BUF: usize = 4096;
 
 const QSEL_BEACON: u32 = 16;
+const QSEL_HIGH: u32 = 17;
 const QSEL_MGMT: u32 = 18;
 const QSEL_H2C: u32 = 19;
 
@@ -320,9 +417,9 @@ struct Efuse {
     pkg_type: u8,
     rfe_btg: bool,
     share_ant: bool,
-    /// Path A power tables: 2.4 GHz (18 bytes) and 5 GHz (24 bytes).
-    pwr_2g: [u8; 18],
-    pwr_5g: [u8; 24],
+    /// Power tables per path: 2.4 GHz (18 bytes) and 5 GHz (24 bytes).
+    pwr_2g: [[u8; 18]; 2],
+    pwr_5g: [[u8; 24]; 2],
 }
 
 /// Antenna switch facts derived from the RFE type (coexistence with Bluetooth).
@@ -333,7 +430,21 @@ struct CoexRfe {
     wlg_at_btg: bool,
 }
 
+/// A USB dongle's connection.
+struct UsbIo {
+    link: UsbLink,
+}
+
 struct Card {
+    chip: &'static ChipInfo,
+    /// Log prefix: the driver id.
+    tag: &'static str,
+    /// USB dongle (None: PCIe card, `regs` and `mem` in use).
+    usb: Option<UsbIo>,
+    /// RF paths in use (the 8822B can report only one antenna).
+    paths: u8,
+    /// USB register accesses that failed (logged once).
+    io_errors: core::cell::Cell<u32>,
     regs: usize,
     mem: Mem,
     wp: [u32; 8],
@@ -354,24 +465,135 @@ struct Card {
 }
 
 impl Card {
+    fn new(chip: &'static ChipInfo, usb: Option<UsbIo>, regs: usize, mem: Mem) -> Card {
+        Card {
+            chip,
+            tag: if usb.is_some() { USB_ID } else { MANIFEST.id },
+            usb,
+            paths: chip.paths,
+            io_errors: core::cell::Cell::new(0),
+            regs,
+            mem,
+            wp: [0; 8],
+            rp: [0; 8],
+            rx_rp: 0,
+            cut: 0,
+            efuse: Efuse::default(),
+            coex: CoexRfe::default(),
+            rsvd_boundary: 0,
+            h2c_box: 0,
+            h2c_seq: 0,
+            ch_param: [0; 3],
+            channel: 0,
+            rcr: 0,
+            frames: VecDeque::new(),
+            tx_fail: 0,
+            connected: false,
+        }
+    }
+
     // ------------------------------------------------------------ register access
+    /// Read `len` (1, 2 or 4) bytes: MMIO, or a vendor request on USB (all ones if it fails).
+    fn rd(&self, a: u32, len: u16) -> u32 {
+        match &self.usb {
+            None => unsafe {
+                let p = self.regs + a as usize;
+                match len {
+                    1 => (p as *const u8).read_volatile() as u32,
+                    2 => (p as *const u16).read_volatile() as u32,
+                    _ => (p as *const u32).read_volatile(),
+                }
+            },
+            Some(u) => {
+                let v = match u.link.vendor_read(USB_REQ, a as u16, 0, len) {
+                    Ok(b) => b.iter().take(len as usize).rev().fold(0, |v, &x| v << 8 | x as u32),
+                    Err(e) => {
+                        self.io_error(&e);
+                        u32::MAX
+                    }
+                };
+                self.usb_reg_sec(u, a, v as u8);
+                v
+            }
+        }
+    }
+    fn wr(&self, a: u32, v: u32, len: u16) {
+        match &self.usb {
+            None => unsafe {
+                let p = self.regs + a as usize;
+                match len {
+                    1 => (p as *mut u8).write_volatile(v as u8),
+                    2 => (p as *mut u16).write_volatile(v as u16),
+                    _ => (p as *mut u32).write_volatile(v),
+                }
+            },
+            Some(u) => {
+                if let Err(e) = u.link.vendor_write(USB_REQ, a as u16, 0, &v.to_le_bytes()[..len as usize]) {
+                    self.io_error(&e);
+                }
+                self.usb_reg_sec(u, a, v as u8);
+            }
+        }
+    }
+    /// rtw_usb_reg_sec: after an access to the always-on register sections (0x00-0xFF and
+    /// 0x1000-0x10FF) these chips want its first byte written to 0x4E0 as well.
+    fn usb_reg_sec(&self, u: &UsbIo, a: u32, b: u8) {
+        if a <= 0xFF || (0x1000..=0x10FF).contains(&a) {
+            let _ = u.link.vendor_write(USB_REQ, 0x4E0, 0, &[b]);
+        }
+    }
+    fn io_error(&self, e: &str) {
+        let n = self.io_errors.get();
+        if n == 0 {
+            crate::klog!("{}: register access failed: {e}", self.tag);
+        }
+        self.io_errors.set(n.saturating_add(1));
+    }
     fn r8(&self, a: u32) -> u8 {
-        unsafe { ((self.regs + a as usize) as *const u8).read_volatile() }
+        self.rd(a, 1) as u8
     }
     fn r16(&self, a: u32) -> u16 {
-        unsafe { ((self.regs + a as usize) as *const u16).read_volatile() }
+        self.rd(a, 2) as u16
     }
     fn r32(&self, a: u32) -> u32 {
-        unsafe { ((self.regs + a as usize) as *const u32).read_volatile() }
+        self.rd(a, 4)
     }
     fn w8(&self, a: u32, v: u8) {
-        unsafe { ((self.regs + a as usize) as *mut u8).write_volatile(v) }
+        self.wr(a, v as u32, 1)
     }
     fn w16(&self, a: u32, v: u16) {
-        unsafe { ((self.regs + a as usize) as *mut u16).write_volatile(v) }
+        self.wr(a, v as u32, 2)
     }
     fn w32(&self, a: u32, v: u32) {
-        unsafe { ((self.regs + a as usize) as *mut u32).write_volatile(v) }
+        self.wr(a, v, 4)
+    }
+    /// The same masked write to path A's and path B's copy of a register (0xC00-0xCFF and
+    /// 0xE00-0xEFF have the same layout).
+    fn w32s_mask(&self, a: u32, mask: u32, v: u32) {
+        self.w32_mask(a, mask, v);
+        self.w32_mask(a + 0x200, mask, v);
+    }
+    /// Index into the chip's FIFO and DMA tables: 0 PCIe, then USB by bulk OUT endpoints.
+    fn hci_row(&self) -> usize {
+        match &self.usb {
+            None => 0,
+            Some(u) => u.link.out_endpoints().clamp(2, 4) - 1,
+        }
+    }
+    /// The bulk OUT endpoint (by position) a queue's frames go to (rtw_usb_parse).
+    fn usb_ep(&self, qsel: u32) -> usize {
+        let m = self.chip.rqpn[self.hci_row()];
+        let dma = match qsel {
+            QSEL_MGMT => m[4],
+            QSEL_BEACON | QSEL_HIGH | QSEL_H2C => m[5],
+            0 | 3 => m[2],
+            1 | 2 => m[3],
+            4 | 5 => m[1],
+            _ => m[0],
+        };
+        let ep = 3 - dma as usize; // high -> 0, normal -> 1, low -> 2, extra -> 3
+        let n = self.usb.as_ref().map(|u| u.link.out_endpoints()).unwrap_or(1);
+        if ep < n { ep } else { 0 }
     }
     fn set8(&self, a: u32, bits: u8) {
         self.w8(a, self.r8(a) | bits);
@@ -412,18 +634,24 @@ impl Card {
 
     // ------------------------------------------------------------ RF registers
     fn read_rf(&self, addr: u32, mask: u32) -> u32 {
-        self.r32_mask(RF_BASE + ((addr & 0xFF) << 2), mask & RFREG_MASK)
+        self.read_rf_p(0, addr, mask)
     }
     fn write_rf(&self, addr: u32, mask: u32, data: u32) {
+        self.write_rf_p(0, addr, mask, data)
+    }
+    fn read_rf_p(&self, path: usize, addr: u32, mask: u32) -> u32 {
+        self.r32_mask(RF_BASE[path] + ((addr & 0xFF) << 2), mask & RFREG_MASK)
+    }
+    fn write_rf_p(&self, path: usize, addr: u32, mask: u32, data: u32) {
         let addr = addr & 0xFF;
         let mask = mask & RFREG_MASK;
         let data = if mask != RFREG_MASK {
-            let old = self.read_rf(addr, RFREG_MASK);
+            let old = self.read_rf_p(path, addr, RFREG_MASK);
             (old & !mask) | ((data << mask.trailing_zeros()) & mask)
         } else {
             data
         };
-        self.w32(RF_SIPI, ((addr << 20) | (data & 0xFFFFF)) & 0x0FFF_FFFF);
+        self.w32(RF_SIPI[path], ((addr << 20) | (data & 0xFFFFF)) & 0x0FFF_FFFF);
         busy_wait_us(13);
     }
 
@@ -453,6 +681,9 @@ impl Card {
     // ------------------------------------------------------------ PCIe DMA rings
     /// Program the ring addresses and reset all indexes (rtw_pci_setup).
     fn hci_setup(&mut self) {
+        if self.usb.is_some() {
+            return; // nothing to program: USB has no rings
+        }
         let t = self.r8(PCI_CTRL + 3);
         self.w8(PCI_CTRL + 3, t | 0xF7);
         for (q, &(desa, num, _, n)) in QUEUES.iter().enumerate() {
@@ -501,6 +732,19 @@ impl Card {
 
     /// Put `desc` + `payload` on queue `q` and start it.
     fn tx_queue(&mut self, q: usize, desc: &[u32; 10], payload: &[u8]) -> bool {
+        if let Some(u) = &self.usb {
+            // one bulk transfer: descriptor (with its checksum) and frame
+            let mut buf = vec![0u8; TX_PKT_DESC + payload.len()];
+            for (i, w) in desc.iter().enumerate() {
+                buf[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            // the checksum: XOR of the descriptor's first 16 half-words (with the field at 0)
+            let ck = (0..16).fold(0u16, |c, i| c ^ u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]));
+            buf[28..30].copy_from_slice(&ck.to_le_bytes());
+            buf[TX_PKT_DESC..].copy_from_slice(payload);
+            let ep = self.usb_ep((desc[1] >> 8) & 0x1F);
+            return u.link.send(ep, &buf);
+        }
         if payload.len() + TX_PKT_DESC > tx_buf_size(q) {
             return false;
         }
@@ -547,6 +791,25 @@ impl Card {
 
     /// Receive everything the hardware has written into the RX ring.
     fn rx_poll(&mut self) {
+        if self.usb.is_some() {
+            // bulk IN transfers: one or more frames each, 8-byte aligned
+            for _ in 0..8 {
+                let Some(buf) = self.usb.as_ref().and_then(|u| u.link.recv()) else { break };
+                let mut pos = 0;
+                while pos + RX_PKT_DESC <= buf.len() {
+                    let d = &buf[pos..];
+                    let w0 = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+                    let len = (w0 & 0x3FFF) as usize;
+                    let total = RX_PKT_DESC + ((w0 >> 16) & 0xF) as usize * 8 + ((w0 >> 24) & 3) as usize + len;
+                    if len == 0 || total > d.len() {
+                        break;
+                    }
+                    self.rx_one(&d[..total]);
+                    pos += (total + 7) & !7;
+                }
+            }
+            return;
+        }
         let hw_wp = (self.r32(PCI_RXBD_IDX) >> 16) & 0xFFF;
         let mut n = 0;
         while self.rx_rp != hw_wp && n < RX_ENTRIES {
@@ -595,6 +858,12 @@ impl Card {
     /// Signal strength from the PHY status (query_phy_status in rtw8821c.c).
     fn rx_power(&self, p: &[u8]) -> i8 {
         let w = |i: usize| u32::from_le_bytes([p[i * 4], p[i * 4 + 1], p[i * 4 + 2], p[i * 4 + 3]]);
+        if self.chip.b {
+            // 8822B: CCK reports path A's power; OFDM both paths'
+            let (a, b) = (((w(0) >> 8) & 0xFF) as i32, ((w(0) >> 16) & 0xFF) as i32);
+            let pw = if p[0] & 0xF == 0 { a } else { a.max(b) };
+            return (pw - 110).clamp(-120, 0) as i8;
+        }
         match p[0] & 0xF {
             0 => {
                 const LNA0: [i8; 8] = [22, 8, -6, -22, -31, -40, -46, -52];
@@ -611,6 +880,20 @@ impl Card {
     }
 
     // ------------------------------------------------------------ power
+    /// The chip's power-on or power-off steps for this host interface.
+    fn pwr_table(&self, on: bool) -> &'static [PwrCmd] {
+        match (self.chip.b, self.usb.is_some(), on) {
+            (false, false, true) => tables8821c::PWR_ON,
+            (false, false, false) => tables8821c::PWR_OFF,
+            (false, true, true) => tables8821c::PWR_ON_USB,
+            (false, true, false) => tables8821c::PWR_OFF_USB,
+            (true, false, true) => tables8822b::PWR_ON,
+            (true, false, false) => tables8822b::PWR_OFF,
+            (true, true, true) => tables8822b::PWR_ON_USB,
+            (true, true, false) => tables8822b::PWR_OFF_USB,
+        }
+    }
+
     fn pwr_seq(&self, seq: &[PwrCmd]) -> Result<(), String> {
         let cut_mask = 1u8 << (self.cut + 1);
         for c in seq {
@@ -629,6 +912,9 @@ impl Card {
                         false
                     });
                     if !ok(self) {
+                        if self.usb.is_some() {
+                            return Err(format!("power sequence: register {off:#x} never became {:#x}", c.value));
+                        }
                         // PCIe: toggle BIT_PFM_WOWL and try once more
                         let v = self.r8(REG_SYS_PW_CTRL);
                         self.w8(REG_SYS_PW_CTRL, v | (1 << 3));
@@ -647,7 +933,9 @@ impl Card {
 
     fn mac_pre_system_cfg(&self) {
         self.w8(REG_RSV_CTRL, 0);
-        self.set32(REG_HCI_OPT_CTRL, 1 << 8); // USB_SUS_DIS
+        if self.usb.is_none() {
+            self.set32(REG_HCI_OPT_CTRL, 1 << 8); // USB_SUS_DIS
+        }
         self.set32(REG_PAD_CTRL1, (1 << 29) | (1 << 28)); // PAPE / LNAON WL-BT select
         self.clr32(REG_LED_CFG, (1 << 25) | (1 << 26));
         self.set32(REG_GPIO_MUXCFG, 1 << 2); // WLRFE_4_5_EN
@@ -657,15 +945,20 @@ impl Card {
     }
 
     fn mac_power_switch(&self, on: bool) -> Result<bool, String> {
-        let rpwm = self.r8(RPWM);
+        let rpwm_addr = if self.usb.is_some() { RPWM_USB } else { RPWM };
+        let rpwm = self.r8(rpwm_addr);
         if self.r16(REG_MCUFW_CTRL) == 0xC078 {
-            self.w8(RPWM, (rpwm ^ 0x80) & 0x80);
+            self.w8(rpwm_addr, (rpwm ^ 0x80) & 0x80);
         }
-        let cur = self.r8(REG_CR) != 0xEA;
+        let usb_off = self.usb.is_some() && self.r8(REG_SYS_STATUS1 + 1) & 1 != 0;
+        let cur = self.r8(REG_CR) != 0xEA && !usb_off;
         if cur == on {
             return Ok(false);
         }
-        self.pwr_seq(if on { tables8821c::PWR_ON } else { tables8821c::PWR_OFF })?;
+        self.pwr_seq(self.pwr_table(on))?;
+        if on && self.usb.is_some() {
+            self.clr8(REG_SYS_STATUS1 + 1, 1);
+        }
         Ok(true)
     }
 
@@ -679,7 +972,7 @@ impl Card {
         }
         // init system config
         self.set32(REG_CPU_DMEM_CON, (1 << 16) | (1 << 8)); // platform reset off, DDMA on
-        self.set8(REG_SYS_FUNC_EN + 1, SYS_FUNC_EN_8821C);
+        self.set8(REG_SYS_FUNC_EN + 1, self.chip.sys_func_en);
         self.w8(REG_CR_EXT + 3, (self.r8(REG_CR_EXT + 3) & 0xF0) | 0x0C);
         let t = self.r32(REG_MCUFW_CTRL);
         if t & (1 << 20) != 0 {
@@ -704,6 +997,15 @@ impl Card {
         self.w8(REG_BCN_CTRL, (bcn_ctrl & !BIT_EN_BCN_FUNCTION) | BIT_DIS_TSF_UDT);
         let txq2 = self.r8(REG_FWHW_TXQ_CTRL + 2);
         self.w8(REG_FWHW_TXQ_CTRL + 2, txq2 & !(1 << 6)); // EN_BCNQ_DL off
+        // USB: a transfer that's a whole number of 512-byte packets gets one byte more instead of
+        // a zero-length packet (send_firmware_pkt)
+        let padded;
+        let data = if self.usb.is_some() && (data.len() + TX_PKT_DESC) % 512 == 0 {
+            padded = [data, &[0u8][..]].concat();
+            &padded[..]
+        } else {
+            data
+        };
         let mut desc = [0u32; 10];
         let bmc = data.len() > 4 && data[4] & 1 != 0;
         desc[0] = (data.len() as u32 & 0xFFFF) | ((TX_PKT_DESC as u32) << 16) | ((bmc as u32) << 24) | (1 << 26) | (1 << 31);
@@ -834,8 +1136,10 @@ impl Card {
         self.hci_setup();
         self.h2c_box = 0;
         self.h2c_seq = 0;
-        // PCIe 8821C: let the firmware recover the Bluetooth function
-        self.h2c_cmd([0xD1, 0x01, 0, 0, 0, 0, 0, 0]);
+        if self.usb.is_none() && !self.chip.b {
+            // PCIe 8821C: let the firmware recover the Bluetooth function
+            self.h2c_cmd([0xD1, 0x01, 0, 0, 0, 0, 0, 0]);
+        }
         Ok(())
     }
 
@@ -852,7 +1156,7 @@ impl Card {
             busy_wait_us(100);
         }
         if !free {
-            crate::klog!("rtw88: H2C mailbox {b} busy");
+            crate::klog!("{}: H2C mailbox {b} busy", self.tag);
             return false;
         }
         self.w32(REG_HMEBOX0_EX + b * 4, u32::from_le_bytes([cmd[4], cmd[5], cmd[6], cmd[7]]));
@@ -881,7 +1185,8 @@ impl Card {
         // WiFi efuse bank, 2.5 V LDO off
         self.w32_mask(REG_LDO_EFUSE_CTRL, (1 << 8) | (1 << 9), 0);
         self.clr8(REG_LDO_EFUSE_CTRL + 3, 1 << 7);
-        let mut phy = vec![0u8; 512];
+        let (phys_size, log_size) = (self.chip.efuse_phys, self.chip.efuse_log);
+        let mut phy = vec![0u8; phys_size];
         let mut ctl = self.r32(REG_EFUSE_CTRL);
         for (addr, b) in phy.iter_mut().enumerate() {
             ctl &= !(0xFF | (0x3FF << 8));
@@ -901,10 +1206,10 @@ impl Card {
             }
             *b = ctl as u8;
         }
-        // physical -> logical map (512 bytes; the last 96 physical bytes are protected)
-        let mut log = vec![0xFFu8; 512];
+        // physical -> logical map (the last 96 physical bytes are protected)
+        let mut log = vec![0xFFu8; log_size];
         let mut i = 0usize;
-        while i + 1 < 512 - 96 {
+        while i + 1 < phys_size - 96 {
             let (h1, h2) = (phy[i], phy[i + 1]);
             if h1 == 0xFF || (h1 & 0x1F == 0x0F && h2 == 0xFF) {
                 break;
@@ -921,7 +1226,7 @@ impl Card {
                     continue;
                 }
                 let li = (blk << 3) + (k << 1);
-                if i + 1 > 512 - 96 || li + 1 >= 512 {
+                if i + 1 > phys_size - 96 || li + 1 >= log_size {
                     return Err("efuse map is corrupt".into());
                 }
                 log[li] = phy[i];
@@ -929,21 +1234,33 @@ impl Card {
                 i += 2;
             }
         }
+        let usb = self.usb.is_some();
+        let b = self.chip.b;
         let e = &mut self.efuse;
-        e.rfe_option = log[0xCA] & 0x1F;
-        e.pkg_type = (log[0xCA] >> 5) & 1;
+        if b {
+            e.rfe_option = log[0xCA];
+            e.pkg_type = 0;
+        } else {
+            e.rfe_option = log[0xCA] & 0x1F;
+            e.pkg_type = (log[0xCA] >> 5) & 1;
+        }
         e.rf_board_option = log[0xC1];
         e.crystal_cap = log[0xB9];
         e.bt_setting = log[0xC3];
         e.tx_bb_swing_2g = log[0xC6];
         e.tx_bb_swing_5g = log[0xC7];
-        e.mac.copy_from_slice(&log[0xD0..0xD6]);
-        e.rfe_btg = matches!(e.rfe_option, 0x2 | 0x4 | 0x7 | 0xA | 0xC | 0xF);
-        // power tables: path A (path B's 2.4 GHz data on RFE types 2 and 4)
-        let a = 0x10;
-        let src2g = if matches!(e.rfe_option, 2 | 4) { a + 42 } else { a };
-        e.pwr_2g.copy_from_slice(&log[src2g..src2g + 18]);
-        e.pwr_5g.copy_from_slice(&log[a + 18..a + 42]);
+        // the MAC address: PCIe and USB keep it in different places
+        let mac_at = if usb { 0x107 } else { 0xD0 };
+        e.mac.copy_from_slice(&log[mac_at..mac_at + 6]);
+        e.rfe_btg = !b && matches!(e.rfe_option, 0x2 | 0x4 | 0x7 | 0xA | 0xC | 0xF);
+        // power tables, 42 bytes per path from 0x10 (the 8821C uses path B's 2.4 GHz data on
+        // RFE types 2 and 4)
+        for path in 0..2 {
+            let a = 0x10 + 42 * path;
+            let src2g = if !b && path == 0 && matches!(e.rfe_option, 2 | 4) { a + 42 } else { a };
+            e.pwr_2g[path].copy_from_slice(&log[src2g..src2g + 18]);
+            e.pwr_5g[path].copy_from_slice(&log[a + 18..a + 42]);
+        }
         // defaults for unprogrammed fields
         if e.crystal_cap == 0xFF {
             e.crystal_cap = 0;
@@ -970,21 +1287,29 @@ impl Card {
 
     // ------------------------------------------------------------ MAC init (after firmware)
     fn mac_init(&mut self) -> Result<(), String> {
-        // TX DMA queue mapping (PCIe): VO/VI normal, BE/BK low, MGMT extra, HI high
-        self.w16(REG_TXDMA_PQ_MAP, 3 << 14 | 1 << 10 | 1 << 8 | 2 << 6 | 2 << 4);
+        // TX DMA queue mapping: which DMA queue each traffic class uses (txdma_queue_mapping)
+        let row = self.hci_row();
+        let m = self.chip.rqpn[row];
+        let map = (m[5] as u16) << 14 | (m[4] as u16) << 12 | (m[3] as u16) << 10 | (m[2] as u16) << 8 | (m[1] as u16) << 6 | (m[0] as u16) << 4;
+        self.w16(REG_TXDMA_PQ_MAP, map);
         self.w8(REG_CR, 0);
         self.w8(REG_CR, MAC_TRX_ENABLE);
         self.w32(REG_H2CQ_CSR, BIT_H2CQ_FULL);
-        // FIFO pages: 512 x 128 bytes; 52 reserved at the top
+        if self.usb.is_some() {
+            self.set8(REG_TXDMA_PQ_MAP, 1 << 0); // RXDMA_ARBBW_EN
+        }
+        // FIFO pages of 128 bytes; 52 reserved at the top
+        let txff = self.chip.txff_pages;
         let rsvd = 8 + 24 + 8 + 8 + 4;
-        let boundary = TXFF_PAGES - rsvd;
+        let boundary = txff - rsvd;
         self.rsvd_boundary = boundary;
-        let h2cq_page = TXFF_PAGES - 4 - 8;
-        let pubq = boundary - 16 - 16 - 16 - 14 - 1;
-        self.w16(REG_FIFOPAGE_INFO_1, 16); // high
-        self.w16(REG_FIFOPAGE_INFO_2, 16); // low
-        self.w16(REG_FIFOPAGE_INFO_3, 16); // normal
-        self.w16(REG_FIFOPAGE_INFO_4, 14); // extra
+        let h2cq_page = txff - 4 - 8;
+        let [hq, nq, lq, exq, gapq] = self.chip.pages[row];
+        let pubq = boundary - hq - nq - lq - exq - gapq;
+        self.w16(REG_FIFOPAGE_INFO_1, hq);
+        self.w16(REG_FIFOPAGE_INFO_2, lq);
+        self.w16(REG_FIFOPAGE_INFO_3, nq);
+        self.w16(REG_FIFOPAGE_INFO_4, exq);
         self.w16(REG_FIFOPAGE_INFO_5, pubq);
         self.set32(REG_RQPN_CTRL_2, BIT_LD_RQPN);
         self.w16(REG_FIFOPAGE_CTRL_2, boundary);
@@ -992,7 +1317,13 @@ impl Card {
         self.w16(REG_BCNQ_BDNY_V1, boundary);
         self.w16(REG_FIFOPAGE_CTRL_2 + 2, boundary);
         self.w16(REG_BCNQ1_BDNY_V1, boundary);
-        self.w32(REG_RXFF_BNDY, RXFF_SIZE - 256 - 1);
+        self.w32(REG_RXFF_BNDY, self.chip.rxff_size - 256 - 1);
+        if self.usb.is_some() {
+            // descriptors per USB TX aggregate (usb_tx_agg_desc_num)
+            self.w8_mask(REG_AUTO_LLT_V1, 0xF0, 3);
+            self.w8(REG_AUTO_LLT_V1 + 3, 3);
+            self.set8(REG_TXDMA_OFFSET_CHK + 1, 1 << 1);
+        }
         self.set8(REG_AUTO_LLT_V1, 1 << 0);
         if !self.ready(REG_AUTO_LLT_V1, 1, 0) {
             return Err("link list table init timed out".into());
@@ -1011,21 +1342,28 @@ impl Card {
         let rp = self.r32(REG_H2C_PKT_READADDR) & 0x3FFFF;
         let free = if wp >= rp { size - (wp - rp) } else { rp - wp };
         if free != size {
-            crate::klog!("rtw88: H2C queue mismatch (free {free} of {size})");
+            crate::klog!("{}: H2C queue mismatch (free {free} of {size})", self.tag);
         }
-        // rtw8821c_mac_init: protocol, EDCA, beacon and WMAC configuration
+        // rtw8821c_mac_init / rtw8822b_mac_init: protocol, EDCA, beacon and WMAC configuration
+        if self.chip.b {
+            self.clr8(REG_SW_AMPDU_BURST_MODE_CTRL, 1 << 6); // PRE_TX_CMD
+        }
         self.w8(REG_AMPDU_MAX_TIME_V1, 0x70);
         self.set8(REG_TX_HANG_CTRL, 1 << 2);
-        let pre = 0x1E4u16 | (1 << 11);
-        self.w8(REG_PRECNT_CTRL, pre as u8);
-        self.w8(REG_PRECNT_CTRL + 1, (pre >> 8) as u8);
+        if !self.chip.b {
+            let pre = 0x1E4u16 | (1 << 11);
+            self.w8(REG_PRECNT_CTRL, pre as u8);
+            self.w8(REG_PRECNT_CTRL + 1, (pre >> 8) as u8);
+        }
         self.w32(REG_PROT_MODE_CTRL, 0xFF | (0x08 << 8) | (0x20 << 16) | (0x20 << 24));
         self.w16(REG_BAR_MODE_CTRL + 2, 0x01 | (0x08 << 8));
         self.w8(REG_FAST_EDCA_VOVI, 6);
         self.w8(REG_FAST_EDCA_VOVI + 2, 6);
         self.w8(REG_FAST_EDCA_BEBK, 6);
         self.w8(REG_FAST_EDCA_BEBK + 2, 6);
-        self.set8(REG_INIRTS_RATE_SEL, 1 << 5);
+        if !self.chip.b {
+            self.set8(REG_INIRTS_RATE_SEL, 1 << 5);
+        }
         self.clr8(REG_TIMER0_SRC_SEL, 0x70);
         self.w16(REG_TXPAUSE, 0);
         self.w8(REG_SLOT, 0x09);
@@ -1047,8 +1385,10 @@ impl Card {
         self.w8(REG_RX_PKT_LIMIT, (12288 >> 9) as u8);
         self.w8(REG_TCR + 2, 0x30);
         self.w8(REG_TCR + 1, 0x30);
-        self.w8(REG_ACKTO_CCK, 0x40);
-        self.set8(REG_WMAC_TRXPTCL_CTL_H, 1 << 1);
+        if !self.chip.b {
+            self.w8(REG_ACKTO_CCK, 0x40);
+            self.set8(REG_WMAC_TRXPTCL_CTL_H, 1 << 1);
+        }
         self.set8(REG_SND_PTCL_CTRL, 1 << 6);
         self.w32(REG_WMAC_OPTION_FUNCTION + 8, 0xB081_0041);
         self.w8(REG_WMAC_OPTION_FUNCTION + 4, 0x98);
@@ -1057,6 +1397,20 @@ impl Card {
         self.w8(REG_TRXFF_BNDY + 1, (self.r8(REG_TRXFF_BNDY + 1) & 0xF0) | 0x0F);
         self.set32(REG_RCR, BIT_APP_PHYSTS);
         self.clr32(REG_WMAC_OPTION_FUNCTION + 4, (1 << 8) | (1 << 9));
+        if let Some(u) = &self.usb {
+            // interface: RX DMA bursts sized for the bus speed (rtw_usb_init_burst_pkt_len)
+            let burst = match u.link.speed {
+                4.. => 0,  // SuperSpeed: 1024
+                3 => 1,    // high speed: 512
+                _ => 2,    // full speed: 64
+            };
+            self.w8(REG_RXDMA_MODE, (3 << 2) | (1 << 1) | (burst << 4));
+            self.w16(REG_TXDMA_OFFSET_CHK, self.r16(REG_TXDMA_OFFSET_CHK) | (1 << 9)); // DROP_DATA_EN
+            // RX aggregation as Linux leaves it while idle: one frame per transfer
+            self.set8(REG_TXDMA_PQ_MAP, 1 << 2); // RXDMA_AGG_EN
+            self.clr8(REG_RXDMA_AGG_PG_TH + 3, 1 << 7);
+            self.w16(REG_RXDMA_AGG_PG_TH, 1 << 8);
+        }
         Ok(())
     }
 
@@ -1067,9 +1421,10 @@ impl Card {
         let cut = if self.cut == 0 { 15 } else { self.cut as u32 };
         let pkg = if self.efuse.pkg_type == 0 { 15 } else { self.efuse.pkg_type as u32 };
         let rfe = self.efuse.rfe_option as u32;
+        let intf = if self.usb.is_some() { 2 } else { 1 };
         let matches = |c: u32| {
             let (c_rfe, c_intf, c_pkg, c_cut) = (c & 0xFF, (c >> 8) & 0xF, (c >> 12) & 0xF, (c >> 24) & 0xF);
-            (c_cut == 0 || c_cut == cut) && (c_pkg == 0 || c_pkg == pkg) && (c_intf == 0 || c_intf == 1) && c_rfe == rfe
+            (c_cut == 0 || c_cut == cut) && (c_pkg == 0 || c_pkg == pkg) && (c_intf == 0 || c_intf == intf) && c_rfe == rfe
         };
         let (mut is_matched, mut is_skipped) = (true, false);
         let mut pos = 0u32;
@@ -1098,6 +1453,9 @@ impl Card {
     }
 
     fn phy_set_param(&mut self) {
+        if self.chip.b {
+            return self.phy_set_param_8822b();
+        }
         // power on the baseband and radio
         let mut v = self.r8(REG_SYS_FUNC_EN) | (1 << 6);
         self.w8(REG_SYS_FUNC_EN, v);
@@ -1189,6 +1547,9 @@ impl Card {
 
     /// Give the antenna to Wi-Fi (GH.OS.T has no Bluetooth stack yet).
     fn coex_wifi_only(&mut self) {
+        if self.chip.b {
+            return self.coex_wifi_only_8822b();
+        }
         self.coex_rfe();
         // power-on setting
         self.set8(REG_SYS_FUNC_EN, 0x03);
@@ -1233,6 +1594,9 @@ impl Card {
 
     // ------------------------------------------------------------ channels
     fn set_channel(&mut self, ch: u8) {
+        if self.chip.b {
+            return self.set_channel_8822b(ch);
+        }
         self.channel = ch;
         let g2 = ch <= 14;
         // baseband
@@ -1279,17 +1643,7 @@ impl Card {
         let swing = if g2 { self.efuse.tx_bb_swing_2g } else { self.efuse.tx_bb_swing_5g };
         let swing = if swing > 9 { 0 } else { swing };
         self.w32_mask(REG_TXSCALE_A, 0xFFE0_0000, [0x200, 0x16A, 0x101, 0x0B6][(swing / 3) as usize]);
-        // MAC
-        self.w8(REG_DATA_SC, 0);
-        self.clr32(REG_WMAC_TRXPTCL_CTL, (1 << 7) | (1 << 8));
-        self.clr32(REG_AFE_CTRL1, (1 << 20) | (1 << 21)); // MAC clock: 80 MHz
-        self.w8(REG_USTIME_TSF, 80);
-        self.w8(REG_USTIME_EDCA, 80);
-        if g2 {
-            self.clr8(REG_CCK_CHECK, 1 << 7);
-        } else {
-            self.set8(REG_CCK_CHECK, 1 << 7);
-        }
+        self.set_channel_mac(g2);
         // radio
         let mut rf18 = self.read_rf(0x18, RFREG_MASK);
         rf18 &= !((1 << 16) | (1 << 9) | (1 << 8) | 0xFF | (1 << 18) | (1 << 17) | (1 << 11) | (1 << 10));
@@ -1320,6 +1674,20 @@ impl Card {
         self.w32_mask(REG_TXDFIR, 1 << 31, 0x1);
         self.w32_mask(REG_CHFIR, 1 << 31, 0x0);
         self.set_tx_power(ch);
+    }
+
+    /// rtw_set_channel_mac (20 MHz).
+    fn set_channel_mac(&self, g2: bool) {
+        self.w8(REG_DATA_SC, 0);
+        self.clr32(REG_WMAC_TRXPTCL_CTL, (1 << 7) | (1 << 8));
+        self.clr32(REG_AFE_CTRL1, (1 << 20) | (1 << 21)); // MAC clock: 80 MHz
+        self.w8(REG_USTIME_TSF, 80);
+        self.w8(REG_USTIME_EDCA, 80);
+        if g2 {
+            self.clr8(REG_CCK_CHECK, 1 << 7);
+        } else {
+            self.set8(REG_CCK_CHECK, 1 << 7);
+        }
     }
 
     /// rtw8821c_switch_rf_set: 0 = BTG, 1 = WLG, 2 = WLA.
@@ -1362,34 +1730,39 @@ impl Card {
         };
         let e = &self.efuse;
         let base_or = |v: u8| if v == 0xFF { 0x20 } else { v as i32 };
-        let power = |rate: u8| -> u8 {
-            let p = if ch <= 14 {
-                let g = group.min(5);
-                if rate <= 0x03 {
-                    base_or(e.pwr_2g[g])
-                } else {
-                    let mut p = base_or(e.pwr_2g[6 + group.min(4)]);
-                    if (0x04..=0x0B).contains(&rate) {
-                        p += nib(e.pwr_2g[11], false);
+        for path in 0..self.paths as usize {
+            let (p2, p5) = (&e.pwr_2g[path], &e.pwr_5g[path]);
+            let power = |rate: u8| -> u8 {
+                let p = if ch <= 14 {
+                    let g = group.min(5);
+                    if rate <= 0x03 {
+                        base_or(p2[g])
                     } else {
-                        p += nib(e.pwr_2g[11], true);
+                        let mut p = base_or(p2[6 + group.min(4)]);
+                        if (0x04..=0x0B).contains(&rate) {
+                            p += nib(p2[11], false);
+                        } else {
+                            p += nib(p2[11], true);
+                        }
+                        p
                     }
+                } else {
+                    let mut p = base_or(p5[group.min(13)]);
+                    p += if rate <= 0x0B { nib(p5[14], false) } else { nib(p5[14], true) };
                     p
-                }
-            } else {
-                let mut p = base_or(e.pwr_5g[group.min(13)]);
-                p += if rate <= 0x0B { nib(e.pwr_5g[14], false) } else { nib(e.pwr_5g[14], true) };
-                p
+                };
+                p.clamp(0, 0x3F) as u8
             };
-            p.clamp(0, 0x3F) as u8
-        };
-        let rates = (0x00..=0x03u8).chain(0x04..=0x0B).chain(0x0C..=0x13).chain(0x2C..=0x35);
-        let mut acc = 0u32;
-        for rate in rates {
-            acc |= (power(rate) as u32) << ((rate & 3) * 8);
-            if rate & 3 == 3 || rate == 0x35 {
-                self.w32(REG_TXAGC_BASE + (rate & 0xFC) as u32, acc);
-                acc = 0;
+            // path A's TX AGC table at 0x1D00, path B's at 0x1D80
+            let base = REG_TXAGC_BASE + path as u32 * 0x80;
+            let rates = (0x00..=0x03u8).chain(0x04..=0x0B).chain(0x0C..=0x13).chain(0x2C..=0x35);
+            let mut acc = 0u32;
+            for rate in rates {
+                acc |= (power(rate) as u32) << ((rate & 3) * 8);
+                if rate & 3 == 3 || rate == 0x35 {
+                    self.w32(base + (rate & 0xFC) as u32, acc);
+                    acc = 0;
+                }
             }
         }
     }
@@ -1399,7 +1772,7 @@ impl Card {
         if !self.h2c_pkt(0x0E, &[0]) {
             return;
         }
-        for _ in 0..75 {
+        for _ in 0..if self.chip.b { 300 } else { 75 } {
             if self.read_rf(0x08, RFREG_MASK) == 0xABCDE {
                 break;
             }
@@ -1412,17 +1785,18 @@ impl Card {
     fn bring_up(&mut self) -> Result<(), String> {
         let cfg1 = self.r32(REG_SYS_CFG1);
         self.cut = ((cfg1 >> 12) & 0xF) as u8;
-        crate::klog!("rtw88: chip version {cfg1:#010x} (cut {}, {})", self.cut, if cfg1 & (1 << 27) != 0 { "2T2R" } else { "1T1R" });
+        let tag = self.tag;
+        crate::klog!("{tag}: {} version {cfg1:#010x} (cut {}, {})", self.chip.name, self.cut, if cfg1 & (1 << 27) != 0 { "2T2R" } else { "1T1R" });
         // 1. power on, load the firmware, read the efuse
         self.hci_setup();
         self.mac_power_on()?;
-        crate::klog!("rtw88: MAC powered on");
+        crate::klog!("{tag}: MAC powered on");
         self.w8(REG_C2HEVT, 0xFD); // ask the firmware for its hardware feature report
-        self.download_firmware(FW_8821C)?;
-        crate::klog!("rtw88: firmware running");
+        self.download_firmware(self.chip.fw)?;
+        crate::klog!("{tag}: firmware running");
         self.read_efuse()?;
         crate::klog!(
-            "rtw88: efuse MAC {} RFE {} board {:#04x} crystal {:#04x} BT {:#04x}",
+            "{tag}: efuse MAC {} RFE {} board {:#04x} crystal {:#04x} BT {:#04x}",
             crate::net::fmt_mac(self.efuse.mac),
             self.efuse.rfe_option,
             self.efuse.rf_board_option,
@@ -1436,27 +1810,38 @@ impl Card {
             }
             self.w8(REG_C2HEVT, 0);
             let w1 = u32::from_le_bytes([hw[4], hw[5], hw[6], hw[7]]);
-            crate::klog!("rtw88: hardware features: bw {} nss {} antennas {}", (w1 >> 16) & 7, (w1 >> 19) & 3, (w1 >> 21) & 7);
+            let ants = (w1 >> 21) & 7;
+            crate::klog!("{tag}: hardware features: bw {} nss {} antennas {ants}", (w1 >> 16) & 7, (w1 >> 19) & 3);
+            if ants == 1 && self.paths > 1 {
+                self.paths = 1; // rtw_hw_config_rf_ant_num: a one-antenna build of a 2T2R chip
+            }
         }
-        if !matches!(self.efuse.rfe_option, 0 | 2 | 4 | 6) {
-            crate::klog!("rtw88: RFE type {} isn't in Realtek's tables; trying the defaults", self.efuse.rfe_option);
+        let known = if self.chip.b { matches!(self.efuse.rfe_option, 2 | 3 | 5) } else { matches!(self.efuse.rfe_option, 0 | 2 | 4 | 6) };
+        if !known {
+            crate::klog!("{tag}: RFE type {} isn't in Realtek's tables; trying the defaults", self.efuse.rfe_option);
         }
         self.mac_power_off();
-        // 2. PCIe PHY parameter (gen1: MDIO register 9 = 0x6380)
-        self.mdio_write(0x09, 0x6380);
+        if self.usb.is_none() {
+            // 2. PCIe PHY parameter (gen1: MDIO register 9 = 0x6380)
+            self.mdio_write(0x09, 0x6380);
+        }
         // 3. power on for real
         self.hci_setup();
         self.mac_power_on()?;
-        self.download_firmware(FW_8821C)?;
+        self.download_firmware(self.chip.fw)?;
         self.mac_init()?;
-        crate::klog!("rtw88: MAC configured");
+        crate::klog!("{tag}: MAC configured");
         self.phy_set_param();
-        crate::klog!("rtw88: baseband and radio tables loaded");
+        crate::klog!("{tag}: baseband and radio tables loaded");
+        if let Some(u) = &self.usb {
+            u.link.rx_start();
+        }
         // firmware general info: TX buffer boundary in the reserved pages
-        let txbuf = (TXFF_PAGES - 4 - self.rsvd_boundary) as u8;
+        let txbuf = (self.chip.txff_pages - 4 - self.rsvd_boundary) as u8;
         self.h2c_pkt(0x0D, &[0, 0, txbuf, 0]);
-        // PHY info: RFE type, 1T1R, cut, antenna A
-        self.h2c_pkt(0x11, &[self.efuse.rfe_option, 4, self.cut, 0x11, 0, 0, 0, 0]);
+        // PHY info: RFE type, RF type (4 = 1T1R, 2 = 2T2R), cut, RX and TX antennas
+        let (rf_type, ants) = if self.paths > 1 { (2, 0x33) } else { (4, 0x11) };
+        self.h2c_pkt(0x11, &[self.efuse.rfe_option, rf_type, self.cut, ants, 0, 0, 0, 0]);
         self.coex_wifi_only();
         // receive configuration: broadcast, multicast, frames for us; FCS and PHY status appended
         self.rcr = BIT_APP_FCS | BIT_APP_MIC | BIT_APP_ICV | BIT_PKTCTL_DLEN | BIT_HTC_LOC_CTRL | BIT_APP_PHYSTS | BIT_AB | BIT_AM | BIT_APM | BIT_VHT_DACK;
@@ -1466,7 +1851,7 @@ impl Card {
         }
         self.w32_mask(REG_CR, 0x3_0000, 0); // no link yet
         self.set_channel(1);
-        crate::klog!("rtw88: ready on channel 1");
+        crate::klog!("{tag}: ready on channel 1");
         Ok(())
     }
 
@@ -1481,7 +1866,7 @@ impl Card {
             }
             busy_wait_us(10);
         }
-        crate::klog!("rtw88: MDIO write to {addr:#x} timed out");
+        crate::klog!("{}: MDIO write to {addr:#x} timed out", self.tag);
     }
 
     // ------------------------------------------------------------ frames
@@ -1510,6 +1895,320 @@ impl Card {
             self.tx_fail += 1;
         }
         ok
+    }
+}
+
+// ---------------------------------------------------------------- RTL8822B (rtw8822b.c)
+
+/// CCA settings (registers 0x82C, 0x830, 0x838) for 1 or 2 receive paths on 2.4 and 5 GHz.
+struct CcaCut {
+    reg82c: [u32; 4],
+    reg830: [u32; 4],
+    reg838: [u32; 4],
+}
+const CCA_IFEM: CcaCut = CcaCut {
+    reg82c: [0x75C9_7010, 0x75C9_7010, 0x75C9_7010, 0x75C9_7010],
+    reg830: [0x79A0_EAAA, 0x79A0_EAAC, 0x79A0_EAAA, 0x79A0_EAAA],
+    reg838: [0x8776_5541, 0x8774_6341, 0x8776_5541, 0x8774_6341],
+};
+const CCA_EFEM: CcaCut = CcaCut {
+    reg82c: [0x75B8_6010, 0x75B7_6010, 0x75B8_6010, 0x75B7_6010],
+    reg830: [0x79A0_EAA8, 0x79A0_EAAC, 0x79A0_EAA8, 0x79A0_EAAA],
+    reg838: [0x8776_6451, 0x8776_6431, 0x8776_6451, 0x8776_6431],
+};
+const CCA_IFEM_EXT: CcaCut = CcaCut {
+    reg82c: [0x75DA_8010, 0x75DA_8010, 0x75DA_8010, 0x75DA_8010],
+    reg830: [0x79A0_EAAA, 0x97A0_EAAC, 0x79A0_EAAA, 0x79A0_EAAA],
+    reg838: [0x8776_5541, 0x8666_6341, 0x8776_5561, 0x8666_6361],
+};
+
+/// RF register 0xBE per 5 GHz channel pair (rtw8822b_set_channel_rf).
+const LOW_BAND: [u8; 15] = [0x7, 0x6, 0x6, 0x5, 0x0, 0x0, 0x7, 0xFF, 0x6, 0x5, 0x0, 0x0, 0x7, 0x6, 0x6];
+const MIDDLE_BAND: [u8; 23] = [0x6, 0x5, 0x0, 0x0, 0x7, 0x6, 0x6, 0xFF, 0x0, 0x0, 0x7, 0x6, 0x6, 0x5, 0x0, 0xFF, 0x7, 0x6, 0x6, 0x5, 0x0, 0x0, 0x7];
+const HIGH_BAND: [u8; 15] = [0x5, 0x5, 0x0, 0x7, 0x7, 0x6, 0x5, 0xFF, 0x0, 0x7, 0x7, 0x6, 0x5, 0x5, 0x0];
+
+impl Card {
+    /// Paths in use as a bitmap (1 = A, 3 = A and B).
+    fn path_mask(&self) -> u32 {
+        if self.paths > 1 { 3 } else { 1 }
+    }
+
+    /// The RFE type's front-end kind (rtw8822b_rfe_info): 2 is internal 2.4 GHz with an
+    /// external 5 GHz front end; 3 and 5 are internal ones (unknown types get those defaults).
+    fn efem_5g(&self) -> bool {
+        self.efuse.rfe_option == 2
+    }
+
+    fn phy_set_param_8822b(&mut self) {
+        // power on the baseband and radio domains
+        self.set8(REG_SYS_FUNC_EN, 0x03);
+        self.set8(REG_RF_CTRL, 0x07);
+        self.set32(REG_WLRF1, 0x0700_0000);
+        self.clr32(REG_RXPSEL, (1 << 28) | (1 << 29));
+        // register tables
+        self.load_table(tables8822b::MAC, |c, a, d| c.w8(a, d as u8));
+        self.load_table(tables8822b::BB, |c, a, d| match a {
+            0xFE => busy_wait_us(50_000),
+            0xFD => busy_wait_us(5_000),
+            0xFC => busy_wait_us(1_000),
+            0xFB => busy_wait_us(50),
+            0xFA => busy_wait_us(5),
+            0xF9 => busy_wait_us(1),
+            _ => c.w32(a, d),
+        });
+        self.load_table(tables8822b::AGC, |c, a, d| c.w32(a, d));
+        for (path, table) in [tables8822b::RF_A, tables8822b::RF_B].into_iter().enumerate().take(self.paths as usize) {
+            self.load_table(table, |c, a, d| match a {
+                0xFFE => busy_wait_us(50_000),
+                0xFE => busy_wait_us(100),
+                _ => {
+                    c.write_rf_p(path, a, RFREG_MASK, d);
+                    busy_wait_us(1);
+                }
+            });
+        }
+        // crystal calibration
+        let cap = (self.efuse.crystal_cap & 0x3F) as u32;
+        self.w32_mask(REG_AFE_CTRL1, 0x7E00_0000, cap);
+        self.w32_mask(REG_AFE_PLL_CTRL, 0x7E, cap);
+        self.set32(REG_RXPSEL, (1 << 28) | (1 << 29));
+        let p = self.path_mask();
+        self.config_trx_mode_8822b(p, p);
+        // front-end pin mux (rtw8822b_phy_rfe_init)
+        self.w32_mask(0x64, (1 << 29) | (1 << 28), 0x3);
+        self.w32_mask(0x4C, (1 << 26) | (1 << 25), 0x0);
+        self.w32_mask(0x40, 1 << 2, 0x1);
+        self.w32_mask(0x1990, 0x3F, 0x30);
+        self.w32_mask(0x1990, (1 << 11) | (1 << 10), 0x3);
+        self.w32_mask(0x974, 0x3F, 0x3F);
+        self.w32_mask(0x974, (1 << 11) | (1 << 10), 0x3);
+        self.w32(0x1C94, 0xAFFF_AFFF);
+    }
+
+    /// Which paths transmit and receive (rtw8822b_config_trx_mode, one TX stream).
+    fn config_trx_mode_8822b(&mut self, tx: u32, rx: u32) {
+        self.w32_mask(REG_AGCTR_A, 0xFFFF, if (tx | rx) & 1 != 0 { 0x3231 } else { 0x1111 });
+        self.w32_mask(REG_AGCTR_B, 0xFFFF, if (tx | rx) & 2 != 0 { 0x3231 } else { 0x1111 });
+        self.w32_mask(REG_CDDTXP, (1 << 19) | (1 << 18), 0x3);
+        self.w32_mask(REG_TXPSEL, (1 << 29) | (1 << 28), 0x1);
+        self.w32_mask(REG_TXPSEL, 1 << 30, 0x1);
+        if tx & 1 != 0 {
+            self.w32_mask(REG_CDDTXP, 0xFFF0_0000, 0x001);
+            self.w32_mask(REG_ADCINI, 0xF000_0000, 0x8);
+        } else if tx & 2 != 0 {
+            self.w32_mask(REG_CDDTXP, 0xFFF0_0000, 0x002);
+            self.w32_mask(REG_ADCINI, 0xF000_0000, 0x4);
+        }
+        self.w32_mask(REG_TXPSEL1, 0xFFF0, if tx == 1 || tx == 2 { 0x01 } else { 0x43 });
+        self.w32_mask(REG_TXPSEL, 0xFF, (tx << 4) | tx);
+        self.w32_mask(REG_RXDESC, 1 << 22, 0);
+        self.w32_mask(REG_RXDESC, 1 << 18, 0);
+        if rx & 1 != 0 {
+            self.w32_mask(REG_ADCINI, 0x0F00_0000, 0x0);
+        } else if rx & 2 != 0 {
+            self.w32_mask(REG_ADCINI, 0x0F00_0000, 0x5);
+        }
+        self.w32_mask(REG_RXPSEL, 0xFF, (rx << 4) | rx);
+        let one = (rx == 1 || rx == 2) as u32;
+        self.w32_mask(REG_ANTWT, 1 << 16, 1 - one);
+        self.w32_mask(REG_HTSTFWT, 1 << 28, 1 - one);
+        self.w32_mask(REG_MRC, 1 << 23, 1 - one);
+        // RF mode table
+        let mut ok = false;
+        for _ in 0..100 {
+            self.write_rf(RF_LUTWE, RFREG_MASK, 0x80000);
+            self.write_rf(RF_LUTWA, RFREG_MASK, 0x00001);
+            busy_wait_us(2);
+            if self.read_rf(0x33, RFREG_MASK) == 0x00001 {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            crate::klog!("{}: writing the RF mode table failed", self.tag);
+            return;
+        }
+        self.write_rf(RF_LUTWE, RFREG_MASK, 0x80000);
+        self.write_rf(RF_LUTWA, RFREG_MASK, 0x00001);
+        self.write_rf(RF_LUTWD1, RFREG_MASK, 0x00034);
+        self.write_rf(RF_LUTWD0, RFREG_MASK, 0x4080C);
+        self.write_rf(RF_LUTWE, RFREG_MASK, 0x00000);
+        self.write_rf(RF_LUTWE, RFREG_MASK, 0x00000);
+        self.toggle_igi_8822b();
+        self.set_channel_cca_8822b(1);
+        self.set_channel_rfe_8822b(1);
+    }
+
+    fn toggle_igi_8822b(&self) {
+        let igi = self.r32_mask(REG_RXIGI_A, 0x7F);
+        self.w32_mask(REG_RXIGI_A, 0x7F, igi.wrapping_sub(2));
+        self.w32_mask(REG_RXIGI_A, 0x7F, igi);
+        self.w32_mask(REG_RXIGI_B, 0x7F, igi.wrapping_sub(2));
+        self.w32_mask(REG_RXIGI_B, 0x7F, igi);
+        let rx = self.path_mask();
+        self.w32_mask(REG_RXPSEL, 0xFF, 0);
+        self.w32_mask(REG_RXPSEL, 0xFF, rx | (rx << 4));
+    }
+
+    /// rtw8822b_set_channel_cca (20 MHz).
+    fn set_channel_cca_8822b(&self, ch: u8) {
+        let g2 = ch <= 14;
+        let one = self.paths == 1;
+        let col = match (g2, one) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        };
+        let efem = self.efem_5g();
+        let cca = if efem { if g2 { &CCA_IFEM } else { &CCA_EFEM } } else { &CCA_IFEM_EXT };
+        let (r82c, mut r830, r838) = (cca.reg82c[col], cca.reg830[col], cca.reg838[col]);
+        let ifem = !efem || g2;
+        if ifem && self.efuse.rfe_option == 5 && col == 3 {
+            r830 = 0x79A0_EA28;
+        }
+        self.w32(REG_CCASEL, r82c);
+        self.w32(REG_PDMFTH, r830);
+        self.w32(REG_CCA2ND, r838);
+        if !ifem && self.cut != 1 {
+            self.w32(REG_L1WT, 0x9194_B2B9);
+        }
+        if (52..=64).contains(&ch) || (100..=144).contains(&ch) {
+            self.w32_mask(REG_CCA2ND, 0xF0, 0x4);
+        }
+    }
+
+    /// The front-end control pins for a band (rtw8822b_set_channel_rfe_efem / _ifem).
+    fn set_channel_rfe_8822b(&self, ch: u8) {
+        let g2 = ch <= 14;
+        let p = self.path_mask();
+        let trsw = if p == 3 { 0xA501 } else { 0xA500 };
+        if self.efem_5g() {
+            if g2 {
+                self.w32s_mask(REG_RFESEL0, 0xFF_FFFF, 0x70_5770);
+                self.w32s_mask(REG_RFESEL8, 0xFF00, 0x57);
+                self.w32s_mask(REG_RFECTL, 1 << 4, 0);
+            } else {
+                self.w32s_mask(REG_RFESEL0, 0xFF_FFFF, 0x17_7517);
+                self.w32s_mask(REG_RFESEL8, 0xFF00, 0x75);
+                self.w32s_mask(REG_RFECTL, 1 << 5, 0);
+            }
+            self.w32s_mask(REG_RFEINV, (1 << 11) | (1 << 10) | 0x3F, 0);
+            self.w32s_mask(REG_TRSW, 0xFFFF, trsw);
+        } else {
+            if g2 {
+                self.w32s_mask(REG_RFESEL0, 0xFF_FFFF, 0x74_5774);
+                self.w32s_mask(REG_RFESEL8, 0xFF00, 0x57);
+            } else {
+                self.w32s_mask(REG_RFESEL0, 0xFF_FFFF, 0x47_7547);
+                self.w32s_mask(REG_RFESEL8, 0xFF00, 0x75);
+            }
+            self.w32s_mask(REG_RFEINV, (1 << 11) | (1 << 10) | 0x3F, 0);
+            self.w32s_mask(REG_TRSW, 0xFFFF, if g2 { trsw } else { 0xA5A5 });
+        }
+    }
+
+    fn set_channel_8822b(&mut self, ch: u8) {
+        self.channel = ch;
+        let g2 = ch <= 14;
+        // baseband
+        if g2 {
+            self.w32_mask(REG_RXPSEL, 1 << 28, 1);
+            self.w32_mask(REG_CCK_CHECK, 1 << 7, 0);
+            self.w32_mask(REG_ENTXCCK, 1 << 18, 0);
+            self.w32_mask(REG_RXCCAMSK, 0xFC00, 15);
+            self.w32_mask(REG_ACGG2TBL, 0x1F, 0);
+            self.w32_mask(REG_CLKTRK, 0x1FFE_0000, 0x96A);
+            if ch == 14 {
+                self.w32(REG_TXSF2, 0x0000_6577);
+                self.w32_mask(REG_TXSF6, 0xFFFF, 0x0000);
+            } else {
+                self.w32(REG_TXSF2, 0x384F_6577);
+                self.w32_mask(REG_TXSF6, 0xFFFF, 0x1525);
+            }
+            self.w32_mask(REG_RFEINV, 0x300, 0x2);
+        } else {
+            self.w32_mask(REG_ENTXCCK, 1 << 18, 1);
+            self.w32_mask(REG_CCK_CHECK, 1 << 7, 1);
+            self.w32_mask(REG_RXPSEL, 1 << 28, 0);
+            self.w32_mask(REG_RXCCAMSK, 0xFC00, 34);
+            let gain_table = match ch {
+                36..=64 => 1,
+                100..=144 => 2,
+                _ => 3,
+            };
+            self.w32_mask(REG_ACGG2TBL, 0x1F, gain_table);
+            let trk = match ch {
+                36..=48 => 0x494,
+                52..=64 => 0x453,
+                100..=116 => 0x452,
+                _ => 0x412,
+            };
+            self.w32_mask(REG_CLKTRK, 0x1FFE_0000, trk);
+            self.w32_mask(REG_RFEINV, 0x300, 0x1);
+        }
+        // 20 MHz
+        let v = self.r32(REG_ADCCLK) & 0xFFCF_FC00;
+        self.w32(REG_ADCCLK, v);
+        self.w32_mask(REG_ADC160, 1 << 30, 1);
+        self.set_channel_mac(g2);
+        // radio
+        let mut rf18 = self.read_rf(0x18, RFREG_MASK);
+        rf18 &= !((1 << 16) | (1 << 9) | (1 << 8) | 0xFF | (1 << 18) | (1 << 17) | (1 << 11) | (1 << 10));
+        if !g2 {
+            rf18 |= (1 << 16) | (1 << 8);
+        }
+        rf18 |= ch as u32;
+        if ch > 144 {
+            rf18 |= 1 << 18;
+        } else if ch >= 80 {
+            rf18 |= 1 << 17;
+        }
+        rf18 |= (1 << 11) | (1 << 10); // 20 MHz
+        let be = match ch {
+            36..=64 => LOW_BAND[((ch - 36) >> 1) as usize],
+            100..=144 => MIDDLE_BAND[((ch - 100) >> 1) as usize],
+            149..=177 => HIGH_BAND[((ch - 149) >> 1) as usize],
+            _ => 0,
+        };
+        self.write_rf(RF_MALSEL, (1 << 17) | (1 << 16) | (1 << 15), be as u32);
+        self.write_rf(RF_LUTDBG, 1 << 18, (ch == 144) as u32);
+        self.write_rf_p(0, 0x18, RFREG_MASK, rf18);
+        if self.paths > 1 {
+            self.write_rf_p(1, 0x18, RFREG_MASK, rf18);
+        }
+        self.write_rf(RF_XTALX2, 1 << 19, 0);
+        self.write_rf(RF_XTALX2, 1 << 19, 1);
+        // RX DFIR for 20 MHz
+        self.w32_mask(REG_ACBB0, (1 << 29) | (1 << 28), 0x2);
+        self.w32_mask(REG_ACBBRXFIR, (1 << 29) | (1 << 28), 0x2);
+        self.w32s_mask(REG_TXDFIR, 1 << 31, 0x1);
+        self.toggle_igi_8822b();
+        self.set_channel_cca_8822b(ch);
+        self.set_channel_rfe_8822b(ch);
+        self.set_tx_power(ch);
+    }
+
+    /// Give the radio to Wi-Fi (rtw8822b_coex_cfg_init and the Wi-Fi-only grants): USB 8822B
+    /// dongles normally have no Bluetooth, and GH.OS.T has no Bluetooth stack yet.
+    fn coex_wifi_only_8822b(&mut self) {
+        self.set8(REG_SYS_FUNC_EN, 0x03);
+        self.w8(0xFF1A, 0);
+        self.set8(REG_BCN_CTRL, BIT_EN_BCN_FUNCTION);
+        self.w8_mask(REG_BT_TDMA_TIME, 0x3F, 0x5);
+        self.w8(REG_BT_STAT_CTRL, 0x1);
+        self.set32(REG_GPIO_MUXCFG, (1 << 5) | (1 << 9)); // PTA
+        self.set8(REG_QUEUE_CTRL, 1 << 4);
+        self.clr8(REG_QUEUE_CTRL, 1 << 5);
+        self.w16(REG_BT_COEX_V2, self.r16(REG_BT_COEX_V2) | (1 << 12));
+        // grants: BT low, Wi-Fi high, path owned by Wi-Fi
+        self.ltecoex_mask(0x38, 0xC000, 1);
+        self.ltecoex_mask(0x38, 0x0C00, 1);
+        self.ltecoex_mask(0x38, 0x3000, 3);
+        self.ltecoex_mask(0x38, 0x0300, 3);
+        self.set8(REG_SYS_SDIO_CTRL + 3, 1 << 2);
+        // scoreboard: Wi-Fi active and on
+        self.w16(REG_WIFI_BT_INFO, 0x0003 | (1 << 15));
     }
 }
 
@@ -1649,25 +2348,7 @@ impl Driver for Rtw88 {
         let regs = d.bar(2).or_else(|| d.bar(1)).ok_or("no memory BAR")? as usize;
         d.enable_dma();
         pcie_disable_completion_timeout(&d);
-        let mut card = Card {
-            regs,
-            mem: mem()?,
-            wp: [0; 8],
-            rp: [0; 8],
-            rx_rp: 0,
-            cut: 0,
-            efuse: Efuse::default(),
-            coex: CoexRfe::default(),
-            rsvd_boundary: 0,
-            h2c_box: 0,
-            h2c_seq: 0,
-            ch_param: [0; 3],
-            channel: 0,
-            rcr: 0,
-            frames: VecDeque::new(),
-            tx_fail: 0,
-            connected: false,
-        };
+        let mut card = Card::new(&C8821C, None, regs, mem()?);
         card.bring_up().inspect_err(|e| crate::klog!("rtw88: start failed: {e}"))?;
         let name = format!("Realtek RTL8821CE ({})", crate::net::fmt_mac(card.efuse.mac));
         self.running = Some(name);
@@ -1684,6 +2365,41 @@ impl Driver for Rtw88 {
     }
     fn details(&self) -> String {
         self.running.clone().unwrap_or_else(|| format!("{} card(s)", self.devices.len()))
+    }
+}
+
+// ---------------------------------------------------------------- USB dongles
+
+/// Bring up a dongle the USB driver found (drivers/usbwifi.rs keeps track of it). Runs outside
+/// the USB controller's lock and takes several seconds: every register access is a USB request.
+pub fn start_usb(link: UsbLink, name: &str, b8822: bool) -> Result<(), String> {
+    let chip: &'static ChipInfo = if b8822 { &C8822B } else { &C8821C };
+    let speed = match link.speed {
+        4.. => "USB 3",
+        3 => "USB 2",
+        _ => "USB 1",
+    };
+    crate::klog!(
+        "{USB_ID}: {name} ({:04x}:{:04x}, {}), {} bulk OUT endpoint(s), {speed}, firmware {} bytes",
+        link.vid,
+        link.pid,
+        chip.name,
+        link.out_endpoints(),
+        chip.fw.len()
+    );
+    let t = crate::time::uptime_ms();
+    let no_rings = Mem { tx_bd: [0; 8], tx_buf: [0; 8], rx_bd: 0, rx_buf: 0 };
+    let mut card = Card::new(chip, Some(UsbIo { link }), 0, no_rings);
+    match card.bring_up() {
+        Ok(()) => {
+            crate::klog!("{USB_ID}: started in {} ms", crate::time::uptime_ms() - t);
+            crate::wifi::attach(USB_ID, format!("{name} (USB)"), Box::new(RealtekRadio { card }));
+            Ok(())
+        }
+        Err(e) => {
+            crate::klog!("{USB_ID}: start failed: {e}");
+            Err(e)
+        }
     }
 }
 
