@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "ghost"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "acpi",
  "aes 0.8.4",

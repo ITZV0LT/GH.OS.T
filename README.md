@@ -8,8 +8,10 @@ with a taskbar, a Home menu, windows, File Explorer, Settings, Task Manager and 
 
 Website: **https://ghost-os-two.vercel.app** · Downloads: [latest release](https://github.com/ITZV0LT/GH.OS.T/releases/latest)
 
-> **Status: version 0.3.3.** SATA, NVMe, USB disks and SD cards; Windows (NTFS, exFAT, FAT),
-> Linux (ext4) and Mac (HFS+) drives read and written, Mac APFS drives read; the auto-mount pop-up, saving to the boot USB stick, USB keyboards, mice and hubs, sound
+> **Status: version 0.3.4.** SATA, NVMe, USB disks and SD cards; Windows (NTFS, exFAT, FAT),
+> Linux (ext4) and Mac (HFS+) drives read and written; Mac APFS, Linux XFS and btrfs, Windows ReFS,
+> CDs, DVDs and disc images read; BitLocker, LUKS and FileVault drives unlocked; Disk Manager
+> formats, partitions, checks and repairs drives; the auto-mount pop-up, saving to the boot USB stick, USB keyboards, mice and hubs, sound
 > (Intel HD Audio, with a music player and recorder), Ethernet, phone tethering and USB Ethernet,
 > Wi-Fi (Intel AX200, Realtek RTL8821CE, RTL8188EE and RTL8188EU USB dongles, all still being tested
 > on real hardware), a web browser that goes through Tor, laptop touchpads (PS/2 and I2C), laptop
@@ -205,11 +207,11 @@ docs/                ARCHITECTURE.md, DRIVERS.md
 
 1. **Foundation (done):** boot, desktop, apps, driver framework, VFS, file ID, Watchdog, partitions, ZIP/TAR/gzip, PNG/BMP/QOI
 2. **Storage (done):** interrupts + timer idle, AHCI, NVMe, xHCI with USB hubs, mass storage and keyboards/mice, SD cards and eMMC, block cache, volume manager, auto-mount pop-up, persistence
-3. **Filesystems (in progress):** NTFS, exFAT, FAT, ext4 and HFS+ read/write and APFS read are done. **Next:** APFS writing, LZVN/LZFSE-compressed Mac files, ISO 9660/UDF, streaming large files
+3. **Filesystems (in progress):** NTFS, exFAT, FAT, ext4 and HFS+ read/write; APFS (with compressed files), XFS, btrfs, ReFS, ISO 9660 and UDF read; formatting, partitions, checks and repairs; big files and disk images as drives are done. **Next:** APFS writing and formatting
 4. Loadable, sandboxed driver and format modules: install or remove them from Settings without rebuilding
 5. 7z, RAR (read), XZ, bzip2, Zstandard, CAB; HEIC, AVIF, SVG (JPEG, GIF, WebP, TIFF and ICO are done)
-6. btrfs, XFS, ReFS (read first, write once proven safe), using public specifications
-7. Encrypted volumes: LUKS, BitLocker, VeraCrypt, FileVault. Each one unlocks only with your password or recovery key.
+6. Writing btrfs, XFS and ReFS once proven safe (reading them is done)
+7. **Encrypted volumes (in progress):** BitLocker, LUKS (with LVM) and FileVault are done, each unlocked only with your password or recovery key. **Next:** VeraCrypt
 8. **Networking (in progress):** Ethernet (e1000, Realtek/Killer, virtio), phone tethering and USB Ethernet, DHCP/DNS/TCP/TLS with certificate verification, signed updates, Wi-Fi (Intel AX200, Realtek RTL8821CE, RTL8188EE and RTL8188EU) and Tor are done. **Next:** more Wi-Fi chips (Intel AX201/AX210/AX211 and 9000 series, Realtek RTL8822CE/RTL8723DE and RTL8852, MediaTek MT7921/MT7922), Bluetooth
 9. **Installer (done):** hybrid ISO / USB image, boot menu, offline install wizard, dual boot, and Settings > Create bootable media (ISO file or USB drive, with optional presets)
 
@@ -217,7 +219,7 @@ docs/                ARCHITECTURE.md, DRIVERS.md
 
 MIT. See [LICENSE](LICENSE). Third-party crates: `uefi`, `smoltcp`, `rustls`, `rustls-rustcrypto`,
 `webpki-roots`, `ed25519-compact`, RustCrypto crates (`sha2`, `aes`, `p256`, ...), `zune-jpeg`,
-`miniz_oxide`, `linked_list_allocator`, `spin`, `libm`. Fonts: Inter and JetBrains Mono (SIL Open
+`miniz_oxide`, `ruzstd`, `linked_list_allocator`, `spin`, `libm`. Fonts: Inter and JetBrains Mono (SIL Open
 Font License, see `tools/fonts`). Wi-Fi firmware is Intel's and Realtek's redistributable firmware
 from linux-firmware (their licences ship next to it); the RTL8821CE tables come from Linux's
 rtw88 driver under its BSD-3-Clause option, and the RTL8188EE driver follows FreeBSD's rtwn(4)

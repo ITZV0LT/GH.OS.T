@@ -1,8 +1,8 @@
 {
-  "version": "0.3.3",
-  "file": "ghost-0.3.3.efi",
-  "size": 8800256,
-  "sha256": "42425bb1a78a93919b1e64d91db603c4ba9483b185d069e7acb745cf7d1f5cdf",
-  "signature": "2165ce3950f8355c07fe2afa17f12e559ba0c227f692a907d179138c033867eee0aa5a21b09fab9be0cb45e45d56c7dc900aa7575a6a641970c1ec377b543d0b",
-  "notes": "Windows, Mac and Linux drives: NTFS, exFAT, ext4 and HFS+ read and written, APFS read; drives that aren't safe to change (Windows hibernated or Fast Startup, an unclean Linux journal, a Mac drive not ejected) open read-only and say why. Pictures: animated GIF and WebP, TIFF and ICO, phone photos the right way up, rotate and Save as JPEG in Image Viewer, Print Screen screenshots, smoother scaling. Plus: Run remembers and selects your last command, and many drives at once no longer crowd the screen."
+  "version": "0.3.4",
+  "file": "ghost-0.3.4.efi",
+  "size": 9907712,
+  "sha256": "25b9725f9753fef30c6f6704455aa42872acf6f6ddfb572b8353a650157e99e4",
+  "signature": "5d1e702b4779b4f955b20243f5bf82e9f3fdc5cc96e7ebdb8993ddd7ff3055c3b15129b05798fac0438814ca89dc46ff4c0f6e22559fb412ad4c907d0fbc590d",
+  "notes": "More drives, and new ways to manage them. Read: XFS, btrfs (with its compressed files and subvolumes), ReFS, CDs, DVDs and disc images (ISO 9660, UDF), and Mac files macOS compressed. Encrypted drives: BitLocker (read and write), LUKS with LVM, and FileVault on Mac drives. Disk Manager formats (FAT32, exFAT, NTFS, ext4, HFS+), makes and deletes partitions, erases disks, and checks and repairs exFAT and ext4 drives. Plus big files, background copies, disk images (ISO, VHD, VHDX, DMG) opened as drives, and a Recycle Bin you can turn on."
 }
