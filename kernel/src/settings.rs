@@ -120,6 +120,7 @@ pub static DEFS: &[Def] = &[
     d!("show_fps", Display, "Overlay", "Performance overlay", "Show frame time in the corner.", T, OFF, true),
     d!("refresh_policy", Display, "Rendering", "Redraw policy", "When the compositor repaints.", C(&["On change (efficient)", "Every frame"]), 0, true),
     d!("gpu_driver", Display, "Rendering", "GPU acceleration", "Native GPU drivers (AMD/NVIDIA/Intel).", T, OFF, false),
+    d!("screen_wc", Display, "Rendering", "Fast screen memory", "Write-combining for the screen: much faster drawing on real PCs. Takes effect after a restart; Safe mode never uses it.", T, ON, false),
     d!("ui_scale", Display, "Scale", "Interface scale", "Size of text and UI elements.", C(&["100%", "125%", "150%"]), 0, false),
     // ---------------------------------------------------------------- Personalization
     d!("wallpaper", Personalization, "Background", "Wallpaper", "Pick an image in Image Viewer > Set as wallpaper for a custom one.", C(crate::gfx::wallpaper::NAMES), 0, true),

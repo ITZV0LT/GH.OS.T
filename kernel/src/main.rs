@@ -30,6 +30,7 @@ mod hwmon;
 mod hwreport;
 mod input;
 mod interrupts;
+mod paging;
 mod net;
 mod partition;
 mod perf;
@@ -236,6 +237,11 @@ fn main() -> Status {
             let _ = vfs.write("/system/config/settings.conf", settings::serialize().as_bytes());
         }
     }
+    // draw to the screen write-combining instead of uncached (not in Safe mode)
+    if !safe && settings::on("screen_wc") {
+        let f = &boot_info().fb;
+        klog!("display: {}", paging::screen_write_combining(f.ptr as u64, (f.stride * f.height * 4) as u64));
+    }
     // keep the previous boot's log next to the new one
     if let Ok(old) = vfs.read("/system/config/boot-log.txt") {
         let _ = vfs.write("/system/config/boot-log-previous.txt", &old);
@@ -326,8 +332,6 @@ fn main() -> Status {
         tr[1] = tr[1].max(t0 - last);
         events.clear();
         desktop.sys.drivers.poll(&mut events);
-        wifi::poll();
-        net::poll();
         input::coalesce(&mut events);
         let busy = !events.is_empty();
         if busy {
@@ -338,6 +342,10 @@ fn main() -> Status {
         for ev in events.drain(..) {
             desktop.input(ev);
         }
+        // the pointer goes on screen now; Wi-Fi, networking and redraws come after
+        desktop.present_pointer();
+        wifi::poll();
+        net::poll();
         let t2 = arch::rdtsc();
         desktop.tick();
         let t3 = arch::rdtsc();

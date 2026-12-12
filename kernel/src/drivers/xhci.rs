@@ -1947,16 +1947,21 @@ impl Driver for Xhci {
     fn poll(&mut self, out: &mut Vec<InputEvent>) {
         let Some(mut hcs) = HCS.try_lock() else { return };
         let now = uptime_ms();
+        let mut scanned = false;
         for i in 0..hcs.len() {
             hcs[i].poll_hid(out);
             if now - hcs[i].last_scan >= 300 {
                 hcs[i].last_scan = now;
                 hcs[i].scan_ports(i);
+                scanned = true;
             }
         }
-        let n: usize = hcs.iter().map(|h| h.devs.len()).sum();
-        let names: Vec<String> = hcs.iter().flat_map(|h| h.devs.iter().map(|d| d.name.clone())).collect();
-        self.summary = if names.is_empty() { format!("{} controller(s), no devices", hcs.len()) } else { format!("{n} device(s): {}", names.join(", ")) };
+        // the summary only changes when ports are scanned (not on every pass: input runs here)
+        if scanned || self.summary.is_empty() {
+            let n: usize = hcs.iter().map(|h| h.devs.len()).sum();
+            let names: Vec<String> = hcs.iter().flat_map(|h| h.devs.iter().map(|d| d.name.clone())).collect();
+            self.summary = if names.is_empty() { format!("{} controller(s), no devices", hcs.len()) } else { format!("{n} device(s): {}", names.join(", ")) };
+        }
         drop(hcs);
         service_wifi();
     }

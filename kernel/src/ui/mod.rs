@@ -222,6 +222,10 @@ pub struct Desktop {
     hw_report_ms: u64,
     sub_x: f32,
     sub_y: f32,
+    /// When the last relative movement arrived (TSC), for speed-based acceleration.
+    motion_tsc: u64,
+    /// The first full-screen update's time went to the log.
+    full_logged: bool,
     /// What is currently on screen (without the pointer), for damage detection.
     front: Canvas,
     menu: Option<Menu>,
@@ -319,6 +323,8 @@ impl Desktop {
             hw_report_ms: 0,
             sub_x: 0.0,
             sub_y: 0.0,
+            motion_tsc: 0,
+            full_logged: false,
             front: {
                 // Start with impossible pixels so the first frame is presented in full.
                 let mut c = Canvas::new(w, h);
@@ -1535,9 +1541,15 @@ impl Desktop {
 
     fn mouse(&mut self, dx: i32, dy: i32, wheel: i32, raw_buttons: u8) {
         let speed = settings::get("mouse_speed") as f32 / 10.0;
-        // Smooth acceleration: gain grows gently with movement speed (no sudden steps).
+        // Smooth acceleration: gain grows gently with movement speed (no sudden steps). Speed is
+        // counts per 8 ms (one report of a 125 Hz mouse) over the time since the last movement,
+        // so the feel doesn't depend on the mouse's report rate or on how many reports one frame
+        // gathered.
+        let now = crate::arch::rdtsc();
+        let dt_us = if self.motion_tsc == 0 { 8000 } else { crate::time::ticks_to_us(now - self.motion_tsc).clamp(1000, 50_000) };
+        self.motion_tsc = now;
         let accel = if settings::on("mouse_accel") {
-            let v = libm::sqrtf((dx * dx + dy * dy) as f32);
+            let v = libm::sqrtf((dx * dx + dy * dy) as f32) * 8000.0 / dt_us as f32;
             (1.0 + (v - 2.0).max(0.0) * 0.06).min(2.2)
         } else {
             1.0
@@ -2700,6 +2712,28 @@ impl Desktop {
         }
     }
 
+    /// Put the pointer at its new place right away, before the slower work of a frame (network,
+    /// disk writes, recomposing what the movement changed): only its old and new squares are
+    /// redrawn, from the last frame shown. `render` then draws whatever else changed.
+    pub fn present_pointer(&mut self) {
+        let host_pointer = crate::drivers::vmmouse::ACTIVE.load(core::sync::atomic::Ordering::Relaxed) && settings::on("vm_host_pointer");
+        if host_pointer {
+            return;
+        }
+        let crect = self.cursor.rect(self.mx, self.my);
+        if self.cursor.shown == Some(crect) {
+            return;
+        }
+        let bounds = self.back.bounds();
+        self.cursor.stamp(&mut self.back, self.mx, self.my);
+        if let Some(old) = self.cursor.shown {
+            self.fb.present(&self.back, old.intersect(&bounds));
+        }
+        self.fb.present(&self.back, crect.intersect(&bounds));
+        self.cursor.unstamp(&mut self.back);
+        self.cursor.shown = Some(crect);
+    }
+
     pub fn render(&mut self) {
         // In a VM with absolute pointing, the host can draw the pointer itself (zero lag).
         let host_pointer = crate::drivers::vmmouse::ACTIVE.load(core::sync::atomic::Ordering::Relaxed) && settings::on("vm_host_pointer");
@@ -2757,6 +2791,11 @@ impl Desktop {
         self.cursor.unstamp(&mut self.back);
         self.cursor.shown = crect;
         let t2 = crate::arch::rdtsc();
+        if !self.full_logged && px >= (self.w as u64) * (self.h as u64) {
+            // how fast the screen memory takes writes (uncached screens take tens of ms)
+            self.full_logged = true;
+            crate::klog!("display: full-screen update took {} us", crate::time::ticks_to_us(t2 - t1));
+        }
         if t1 != t0 || px > (crate::ui::cursor::SIZE * crate::ui::cursor::SIZE * 2) as u64 {
             let st = &mut self.stats;
             st.compose_us = crate::time::ticks_to_us(t1 - t0);
