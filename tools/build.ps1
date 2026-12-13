@@ -9,6 +9,8 @@ $buildProfile = if ($Debug) { 'debug' } else { 'release' }
 
 # Device firmware that ships inside the drivers (downloaded once, hash-checked).
 & (Join-Path $PSScriptRoot 'firmware\fetch.ps1')
+# The Browser's ad and tracker filter lists (refreshed every few days).
+& (Join-Path $PSScriptRoot 'filters\fetch.ps1')
 
 Push-Location (Join-Path $root 'kernel')
 try {

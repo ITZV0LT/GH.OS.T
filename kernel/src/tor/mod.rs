@@ -140,7 +140,7 @@ impl Net for KernelNet {
 
 /// A Tor stream to a host:port through a 3-hop circuit.
 pub struct Stream {
-    id: u16,
+    id: u32,
 }
 
 impl Transport for Stream {
@@ -161,18 +161,26 @@ impl Drop for Stream {
 }
 
 /// Open a stream to `host:port` through Tor (the exit relay resolves the name, so DNS never
-/// leaves through the local network).
-pub fn connect(host: &str, port: u16) -> Result<Stream, String> {
+/// leaves through the local network). Streams with different `isolation` keys (the site being
+/// visited) use different circuits.
+pub fn connect(host: &str, port: u16, isolation: &str) -> Result<Stream, String> {
     if !crate::net::wait_online(8000) {
         return Err("no network connection".into());
     }
     let mut g = crate::task::lock(&CLIENT);
     let c = &mut g.get_or_insert_with(|| Shared(Client::new())).0;
-    let id = c.open(&mut KernelNet, host, port).map_err(|e| alloc::format!("Tor: {e}"))?;
+    let id = c.open(&mut KernelNet, host, port, isolation).map_err(|e| alloc::format!("Tor: {e}"))?;
     Ok(Stream { id })
 }
 
-/// Use a fresh circuit for the next connection ("new identity").
+/// New connections for `isolation` (a site) go through a fresh circuit (another exit relay).
+pub fn new_circuit(isolation: &str) {
+    if let Some(c) = crate::task::lock(&CLIENT).as_mut() {
+        c.0.new_circuit(isolation);
+    }
+}
+
+/// Use fresh circuits for every site from now on ("new identity").
 pub fn new_identity() {
     if let Some(c) = crate::task::lock(&CLIENT).as_mut() {
         c.0.new_identity();

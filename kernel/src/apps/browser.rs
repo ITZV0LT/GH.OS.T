@@ -176,6 +176,11 @@ impl Browser {
             self.tabs[i].status = "This browser doesn't run JavaScript or open mail links.".into();
             return;
         }
+        if let Some(target) = url.strip_prefix("about:allow-http?") {
+            web::allow_http(&web::host_of(target));
+            self.tabs[i].pending = Some(Pending::Go { url: target.into(), post: None, push: false });
+            return self.start_load(i);
+        }
         let route = self.route();
         let width = self.width;
         let referer = self.tabs[i].doc.as_ref().map(|d| d.url.clone());
@@ -438,6 +443,7 @@ impl Browser {
                                 }
                             }
                         }
+                        _ if slot.blocked => {}
                         _ => {
                             cv.fill(rr, 0xEDEDED);
                             if !slot.alt.is_empty() {
@@ -528,9 +534,23 @@ fn icon_button(cv: &mut Canvas, th: &Theme, hits: &mut Hits, r: Rect, tag: u32, 
 /// Load a web page (runs as a background task): fetch it, then parse it and lay it out with
 /// its stylesheets and pictures. What isn't a page becomes a download; errors an error page.
 fn fetch_page(url: &str, route: Route, tor: bool, post: Option<(String, Vec<u8>)>, referer: Option<String>, width: i32, status: &mut dyn FnMut(&str)) -> Outcome {
+    let party = web::site_of(&web::host_of(url));
     status(&format!("Loading {}", web::host_of(url)));
     let post_ref = post.as_ref().map(|(ct, b)| (ct.as_str(), b.as_slice()));
-    match web::fetch(url, route, post_ref, referer.as_deref(), "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8", 16 << 20) {
+    let mut tries = 0;
+    let result = loop {
+        let r = web::fetch(url, route, &party, post_ref, referer.as_deref(), "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8", 16 << 20);
+        // DuckDuckGo shows some Tor exit relays a bot check; another exit usually isn't asked
+        let bot_check = route == Route::Tor && r.as_ref().is_ok_and(|f| web::host_of(&f.url).ends_with("duckduckgo.com") && f.body.windows(19).any(|w| w == b"bots use DuckDuckGo"));
+        if bot_check && tries < 3 {
+            tries += 1;
+            status("DuckDuckGo asked this Tor exit relay for a bot check; trying another exit");
+            crate::tor::new_circuit(&party);
+            continue;
+        }
+        break r;
+    };
+    match result {
         Ok(f) => {
             let ct = f.content_type.clone();
             let doc = if ct.contains("html") || ct.is_empty() && f.body.starts_with(b"<") {
@@ -547,6 +567,11 @@ fn fetch_page(url: &str, route: Route, tor: bool, post: Option<(String, Vec<u8>)
                 return Outcome::Download { name, body: f.body };
             };
             Outcome::Page { doc: Box::new(doc), final_url: f.url }
+        }
+        Err(e) if web::upgrade_url(url).is_some() => {
+            // HTTPS-only mode upgraded a plain-HTTP address and HTTPS didn't work
+            let doc = Document::build(url, &web::https_only_page(url, &e), Route::Direct, width, status);
+            Outcome::Page { doc: Box::new(doc), final_url: url.to_string() }
         }
         Err(e) => {
             let why = if tor && e.contains("Tor") { format!("{e}. You can turn Tor off with the Tor switch to browse directly.") } else { e };

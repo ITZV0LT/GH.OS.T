@@ -310,12 +310,10 @@ pub(crate) fn wait_on<T>(which: Option<&str>, timeout_ms: u64, mut f: impl FnMut
         if crate::time::uptime_ms() >= end || crate::task::cancelled() {
             return None;
         }
-        if crate::task::in_task() {
-            // let the desktop run while this waits
-            crate::task::yield_now();
-        } else {
-            core::hint::spin_loop();
-        }
+        // a task keeps polling for the rest of its time slice (data comes in bursts: one yield
+        // per Tor cell made downloads crawl), then lets the desktop run
+        crate::task::maybe_yield();
+        core::hint::spin_loop();
     }
 }
 

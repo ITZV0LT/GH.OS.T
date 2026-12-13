@@ -54,6 +54,8 @@ pub struct ImageSlot {
     pub anim: Vec<(Vec<u32>, u32)>,
     pub frame: usize,
     pub next_at: u64,
+    /// The content blocker refused it (drawn as nothing, not as a missing picture).
+    pub blocked: bool,
 }
 
 pub struct Page {
@@ -491,7 +493,7 @@ impl Ctx<'_> {
         let idx = match self.images.iter().position(|s| s.src == src) {
             Some(i) => i,
             None => {
-                self.images.push(ImageSlot { src: src.clone(), w: 0, h: 0, px: None, alt: alt.clone(), anim: Vec::new(), frame: 0, next_at: 0 });
+                self.images.push(ImageSlot { src: src.clone(), w: 0, h: 0, px: None, alt: alt.clone(), anim: Vec::new(), frame: 0, next_at: 0, blocked: false });
                 self.images.len() - 1
             }
         };

@@ -215,7 +215,10 @@ pub static DEFS: &[Def] = &[
     // ---------------------------------------------------------------- Update
     d!("auto_update", Update, "Updates", "Automatic updates", "Check for a new version every time GH.OS.T starts.", T, OFF, true),
     // ---------------------------------------------------------------- Network
-    d!("browser_tor", Network, "Browser", "Browse through Tor", "The Browser sends pages through Tor so sites don't see your IP address (slower). The onion button switches it per window.", T, ON, true),
+    d!("browser_tor", Network, "Browser", "Browse through Tor", "The Browser sends pages through Tor so sites don't see your IP address (slower). The Tor switch in the toolbar changes it.", T, ON, true),
+    d!("browser_block_ads", Network, "Browser", "Block ads", "Built-in EasyList filtering (pages also load faster).", T, ON, true),
+    d!("browser_block_trackers", Network, "Browser", "Block trackers", "Built-in EasyPrivacy filtering; third-party cookies are always off.", T, ON, true),
+    d!("browser_https_only", Network, "Browser", "HTTPS-only", "Always load sites over HTTPS; ask before showing a plain-HTTP page.", T, ON, true),
     d!("net_enabled", Network, "General", "Networking", "", T, ON, false),
     d!("eth_enabled", Network, "Ethernet", "Ethernet", "Killer E2600 / Realtek / Intel / virtio.", T, ON, false),
     d!("wifi_enabled", Network, "Wi-Fi", "Wi-Fi", "Intel AX200 (needs firmware module).", T, ON, false),

@@ -4,6 +4,11 @@
 //! directory authorities), keeps a persistent entry guard, builds 3-hop circuits with the ntor
 //! handshake (checking each relay's Ed25519 identity), and carries TCP streams through them.
 //! The embedder supplies networking, time, randomness and storage through [`Net`].
+//!
+//! Streams are isolated by a token the embedder chooses (the browser uses the site the user is
+//! visiting): each token gets circuits of its own, so different sites never share an exit
+//! relay and can't link one visitor's activity across them, like Tor Browser's first-party
+//! isolation.
 
 #![no_std]
 extern crate alloc;
@@ -40,14 +45,35 @@ pub trait Net {
     fn save(&mut self, name: &str, data: &[u8]);
 }
 
+/// Circuits kept at once (the least recently used one goes when another is needed).
+const MAX_CIRCUITS: usize = 8;
+/// New streams use a circuit for at most this long (Tor's MaxCircuitDirtiness).
+const DIRTY_SECS: u64 = 600;
+
+/// One built circuit and what it's for.
+struct Circ {
+    id: u16,
+    token: String,
+    circ: Circuit,
+    born: u64,
+    used: u64,
+    exit_ports: Vec<u16>,
+    exit_name: String,
+}
+
 pub struct Client {
     consensus: Option<Consensus>,
     certs: Vec<AuthCert>,
     guard: Option<[u8; 20]>,
-    circuit: Option<Circuit>,
-    circuit_born: u64,
-    circuit_exit_ports: Vec<u16>,
+    circuits: Vec<Circ>,
+    next_id: u16,
+    /// Exit relay of the circuit used most recently (for status lines).
     pub exit_name: String,
+}
+
+/// A stream handle: the circuit's id and the stream's id on it.
+fn handle(circ: u16, stream: u16) -> u32 {
+    (circ as u32) << 16 | stream as u32
 }
 
 fn weighted<'a>(net: &mut dyn Net, cands: &[&'a Relay]) -> Option<&'a Relay> {
@@ -80,7 +106,7 @@ impl Default for Client {
 
 impl Client {
     pub fn new() -> Client {
-        Client { consensus: None, certs: Vec::new(), guard: None, circuit: None, circuit_born: 0, circuit_exit_ports: Vec::new(), exit_name: String::new() }
+        Client { consensus: None, certs: Vec::new(), guard: None, circuits: Vec::new(), next_id: 1, exit_name: String::new() }
     }
 
     pub fn relay_count(&self) -> usize {
@@ -185,8 +211,8 @@ impl Client {
         HopTarget { rsa_id: r.rsa_id, ed_id: md.ed_id, ntor_key: md.ntor_key, ip: r.ip, port: r.or_port }
     }
 
-    /// Build a fresh 3-hop circuit whose exit allows `port`.
-    pub fn build_circuit(&mut self, net: &mut dyn Net, port: u16) -> Result<(), String> {
+    /// Build a fresh 3-hop circuit whose exit allows `port`, for streams isolated by `token`.
+    pub fn build_circuit(&mut self, net: &mut dyn Net, port: u16, token: &str) -> Result<(), String> {
         self.bootstrap(net)?;
         let cons = self.consensus.as_ref().unwrap();
         use dir::*;
@@ -246,69 +272,102 @@ impl Client {
         circ.extend(&Self::target(&middle, &mmd), &mut rnd)?;
         circ.extend(&Self::target(&exit, &emd), &mut rnd)?;
         net.log("tor: circuit ready");
-        self.circuit_exit_ports = [80u16, 443].iter().copied().filter(|&p| emd.allows_port(p)).collect();
-        if !self.circuit_exit_ports.contains(&port) {
-            self.circuit_exit_ports.push(port);
+        let mut exit_ports: Vec<u16> = [80u16, 443].iter().copied().filter(|&p| emd.allows_port(p)).collect();
+        if !exit_ports.contains(&port) {
+            exit_ports.push(port);
         }
+        if self.circuits.len() >= MAX_CIRCUITS {
+            // make room: the circuit used longest ago goes
+            if let Some(i) = (0..self.circuits.len()).min_by_key(|&i| self.circuits[i].used) {
+                self.circuits.remove(i);
+            }
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
         self.exit_name = exit.nick.clone();
-        self.circuit = Some(circ);
-        self.circuit_born = now;
+        self.circuits.push(Circ { id, token: token.into(), circ, born: now, used: now, exit_ports, exit_name: exit.nick.clone() });
         Ok(())
     }
 
-    /// Open a stream to host:port, building (or rebuilding) a circuit as needed.
-    pub fn open(&mut self, net: &mut dyn Net, host: &str, port: u16) -> Result<u16, String> {
+    fn circ_mut(&mut self, handle: u32) -> Option<&mut Circ> {
+        let id = (handle >> 16) as u16;
+        self.circuits.iter_mut().find(|c| c.id == id)
+    }
+
+    /// Open a stream to host:port on a circuit isolated by `token` (building one as needed).
+    /// The returned handle names the circuit and the stream.
+    pub fn open(&mut self, net: &mut dyn Net, host: &str, port: u16, token: &str) -> Result<u32, String> {
         let now = net.now();
-        let stale = self.circuit.as_ref().is_none_or(|c| c.dead.is_some()) || !self.circuit_exit_ports.contains(&port) || (now > 0 && now > self.circuit_born + 600);
-        if stale {
-            self.circuit = None;
-            let mut last = String::new();
-            for _ in 0..3 {
-                match self.build_circuit(net, port) {
-                    Ok(()) => break,
-                    Err(e) => {
-                        net.log(&alloc::format!("tor: circuit failed: {e}"));
-                        last = e;
+        self.circuits.retain(|c| c.circ.dead.is_none());
+        let fresh = |c: &Circ| c.token == token && c.exit_ports.contains(&port) && !(now > 0 && now > c.born + DIRTY_SECS);
+        let i = match self.circuits.iter().position(fresh) {
+            Some(i) => i,
+            None => {
+                let mut last = String::new();
+                let mut built = false;
+                for _ in 0..3 {
+                    match self.build_circuit(net, port, token) {
+                        Ok(()) => {
+                            built = true;
+                            break;
+                        }
+                        Err(e) => {
+                            net.log(&alloc::format!("tor: circuit failed: {e}"));
+                            last = e;
+                        }
                     }
                 }
+                if !built {
+                    return Err(alloc::format!("couldn't connect to the Tor network: {last}"));
+                }
+                self.circuits.len() - 1
             }
-            if self.circuit.is_none() {
-                return Err(alloc::format!("couldn't connect to the Tor network: {last}"));
-            }
-        }
-        let circ = self.circuit.as_mut().unwrap();
-        match circ.begin(host, port) {
-            Ok(id) => Ok(id),
+        };
+        let c = &mut self.circuits[i];
+        c.used = now;
+        self.exit_name = c.exit_name.clone();
+        match c.circ.begin(host, port) {
+            Ok(sid) => Ok(handle(c.id, sid)),
             Err(e) => {
-                if circ.dead.is_some() {
-                    self.circuit = None;
+                if c.circ.dead.is_some() {
+                    self.circuits.remove(i);
                 }
                 Err(e)
             }
         }
     }
 
-    pub fn write(&mut self, stream: u16, data: &[u8]) -> Result<(), String> {
-        self.circuit.as_mut().ok_or("Tor circuit closed")?.write(stream, data)
+    pub fn write(&mut self, stream: u32, data: &[u8]) -> Result<(), String> {
+        self.circ_mut(stream).ok_or("Tor circuit closed")?.circ.write(stream as u16, data)
     }
 
-    pub fn read(&mut self, stream: u16, buf: &mut [u8]) -> Result<usize, String> {
-        let c = self.circuit.as_mut().ok_or("Tor circuit closed")?;
-        let r = c.read(stream, buf);
-        if r.is_err() && c.dead.is_some() {
-            self.circuit = None;
+    pub fn read(&mut self, stream: u32, buf: &mut [u8]) -> Result<usize, String> {
+        let c = self.circ_mut(stream).ok_or("Tor circuit closed")?;
+        let r = c.circ.read(stream as u16, buf);
+        if r.is_err() && c.circ.dead.is_some() {
+            let id = c.id;
+            self.circuits.retain(|c| c.id != id);
         }
         r
     }
 
-    pub fn close(&mut self, stream: u16) {
-        if let Some(c) = self.circuit.as_mut() {
-            c.close(stream);
+    pub fn close(&mut self, stream: u32) {
+        if let Some(c) = self.circ_mut(stream) {
+            c.circ.close(stream as u16);
         }
     }
 
-    /// Forget the current circuit (new identity).
+    /// New streams for `token` get a fresh circuit (another exit relay); open streams keep
+    /// theirs until they close.
+    pub fn new_circuit(&mut self, token: &str) {
+        for c in self.circuits.iter_mut().filter(|c| c.token == token) {
+            c.born = 0;
+            c.token = String::from("(retired)");
+        }
+    }
+
+    /// Forget every circuit (new identity).
     pub fn new_identity(&mut self) {
-        self.circuit = None;
+        self.circuits.clear();
     }
 }

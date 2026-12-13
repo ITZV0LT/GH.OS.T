@@ -9,3 +9,6 @@ build/
 
 # device firmware is fetched at build time (tools/firmware)
 kernel/firmware/
+
+# browser filter lists are fetched at build time (tools/filters)
+kernel/data/

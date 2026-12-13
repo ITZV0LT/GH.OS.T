@@ -1,6 +1,7 @@
 //! The web engine behind the Browser app: loading (HTTP/HTTPS, direct or through Tor, cookies,
 //! redirects, gzip), HTML parsing, CSS, layout. No JavaScript.
 
+pub mod blocker;
 pub mod css;
 pub mod html;
 pub mod layout;
@@ -109,9 +110,70 @@ pub fn address_to_url(input: &str) -> String {
     alloc::format!("https://html.duckduckgo.com/html/?q={}", url_encode(t))
 }
 
+// ---------------------------------------------------------------- sites
+
+/// Second-level labels under which registrations happen (example.co.uk is one site).
+const SECOND_LEVEL: &[&str] = &["co", "com", "net", "org", "ac", "gov", "edu", "or", "ne", "go", "gob", "nic", "ltd", "plc"];
+
+/// The site (registrable domain) a host belongs to: "en.wikipedia.org" -> "wikipedia.org",
+/// "news.bbc.co.uk" -> "bbc.co.uk". Cookies and Tor circuits are kept apart per site.
+pub fn site_of(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.parse::<smoltcp::wire::Ipv4Address>().is_ok() || !host.contains('.') {
+        return host;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let n = labels.len();
+    let keep = if n >= 3 && labels[n - 1].len() == 2 && SECOND_LEVEL.contains(&labels[n - 2]) { 3 } else { 2 };
+    labels[n.saturating_sub(keep)..].join(".")
+}
+
+/// Hosts HTTPS-only mode leaves alone: this computer, the local network, onion services.
+fn https_exempt(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".local") || host.ends_with(".onion") || host.parse::<smoltcp::wire::Ipv4Address>().is_ok()
+}
+
+/// Sites the user chose to visit over plain HTTP (this session).
+static HTTP_ALLOWED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Let `host` load over plain HTTP despite HTTPS-only mode (until GH.OS.T restarts).
+pub fn allow_http(host: &str) {
+    let mut a = HTTP_ALLOWED.lock();
+    if !a.iter().any(|h| h == host) {
+        a.push(host.into());
+    }
+}
+
+/// HTTPS-only mode: the https:// form of a plain http:// URL (None if it should stay).
+pub fn upgrade_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("http://")?;
+    let host = rest.split(['/', '?', '#', ':']).next().unwrap_or("");
+    if https_exempt(host) || !crate::settings::on("browser_https_only") || HTTP_ALLOWED.lock().iter().any(|h| h == host) {
+        return None;
+    }
+    Some(alloc::format!("https://{rest}"))
+}
+
+/// The page shown when HTTPS-only mode couldn't reach a site securely.
+pub fn https_only_page(url: &str, why: &str) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('\'', "&#39;");
+    alloc::format!(
+        "<html><head><title>Not secure</title></head><body style='font-family:sans-serif;margin:48px auto;max-width:640px'>\
+<h2>This site doesn't offer a secure connection</h2>\
+<p>HTTPS-only mode tried <b>{}</b> over HTTPS and couldn't connect ({}).</p>\
+<p>Over plain HTTP, anyone on the way (including a Tor exit relay) could read or change what you send and see.</p>\
+<p><a href='about:allow-http?{}'>Continue to the HTTP site</a> &nbsp; (allowed for this site until GH.OS.T restarts)</p></body></html>",
+        esc(&host_of(url)),
+        esc(why),
+        esc(url)
+    )
+}
+
 // ---------------------------------------------------------------- cookies
 
 struct Cookie {
+    /// The site of the page the cookie was set under (each site has its own jar).
+    party: String,
     host: String,
     domain_match: bool,
     path: String,
@@ -122,13 +184,21 @@ struct Cookie {
 
 static COOKIES: Mutex<Vec<Cookie>> = Mutex::new(Vec::new());
 
-fn store_cookies(url: &str, r: &Response) {
+/// Whether a request to `url` from a page of site `party` is third-party (no cookies then).
+fn third_party(url: &str, party: &str) -> bool {
+    !party.is_empty() && site_of(&host_of(url)) != party
+}
+
+fn store_cookies(url: &str, party: &str, r: &Response) {
+    if third_party(url, party) {
+        return;
+    }
     let host = host_of(url);
     let mut jar = COOKIES.lock();
     for sc in r.headers_all("set-cookie") {
         let mut parts = sc.split(';');
         let Some((name, value)) = parts.next().and_then(|kv| kv.split_once('=')) else { continue };
-        let mut c = Cookie { host: host.clone(), domain_match: false, path: "/".into(), name: name.trim().into(), value: value.trim().into(), secure: false };
+        let mut c = Cookie { party: party.into(), host: host.clone(), domain_match: false, path: "/".into(), name: name.trim().into(), value: value.trim().into(), secure: false };
         let mut expired = false;
         for a in parts {
             let (k, v) = a.split_once('=').unwrap_or((a, ""));
@@ -147,7 +217,7 @@ fn store_cookies(url: &str, r: &Response) {
                 _ => {}
             }
         }
-        jar.retain(|x| !(x.host == c.host && x.name == c.name && x.path == c.path));
+        jar.retain(|x| !(x.party == c.party && x.host == c.host && x.name == c.name && x.path == c.path));
         if !expired {
             jar.push(c);
         }
@@ -157,14 +227,17 @@ fn store_cookies(url: &str, r: &Response) {
     }
 }
 
-fn cookie_header(url: &str) -> Option<String> {
+fn cookie_header(url: &str, party: &str) -> Option<String> {
+    if third_party(url, party) {
+        return None;
+    }
     let host = host_of(url);
     let https = url.starts_with("https://");
     let path = split_url(url).1;
     let jar = COOKIES.lock();
     let v: Vec<String> = jar
         .iter()
-        .filter(|c| (c.host == host || c.domain_match && host.ends_with(&alloc::format!(".{}", c.host))) && path.starts_with(&c.path) && (!c.secure || https))
+        .filter(|c| c.party == party && (c.host == host || c.domain_match && host.ends_with(&alloc::format!(".{}", c.host))) && path.starts_with(&c.path) && (!c.secure || https))
         .map(|c| alloc::format!("{}={}", c.name, c.value))
         .collect();
     (!v.is_empty()).then(|| v.join("; "))
@@ -234,13 +307,15 @@ fn decode_body(r: &Response) -> Vec<u8> {
 }
 
 /// Fetch a URL (following redirects, keeping cookies). `post` = (content type, body).
-pub fn fetch(url: &str, route: Route, post: Option<(&str, &[u8])>, referer: Option<&str>, accept: &str, max: usize) -> Result<Fetched, String> {
+/// `party` is the site of the page asking (the tab's site): cookies live in that site's jar,
+/// third-party requests get none, and through Tor its requests share that site's circuits.
+pub fn fetch(url: &str, route: Route, party: &str, post: Option<(&str, &[u8])>, referer: Option<&str>, accept: &str, max: usize) -> Result<Fetched, String> {
     if let Some(data) = url.strip_prefix("data:") {
         let (meta, payload) = data.split_once(',').ok_or("malformed data: URL")?;
         let body = if meta.ends_with(";base64") { base64(payload) } else { percent_decode(payload) };
         return Ok(Fetched { url: url.into(), status: 200, content_type: meta.split(';').next().unwrap_or("text/plain").into(), body, headers: Vec::new() });
     }
-    let mut url = url.to_string();
+    let mut url = upgrade_url(url).unwrap_or_else(|| url.to_string());
     let mut post = post;
     for _ in 0..8 {
         let mut headers = alloc::vec![
@@ -251,7 +326,7 @@ pub fn fetch(url: &str, route: Route, post: Option<(&str, &[u8])>, referer: Opti
             // clients that claim to be a mainstream browser but don't behave like one).
             ("User-Agent".to_string(), alloc::format!("Mozilla/5.0 (compatible; GHOST-Browser/{}; +https://ghost-os-two.vercel.app)", crate::VERSION.split('.').take(2).collect::<Vec<_>>().join("."))),
         ];
-        if let Some(c) = cookie_header(&url) {
+        if let Some(c) = cookie_header(&url, party) {
             headers.push(("Cookie".into(), c));
         }
         if let Some(r) = referer {
@@ -263,11 +338,12 @@ pub fn fetch(url: &str, route: Route, post: Option<(&str, &[u8])>, referer: Opti
             headers.push(("Content-Type".into(), ct.into()));
         }
         let method = if post.is_some() { "POST" } else { "GET" };
-        let r = http::request(&Request { method, url: &url, headers, body: post.map(|p| p.1), route, max }, &mut |_, _| {})?;
-        store_cookies(&url, &r);
+        let r = http::request(&Request { method, url: &url, headers, body: post.map(|p| p.1), route, isolation: party, max }, &mut |_, _| {})?;
+        store_cookies(&url, party, &r);
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
             let loc = r.header("location").ok_or("redirect without a location")?;
             url = resolve(&url, loc);
+            url = upgrade_url(&url).unwrap_or(url);
             if r.status != 307 && r.status != 308 {
                 post = None;
             }
@@ -309,12 +385,15 @@ pub struct Document {
     pub width: i32,
     pub secure: bool,
     pub via_tor: bool,
+    /// Ads and trackers the content blocker kept off this page.
+    pub blocked: u32,
 }
 
 impl Document {
     /// Parse HTML and fetch its stylesheets and images. `status` is told what's happening.
     pub fn build(url: &str, html_src: &str, route: Route, width: i32, status: &mut dyn FnMut(&str)) -> Document {
         let dom = html::parse(html_src);
+        let party = site_of(&host_of(url));
         // in a background load, let the desktop run between the heavy steps
         crate::task::maybe_yield();
         let base = dom.find("base").and_then(|b| dom.attr(b, "href")).map(|h| resolve(url, h)).unwrap_or_else(|| url.to_string());
@@ -323,6 +402,7 @@ impl Document {
         let mut order = 100_000;
         // stylesheets in document order
         let mut fetched_css = 0;
+        let mut blocked = 0u32;
         for n in 0..dom.nodes.len() {
             let tag = dom.tag(n);
             let src = if tag == "style" {
@@ -334,8 +414,13 @@ impl Document {
                 } else {
                     fetched_css += 1;
                     let href = resolve(&base, dom.attr(n, "href").unwrap_or(""));
-                    status(&alloc::format!("Loading style sheet {}", host_of(&href)));
-                    fetch(&href, route, None, Some(url), "text/css,*/*;q=0.1", 4 << 20).ok().filter(|f| f.status == 200).map(|f| to_text(&f.body))
+                    if blocker::should_block(&href, url, blocker::Kind::Stylesheet) {
+                        blocked += 1;
+                        None
+                    } else {
+                        status(&alloc::format!("Loading style sheet {}", host_of(&href)));
+                        fetch(&href, route, &party, None, Some(url), "text/css,*/*;q=0.1", 4 << 20).ok().filter(|f| f.status == 200).map(|f| to_text(&f.body))
+                    }
                 }
             } else {
                 None
@@ -346,10 +431,15 @@ impl Document {
                 crate::task::maybe_yield();
             }
         }
+        // the content blocker's element hiding comes last, so it wins
+        let hide = blocker::hiding_css(url, &dom);
+        if !hide.is_empty() {
+            sheets.push(css::Sheet::parse(&hide, width, order));
+        }
         let styles = css::compute(&dom, &sheets, width);
         crate::task::maybe_yield();
         let background = layout::page_background(&dom, &styles).unwrap_or(0xFFFFFF);
-        let mut doc = Document { url: url.into(), title, dom, sheets, styles, images: Vec::new(), page: layout::Page { items: Vec::new(), height: 0, width, links: Vec::new(), fields: Vec::new(), anchors: Vec::new() }, background, width, secure: url.starts_with("https://") || url.starts_with("about:"), via_tor: route == Route::Tor };
+        let mut doc = Document { url: url.into(), title, dom, sheets, styles, images: Vec::new(), page: layout::Page { items: Vec::new(), height: 0, width, links: Vec::new(), fields: Vec::new(), anchors: Vec::new() }, background, width, secure: url.starts_with("https://") || url.starts_with("about:"), via_tor: route == Route::Tor, blocked };
         // first layout discovers the images; load them, then lay out again with real sizes
         doc.page = layout::layout(&doc.dom, &doc.styles, &mut doc.images, width);
         crate::task::maybe_yield();
@@ -363,9 +453,14 @@ impl Document {
                 continue;
             }
             let full = resolve(&base, &src);
+            if blocker::should_block(&full, url, blocker::Kind::Image) {
+                doc.images[i].blocked = true;
+                doc.blocked += 1;
+                continue;
+            }
             status(&alloc::format!("Loading image {} of {}", i + 1, doc.images.len().min(40)));
             loaded += 1;
-            if let Ok(f) = fetch(&full, route, None, Some(url), "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8", 6 << 20) {
+            if let Ok(f) = fetch(&full, route, &party, None, Some(url), "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8", 6 << 20) {
                 if let Ok(mut a) = crate::formats::image::decode_anim(&f.body) {
                     let slot = &mut doc.images[i];
                     slot.w = a.w as i32;

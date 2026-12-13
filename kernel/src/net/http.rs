@@ -72,6 +72,8 @@ pub struct Request<'a> {
     pub headers: Vec<(String, String)>,
     pub body: Option<&'a [u8]>,
     pub route: Route,
+    /// Through Tor: requests with different keys (sites) use different circuits.
+    pub isolation: &'a str,
     pub max: usize,
 }
 
@@ -79,7 +81,7 @@ pub struct Request<'a> {
 pub fn get(url: &str, max: usize, progress: Progress) -> Result<Response, String> {
     let mut url = String::from(url);
     for _ in 0..6 {
-        let r = request(&Request { method: "GET", url: &url, headers: Vec::new(), body: None, route: Route::Direct, max }, progress)?;
+        let r = request(&Request { method: "GET", url: &url, headers: Vec::new(), body: None, route: Route::Direct, isolation: "", max }, progress)?;
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
             let loc = r.header("location").ok_or("redirect without location")?;
             url = if loc.starts_with("http") {
@@ -137,7 +139,7 @@ pub fn request(req: &Request, progress: Progress) -> Result<Response, String> {
             exchange_tcp(tcp, u.tls, u.host, &wire, req.max, progress)
         }
         Route::Tor => {
-            let stream = crate::tor::connect(u.host, u.port)?;
+            let stream = crate::tor::connect(u.host, u.port, req.isolation)?;
             if u.tls {
                 let mut tls = TlsStream::connect_over(stream, u.host, Verify::WebPki)?;
                 tls.write_all(&wire)?;
