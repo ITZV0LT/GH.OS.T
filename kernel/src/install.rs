@@ -408,6 +408,7 @@ impl Job {
 
     /// Run the next step. Errors abort the installation.
     pub fn run_step(&mut self) -> Result<(), String> {
+        let started = crate::time::uptime_ms();
         let disk = storage::disk(self.plan.disk_id).ok_or("the target disk disappeared")?;
         let g = geometry(&disk);
         let r = match self.step {
@@ -491,7 +492,7 @@ impl Job {
             }
             _ => disk.lock().flush(),
         };
-        crate::klog!("install: step {} ({}) -> {}", self.step, STEPS[self.step.min(STEPS.len() - 1)], if r.is_ok() { "ok" } else { "FAILED" });
+        crate::klog!("install: step {} ({}) -> {} in {} ms", self.step, STEPS[self.step.min(STEPS.len() - 1)], if r.is_ok() { "ok" } else { "FAILED" }, crate::time::uptime_ms() - started);
         r?;
         self.step += 1;
         Ok(())

@@ -357,7 +357,10 @@ impl ByteIo for PartIo {
         if off + data.len() as u64 > self.len {
             return Err("write past end of partition".into());
         }
-        self.disk.lock().write_at(self.start + off, data)
+        let r = self.disk.lock().write_at(self.start + off, data);
+        // in a background task (the installer): let the desktop run between writes
+        crate::task::maybe_yield();
+        r
     }
     fn size(&self) -> u64 {
         self.len

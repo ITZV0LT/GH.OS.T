@@ -65,6 +65,12 @@ pub fn save(sys: &mut Sys) {
 /// Where the installation USB stick GH.OS.T booted from is mounted, once found.
 static STICK: spin::Mutex<Option<String>> = spin::Mutex::new(None);
 
+/// The disk holding the installation stick GH.OS.T is running from, once found.
+pub fn installer_stick_disk() -> Option<u32> {
+    let m = STICK.lock().clone()?;
+    crate::storage::volumes::volumes().into_iter().find(|v| v.mount.as_deref() == Some(m.as_str())).map(|v| v.disk_id)
+}
+
 /// Installation media keeps nothing else, but when it's a USB stick its \GHOST\logs folder
 /// gets the boot log and hardware report, so a test on another PC can be read afterwards.
 pub fn installer_logs(sys: &mut Sys, name: &str, data: &[u8]) {

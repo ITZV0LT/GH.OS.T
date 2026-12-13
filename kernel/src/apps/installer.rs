@@ -8,6 +8,8 @@ use crate::gfx::icons::{self, Icon};
 use crate::gfx::{Canvas, Rect, blend};
 use crate::input::{Key, KeyEvent};
 use crate::install::{self, Job, Plan, Target};
+use alloc::sync::Arc;
+use spin::Mutex;
 use crate::settings::{self, Kind};
 use crate::storage::volumes;
 use crate::ui::theme::Theme;
@@ -49,6 +51,16 @@ struct DiskOption {
     erase: bool,
 }
 
+/// What the installation task reports back.
+#[derive(Default)]
+struct Progress {
+    /// The step running now (STEPS.len() when finished).
+    step: usize,
+    log: Vec<String>,
+    done: bool,
+    error: Option<String>,
+}
+
 pub struct Installer {
     page: usize,
     focus: usize,
@@ -67,7 +79,10 @@ pub struct Installer {
     /// 0 = confirm erase, 1 = make default
     checks: [bool; 2],
     error: Option<String>,
-    job: Option<Job>,
+    /// The installation running as a background task (crate::task): its progress.
+    job: Option<Arc<Mutex<Progress>>>,
+    /// The step whose start was last written to the stick's log.
+    logged_step: usize,
     finished: bool,
     failed: Option<String>,
 }
@@ -91,13 +106,22 @@ impl Installer {
             checks: [false, true],
             error: None,
             job: None,
+            logged_step: usize::MAX,
             finished: false,
             failed: None,
         }
     }
 
     fn scan_disks(&mut self) {
-        let boot_disks: Vec<u32> = volumes::volumes().iter().filter(|v| v.is_boot).map(|v| v.disk_id).collect();
+        // never offer the drive GH.OS.T is running from: an installed system (boot id), the
+        // partition the firmware started us from, or the installation stick
+        let boot_part = crate::bootmedia::boot_partition();
+        let mut boot_disks: Vec<u32> = volumes::volumes()
+            .iter()
+            .filter(|v| v.is_boot || boot_part.is_some_and(|(start, len)| v.part.start_lba == start && v.part.sectors == len))
+            .map(|v| v.disk_id)
+            .collect();
+        boot_disks.extend(crate::hwreport::installer_stick_disk());
         let mut opts = Vec::new();
         for (d, vols) in volumes::disks() {
             if boot_disks.contains(&d.id) || d.bytes < install::MIN_BYTES {
@@ -203,7 +227,34 @@ impl Installer {
             wifi_conf: sys.vfs.read_string("/system/config/wifi.conf").ok(),
         };
         crate::klog!("install: starting on disk{}", opt.disk_id);
-        self.job = Some(Job::new(plan));
+        // the steps write gigabytes' worth of disk structures: a background task, so the
+        // desktop (and this page's progress) keeps going
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let shared = progress.clone();
+        crate::task::spawn("installer", move || {
+            let mut job = Job::new(plan);
+            loop {
+                let r = job.run_step();
+                let mut p = shared.lock();
+                p.step = job.step();
+                p.log = job.log.clone();
+                match r {
+                    Err(e) => {
+                        p.error = Some(e);
+                        break;
+                    }
+                    Ok(()) if job.done() => {
+                        p.done = true;
+                        break;
+                    }
+                    Ok(()) => {}
+                }
+                drop(p);
+                crate::task::yield_now();
+            }
+        });
+        self.logged_step = usize::MAX;
+        self.job = Some(progress);
     }
 
     fn act(&mut self, i: usize, delta: i32) {
@@ -331,26 +382,32 @@ impl App for Installer {
     }
 
     fn tick(&mut self, sys: &mut Sys) -> bool {
-        let Some(job) = &mut self.job else { return false };
+        let Some(job) = &self.job else { return false };
         if self.finished || self.failed.is_some() {
             return false;
         }
-        if job.step() == install::BOOT_MENU_STEP {
-            // the log on the stick, up to here, in case the firmware takes the machine down
-            crate::klog!("install: asking the firmware to add GH.OS.T to its boot menu");
+        let (step, done, error) = {
+            let p = job.lock();
+            (p.step, p.done, p.error.clone())
+        };
+        if step != self.logged_step && !done && error.is_none() {
+            // the log on the stick before each step, so a step that takes the machine down
+            // (the firmware's boot menu entry) is still on record
+            self.logged_step = step;
+            if step == install::BOOT_MENU_STEP {
+                crate::klog!("install: asking the firmware to add GH.OS.T to its boot menu");
+            }
             crate::hwreport::installer_logs(sys, "boot-log.txt", crate::syslog::text().as_bytes());
         }
-        match job.run_step() {
-            Ok(()) if job.done() => {
-                self.finished = true;
-                volumes::mark_dirty();
-                sys.notify("GH.OS.T is installed", "Remove the installation media and restart.", Level::Success);
-            }
-            Ok(()) => {}
-            Err(e) => {
-                crate::klog!("install: failed: {e}");
-                self.failed = Some(e);
-            }
+        if done {
+            self.finished = true;
+            volumes::mark_dirty();
+            sys.notify("GH.OS.T is installed", "Remove the installation media and restart.", Level::Success);
+            crate::hwreport::installer_logs(sys, "boot-log.txt", crate::syslog::text().as_bytes());
+        } else if let Some(e) = error {
+            crate::klog!("install: failed: {e}");
+            self.failed = Some(e);
+            crate::hwreport::installer_logs(sys, "boot-log.txt", crate::syslog::text().as_bytes());
         }
         true
     }
@@ -552,7 +609,7 @@ impl App for Installer {
                 }
             }
             _ => {
-                let job_step = self.job.as_ref().map(|j| j.step()).unwrap_or(0);
+                let job_step = self.job.as_ref().map(|j| j.lock().step).unwrap_or(0);
                 for (i, s) in install::STEPS.iter().enumerate() {
                     let (c, mark) = if i < job_step {
                         (th.ok, "done")
@@ -578,7 +635,7 @@ impl App for Installer {
                 } else if self.finished {
                     font::draw_fit(cv, x, y, "GH.OS.T is installed. Remove the installation media, then restart.", th.ok, Style::Bold, w);
                     if let Some(j) = &self.job {
-                        for (k, l) in j.log.iter().enumerate() {
+                        for (k, l) in j.lock().log.iter().enumerate() {
                             font::draw_fit(cv, x, y + 28 + k as i32 * 22, l, th.warn, Style::Body, w);
                         }
                     }

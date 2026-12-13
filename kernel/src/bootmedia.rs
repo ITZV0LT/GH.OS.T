@@ -33,6 +33,29 @@ pub struct Probe {
 }
 
 static PAYLOAD: spin::Once<Vec<u8>> = spin::Once::new();
+/// The partition GH.OS.T was started from: (first block, blocks), from UEFI's device path.
+static BOOT_PART: spin::Once<(u64, u64)> = spin::Once::new();
+
+/// Where the boot partition starts and how many blocks it has (None if the firmware didn't say).
+/// The installer uses it to keep the drive it runs from off its list of targets.
+pub fn boot_partition() -> Option<(u64, u64)> {
+    BOOT_PART.get().copied()
+}
+
+/// Read the boot partition's place on its disk from the loaded image's device path.
+fn find_boot_partition() -> Option<(u64, u64)> {
+    use uefi::proto::device_path::DevicePath;
+    use uefi::proto::device_path::media::HardDrive;
+    use uefi::proto::loaded_image::LoadedImage;
+    let dev = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()).ok()?.device()?;
+    let dp = boot::open_protocol_exclusive::<DevicePath>(dev).ok()?;
+    for node in dp.node_iter() {
+        if let Ok(hd) = <&HardDrive>::try_from(node) {
+            return Some((hd.partition_start(), hd.partition_size()));
+        }
+    }
+    None
+}
 static PRESETS: spin::Once<Vec<(&'static str, Vec<u8>)>> = spin::Once::new();
 static MODE: spin::Once<(Media, Mode)> = spin::Once::new();
 
@@ -75,6 +98,10 @@ pub fn set_mode(media: Media, mode: Mode) {
 /// Look at the boot volume through the firmware's filesystem driver.
 pub fn probe() -> Probe {
     let mut p = Probe { media: Media::Portable, boot_id: None, install_cfg: None };
+    if let Some(part) = find_boot_partition() {
+        crate::klog!("boot media: partition at block {} ({} blocks)", part.0, part.1);
+        BOOT_PART.call_once(|| part);
+    }
     let sfs = match boot::get_image_file_system(boot::image_handle()) {
         Ok(s) => s,
         Err(e) => {
