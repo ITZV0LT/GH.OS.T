@@ -41,6 +41,7 @@ mod smbios;
 mod setup;
 mod storage;
 mod syslog;
+mod task;
 mod time;
 mod timesync;
 mod tz;
@@ -342,10 +343,11 @@ fn main() -> Status {
         for ev in events.drain(..) {
             desktop.input(ev);
         }
-        // the pointer goes on screen now; Wi-Fi, networking and redraws come after
+        // the pointer goes on screen now; Wi-Fi, networking, background work and redraws after
         desktop.present_pointer();
         wifi::poll();
         net::poll();
+        let tasks = task::run();
         let t2 = arch::rdtsc();
         desktop.tick();
         let t3 = arch::rdtsc();
@@ -383,7 +385,7 @@ fn main() -> Status {
         }
         last = arch::rdtsc();
         let interactive = arch::rdtsc().saturating_sub(last_input_tsc) < active_window;
-        if !busy && !interactive && settings::on("cpu_idle") {
+        if !busy && !interactive && !tasks && settings::on("cpu_idle") {
             // Nothing happened: sleep until the next timer tick (1 ms) instead of spinning.
             interrupts::idle();
         }

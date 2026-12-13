@@ -145,16 +145,16 @@ pub struct Stream {
 
 impl Transport for Stream {
     fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String> {
-        CLIENT.lock().as_mut().ok_or("Tor stopped")?.0.read(self.id, buf)
+        crate::task::lock(&CLIENT).as_mut().ok_or("Tor stopped")?.0.read(self.id, buf)
     }
     fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
-        CLIENT.lock().as_mut().ok_or("Tor stopped")?.0.write(self.id, data)
+        crate::task::lock(&CLIENT).as_mut().ok_or("Tor stopped")?.0.write(self.id, data)
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        if let Some(c) = CLIENT.lock().as_mut() {
+        if let Some(c) = crate::task::lock(&CLIENT).as_mut() {
             c.0.close(self.id);
         }
     }
@@ -166,7 +166,7 @@ pub fn connect(host: &str, port: u16) -> Result<Stream, String> {
     if !crate::net::wait_online(8000) {
         return Err("no network connection".into());
     }
-    let mut g = CLIENT.lock();
+    let mut g = crate::task::lock(&CLIENT);
     let c = &mut g.get_or_insert_with(|| Shared(Client::new())).0;
     let id = c.open(&mut KernelNet, host, port).map_err(|e| alloc::format!("Tor: {e}"))?;
     Ok(Stream { id })
@@ -174,7 +174,7 @@ pub fn connect(host: &str, port: u16) -> Result<Stream, String> {
 
 /// Use a fresh circuit for the next connection ("new identity").
 pub fn new_identity() {
-    if let Some(c) = CLIENT.lock().as_mut() {
+    if let Some(c) = crate::task::lock(&CLIENT).as_mut() {
         c.0.new_identity();
     }
 }

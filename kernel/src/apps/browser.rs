@@ -16,7 +16,9 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use spin::Mutex;
 
 const T_BACK: u32 = 1;
 const T_FWD: u32 = 2;
@@ -36,6 +38,30 @@ enum Pending {
     Go { url: String, post: Option<(String, Vec<u8>)>, push: bool },
 }
 
+/// What a background load ends with.
+enum Outcome {
+    Page { doc: Box<Document>, final_url: String },
+    /// Not a page: a file to save.
+    Download { name: String, body: Vec<u8> },
+}
+
+/// Shared between a tab and the task loading its page.
+#[derive(Default)]
+struct LoadSlot {
+    status: String,
+    outcome: Option<Outcome>,
+}
+
+/// A page load running as a background task (crate::task), so the desktop never waits on
+/// the network.
+struct Loading {
+    /// None for built-in pages (made at once, no task).
+    task: Option<crate::task::Handle>,
+    slot: Arc<Mutex<LoadSlot>>,
+    push: bool,
+    prev: Option<String>,
+}
+
 struct Tab {
     doc: Option<Box<Document>>,
     title: String,
@@ -44,6 +70,7 @@ struct Tab {
     fwd: Vec<String>,
     scroll: i32,
     pending: Option<Pending>,
+    loading: Option<Loading>,
     status: String,
     focus_field: Option<usize>,
     /// Edited values of form fields (by field index).
@@ -53,6 +80,11 @@ struct Tab {
 }
 
 impl Tab {
+    /// Loading or about to load.
+    fn busy(&self) -> bool {
+        self.pending.is_some() || self.loading.is_some()
+    }
+
     fn new(url: &str) -> Tab {
         Tab {
             doc: None,
@@ -62,6 +94,7 @@ impl Tab {
             fwd: Vec::new(),
             scroll: 0,
             pending: Some(Pending::Go { url: url.into(), post: None, push: false }),
+            loading: None,
             status: String::new(),
             focus_field: None,
             values: BTreeMap::new(),
@@ -123,89 +156,107 @@ impl Browser {
         self.loading_shown = false;
     }
 
-    /// Do the actual load (called from tick so the "Loading" state is drawn first).
-    fn load(&mut self, sys: &mut Sys) {
-        let Some(Pending::Go { url, post, push }) = self.tabs[self.cur].pending.take() else { return };
+    /// Start tab `i`'s pending navigation: in-page jumps and built-in pages right away, web
+    /// pages as a background task (see [`fetch_page`]).
+    fn start_load(&mut self, i: usize) {
+        let Some(Pending::Go { url, post, push }) = self.tabs[i].pending.take() else { return };
+        // a load still running in this tab is replaced
+        if let Some(t) = self.tabs[i].loading.take().and_then(|l| l.task) {
+            t.cancel();
+        }
         // in-page anchors
-        if let (Some(doc), Some((base, frag))) = (&self.tabs[self.cur].doc, url.split_once('#')) {
+        if let (Some(doc), Some((base, frag))) = (&self.tabs[i].doc, url.split_once('#')) {
             if post.is_none() && doc.url.split('#').next() == Some(base) {
                 let y = doc.page.anchors.iter().find(|(id, _)| id == frag).map(|a| a.1).unwrap_or(0);
-                self.tabs[self.cur].scroll = y;
+                self.tabs[i].scroll = y;
                 return;
             }
         }
         if url.starts_with("javascript:") || url.starts_with("mailto:") {
-            self.tabs[self.cur].status = "This browser doesn't run JavaScript or open mail links.".into();
+            self.tabs[i].status = "This browser doesn't run JavaScript or open mail links.".into();
             return;
         }
         let route = self.route();
         let width = self.width;
-        let referer = self.tabs[self.cur].doc.as_ref().map(|d| d.url.clone());
-        let prev = self.tabs[self.cur].doc.as_ref().map(|d| d.url.clone());
-        let mut final_url = url.clone();
-        let mut set_status = |_: &str| {};
-        let doc = if url == web::HOME || url == "about:blank" || url.starts_with("about:") {
+        let referer = self.tabs[i].doc.as_ref().map(|d| d.url.clone());
+        let prev = referer.clone();
+        let slot = Arc::new(Mutex::new(LoadSlot::default()));
+        if url == web::HOME || url.starts_with("about:") {
+            // built-in pages: nothing to wait for
             let src = if url == "about:blank" { String::new() } else { web::home_page(self.tor) };
-            Document::build(&url, &src, route, width, &mut set_status)
-        } else {
-            let post_ref = post.as_ref().map(|(ct, b)| (ct.as_str(), b.as_slice()));
-            match web::fetch(&url, route, post_ref, referer.as_deref(), "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8", 16 << 20) {
-                Ok(f) => {
-                    final_url = f.url.clone();
-                    let ct = f.content_type.clone();
-                    if ct.contains("html") || ct.is_empty() && f.body.starts_with(b"<") {
-                        let text = web::to_text(&f.body);
-                        Document::build(&f.url, &text, route, width, &mut set_status)
-                    } else if ct.starts_with("text/") || ct.contains("json") || ct.contains("xml") {
-                        let text = web::to_text(&f.body).replace('&', "&amp;").replace('<', "&lt;");
-                        Document::build(&f.url, &format!("<html><head><title>{}</title></head><body><pre>{}</pre></body></html>", web::host_of(&f.url), text), route, width, &mut set_status)
-                    } else if ct.starts_with("image/") && crate::formats::image::can_decode(&f.body) {
-                        let src = format!("<html><head><title>Image</title></head><body style='background:#222;text-align:center'><img src='{}'></body></html>", f.url);
-                        Document::build(&f.url, &src, route, width, &mut set_status)
-                    } else {
-                        // anything else is a download
-                        let name = f.url.split(['?', '#']).next().unwrap_or("").rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("download").to_string();
-                        let path = format!("/home/ghost/Downloads/{name}");
-                        let msg = match sys.vfs.write(&path, &f.body) {
-                            Ok(()) => {
-                                sys.notify("Download complete", &format!("{name} ({}) saved to Downloads", crate::fs::human_size(f.body.len() as u64)), Level::Success);
-                                format!("Downloaded {name}")
-                            }
-                            Err(e) => format!("Couldn't save {name}: {}", e.msg()),
-                        };
-                        self.tabs[self.cur].status = msg;
-                        self.addr = prev.unwrap_or_default();
-                        return;
+            let doc = Document::build(&url, &src, route, width, &mut |_| {});
+            slot.lock().outcome = Some(Outcome::Page { doc: Box::new(doc), final_url: url });
+            self.tabs[i].loading = Some(Loading { task: None, slot, push, prev });
+            return;
+        }
+        let shared = slot.clone();
+        let tor = self.tor;
+        let task = crate::task::spawn(&format!("browser: {}", web::host_of(&url)), move || {
+            let mut status = |m: &str| shared.lock().status = m.into();
+            let outcome = fetch_page(&url, route, tor, post, referer, width, &mut status);
+            shared.lock().outcome = Some(outcome);
+        });
+        self.tabs[i].loading = Some(Loading { task: Some(task), slot, push, prev });
+    }
+
+    /// Put finished loads on screen (any tab). True if something changed.
+    fn finish_loads(&mut self, sys: &mut Sys) -> bool {
+        let mut changed = false;
+        for i in 0..self.tabs.len() {
+            let Some(l) = &self.tabs[i].loading else { continue };
+            let Some(outcome) = l.slot.lock().outcome.take() else {
+                // still loading: the status line follows it
+                let st = l.slot.lock().status.clone();
+                if st != self.tabs[i].status {
+                    self.tabs[i].status = st;
+                    changed = true;
+                }
+                continue;
+            };
+            let l = self.tabs[i].loading.take().unwrap();
+            changed = true;
+            match outcome {
+                Outcome::Download { name, body } => {
+                    let path = format!("/home/ghost/Downloads/{name}");
+                    let msg = match sys.vfs.write(&path, &body) {
+                        Ok(()) => {
+                            sys.notify("Download complete", &format!("{name} ({}) saved to Downloads", crate::fs::human_size(body.len() as u64)), Level::Success);
+                            format!("Downloaded {name}")
+                        }
+                        Err(e) => format!("Couldn't save {name}: {}", e.msg()),
+                    };
+                    self.tabs[i].status = msg;
+                    if i == self.cur && !self.addr_focus {
+                        self.addr = l.prev.clone().unwrap_or_default();
                     }
                 }
-                Err(e) => {
-                    let why = if self.tor && e.contains("Tor") { format!("{e}. You can turn Tor off with the onion button to browse directly.") } else { e };
-                    Document::build(&url, &web::error_page(&url, &why), Route::Direct, width, &mut set_status)
+                Outcome::Page { doc, final_url } => {
+                    let t = &mut self.tabs[i];
+                    if l.push {
+                        if let Some(p) = l.prev {
+                            t.back.push(p);
+                            t.fwd.clear();
+                        }
+                    }
+                    t.title = doc.title.clone();
+                    t.url = final_url.clone();
+                    t.scroll = 0;
+                    if let Some(frag) = final_url.split_once('#').map(|f| f.1) {
+                        t.scroll = doc.page.anchors.iter().find(|(id, _)| id == frag).map(|a| a.1).unwrap_or(0);
+                    }
+                    t.focus_field = None;
+                    t.values.clear();
+                    t.checks.clear();
+                    t.scaled.clear();
+                    t.status.clear();
+                    t.doc = Some(doc);
+                    if i == self.cur && !self.addr_focus {
+                        self.addr = final_url;
+                    }
                 }
             }
-        };
-        let t = &mut self.tabs[self.cur];
-        if push {
-            if let Some(p) = prev {
-                t.back.push(p);
-                t.fwd.clear();
-            }
         }
-        t.title = doc.title.clone();
-        t.url = final_url.clone();
-        t.scroll = 0;
-        if let Some(frag) = final_url.split_once('#').map(|f| f.1) {
-            t.scroll = doc.page.anchors.iter().find(|(id, _)| id == frag).map(|a| a.1).unwrap_or(0);
-        }
-        t.focus_field = None;
-        t.values.clear();
-        t.checks.clear();
-        t.scaled.clear();
-        t.status.clear();
-        t.doc = Some(Box::new(doc));
-        if !self.addr_focus {
-            self.addr = final_url;
-        }
+        changed
     }
 
     fn field_value(&self, i: usize) -> String {
@@ -287,6 +338,9 @@ impl Browser {
     }
 
     fn close_tab(&mut self, i: usize) -> bool {
+        if let Some(t) = self.tabs[i].loading.take().and_then(|l| l.task) {
+            t.cancel();
+        }
         if self.tabs.len() == 1 {
             self.tabs[0] = Tab::new(web::HOME);
             self.cur = 0;
@@ -471,6 +525,37 @@ fn icon_button(cv: &mut Canvas, th: &Theme, hits: &mut Hits, r: Rect, tag: u32, 
     }
 }
 
+/// Load a web page (runs as a background task): fetch it, then parse it and lay it out with
+/// its stylesheets and pictures. What isn't a page becomes a download; errors an error page.
+fn fetch_page(url: &str, route: Route, tor: bool, post: Option<(String, Vec<u8>)>, referer: Option<String>, width: i32, status: &mut dyn FnMut(&str)) -> Outcome {
+    status(&format!("Loading {}", web::host_of(url)));
+    let post_ref = post.as_ref().map(|(ct, b)| (ct.as_str(), b.as_slice()));
+    match web::fetch(url, route, post_ref, referer.as_deref(), "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8", 16 << 20) {
+        Ok(f) => {
+            let ct = f.content_type.clone();
+            let doc = if ct.contains("html") || ct.is_empty() && f.body.starts_with(b"<") {
+                let text = web::to_text(&f.body);
+                Document::build(&f.url, &text, route, width, status)
+            } else if ct.starts_with("text/") || ct.contains("json") || ct.contains("xml") {
+                let text = web::to_text(&f.body).replace('&', "&amp;").replace('<', "&lt;");
+                Document::build(&f.url, &format!("<html><head><title>{}</title></head><body><pre>{}</pre></body></html>", web::host_of(&f.url), text), route, width, status)
+            } else if ct.starts_with("image/") && crate::formats::image::can_decode(&f.body) {
+                let src = format!("<html><head><title>Image</title></head><body style='background:#222;text-align:center'><img src='{}'></body></html>", f.url);
+                Document::build(&f.url, &src, route, width, status)
+            } else {
+                let name = f.url.split(['?', '#']).next().unwrap_or("").rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("download").to_string();
+                return Outcome::Download { name, body: f.body };
+            };
+            Outcome::Page { doc: Box::new(doc), final_url: f.url }
+        }
+        Err(e) => {
+            let why = if tor && e.contains("Tor") { format!("{e}. You can turn Tor off with the Tor switch to browse directly.") } else { e };
+            let doc = Document::build(url, &web::error_page(url, &why), Route::Direct, width, status);
+            Outcome::Page { doc: Box::new(doc), final_url: url.to_string() }
+        }
+    }
+}
+
 impl App for Browser {
     fn id(&self) -> AppId {
         AppId::Browser
@@ -498,20 +583,16 @@ impl App for Browser {
                 }
             }
         }
-        if changed && self.tabs[self.cur].pending.is_none() {
-            return true;
-        }
-        if self.tabs[self.cur].pending.is_some() {
-            if !self.loading_shown {
-                // let one frame with "Loading" reach the screen first
-                self.loading_shown = true;
-                return true;
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].pending.is_some() {
+                self.start_load(i);
+                changed = true;
             }
-            self.load(sys);
-            self.loading_shown = false;
-            return true;
         }
-        false
+        if self.finish_loads(sys) {
+            changed = true;
+        }
+        changed
     }
 
     fn draw(&mut self, cv: &mut Canvas, r: Rect, th: &Theme, _sys: &mut Sys) {
@@ -533,7 +614,7 @@ impl App for Browser {
             } else if self.hover == Some(T_TAB + i as u32) {
                 cv.round_rect(tr, 8, th.hover, 255);
             }
-            let icon = if t.pending.is_some() { Icon::Restart } else if t.doc.as_ref().is_some_and(|d| d.via_tor) { Icon::Onion } else { Icon::Globe };
+            let icon = if t.busy() { Icon::Restart } else if t.doc.as_ref().is_some_and(|d| d.via_tor) { Icon::Onion } else { Icon::Globe };
             icons::draw(cv, icon, Rect::new(tr.x + 10, tr.y + 8, 15, 15), if active { th.accent } else { th.dim });
             font::draw_fit(cv, tr.x + 32, tr.y + 7, &t.title, if active { th.text } else { th.dim }, Style::Small, tr.w - 62);
             let xb = Rect::new(tr.right() - 26, tr.y + 4, 22, 22);
@@ -593,8 +674,15 @@ impl App for Browser {
         self.draw_page(cv, Rect::new(view.x, view.y, view.w + SCROLLBAR, view.h));
         // status bubble
         let t = &self.tabs[self.cur];
-        let status = if t.pending.is_some() {
-            if t.status.is_empty() { "Loading...".to_string() } else { format!("{}{}", t.status, if self.tor { " through Tor..." } else { "..." }) }
+        let status = if t.busy() {
+            let tor = if self.tor { crate::tor::status() } else { String::new() };
+            if !t.status.is_empty() {
+                format!("{}{}", t.status, if self.tor { " through Tor..." } else { "..." })
+            } else if !tor.is_empty() {
+                format!("Tor: {tor}")
+            } else {
+                "Loading...".to_string()
+            }
         } else if let Some(l) = &self.hover_link {
             l.clone()
         } else {

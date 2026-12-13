@@ -315,6 +315,8 @@ impl Document {
     /// Parse HTML and fetch its stylesheets and images. `status` is told what's happening.
     pub fn build(url: &str, html_src: &str, route: Route, width: i32, status: &mut dyn FnMut(&str)) -> Document {
         let dom = html::parse(html_src);
+        // in a background load, let the desktop run between the heavy steps
+        crate::task::maybe_yield();
         let base = dom.find("base").and_then(|b| dom.attr(b, "href")).map(|h| resolve(url, h)).unwrap_or_else(|| url.to_string());
         let title = dom.find("title").map(|t| dom.text(t).split_whitespace().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty()).unwrap_or_else(|| host_of(url));
         let mut sheets = alloc::vec![css::Sheet::parse(css::UA, width, 0)];
@@ -341,13 +343,16 @@ impl Document {
             if let Some(src) = src {
                 sheets.push(css::Sheet::parse(&src, width, order));
                 order += 100_000;
+                crate::task::maybe_yield();
             }
         }
         let styles = css::compute(&dom, &sheets, width);
+        crate::task::maybe_yield();
         let background = layout::page_background(&dom, &styles).unwrap_or(0xFFFFFF);
         let mut doc = Document { url: url.into(), title, dom, sheets, styles, images: Vec::new(), page: layout::Page { items: Vec::new(), height: 0, width, links: Vec::new(), fields: Vec::new(), anchors: Vec::new() }, background, width, secure: url.starts_with("https://") || url.starts_with("about:"), via_tor: route == Route::Tor };
         // first layout discovers the images; load them, then lay out again with real sizes
         doc.page = layout::layout(&doc.dom, &doc.styles, &mut doc.images, width);
+        crate::task::maybe_yield();
         let mut loaded = 0;
         for i in 0..doc.images.len() {
             if loaded >= 40 {
@@ -373,6 +378,7 @@ impl Document {
                     }
                 }
             }
+            crate::task::maybe_yield();
         }
         if loaded > 0 {
             doc.page = layout::layout(&doc.dom, &doc.styles, &mut doc.images, width);

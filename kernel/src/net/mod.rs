@@ -306,10 +306,16 @@ pub(crate) fn wait_on<T>(which: Option<&str>, timeout_ms: u64, mut f: impl FnMut
                 return Some(v);
             }
         }
-        if crate::time::uptime_ms() >= end {
+        // a cancelled background task gives up (as a timeout)
+        if crate::time::uptime_ms() >= end || crate::task::cancelled() {
             return None;
         }
-        core::hint::spin_loop();
+        if crate::task::in_task() {
+            // let the desktop run while this waits
+            crate::task::yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
     }
 }
 
