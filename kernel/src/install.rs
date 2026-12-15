@@ -5,7 +5,13 @@
 //!   ESP  "GHOST-EFI"  512 MiB FAT32   \EFI\GHOST\ghost.efi, \EFI\BOOT\BOOTX64.EFI*, \GHOST\boot.id, \GHOST\install.cfg
 //!   DATA "GHOSTDATA"  rest   FAT32   \GHOST\home (your files), \GHOST\config (settings, account, drivers)
 //! (* only on whole-disk installs, so another system's ESP is never touched.)
+//!
+//! A folder installation keeps a drive as it is: GH.OS.T's boot file and \GHOST\install.cfg go
+//! onto the PC's existing EFI system partition (next to Windows Boot Manager), and \GHOST\home
+//! and \GHOST\config into a folder on a partition the user picks (any filesystem GH.OS.T can
+//! write: FAT, exFAT, NTFS, ext4, HFS+). Nothing is repartitioned or formatted.
 
+use crate::fs::diskfs::{Driver, Fs};
 use crate::fs::fat::{self, FatFs};
 use crate::storage::{self, Disk, PartIo};
 use alloc::format;
@@ -335,6 +341,8 @@ pub fn verify(conf: &str, password: &str) -> bool {
 pub enum Target {
     WholeDisk,
     FreeSpace,
+    /// Into \GHOST on an existing partition (Plan::volume), booting from Plan::esp_volume.
+    Folder,
 }
 
 #[derive(Clone)]
@@ -349,6 +357,10 @@ pub struct Plan {
     /// account.conf to install as is (an account that came with custom media).
     pub account_conf: Option<String>,
     pub wifi_conf: Option<String>,
+    /// Folder installation: the partition to install into, and the EFI system partition the
+    /// boot file goes onto (volume ids).
+    pub volume: Option<String>,
+    pub esp_volume: Option<String>,
 }
 
 pub struct Job {
@@ -371,6 +383,32 @@ pub const STEPS: &[&str] = &[
 ];
 /// The step that calls the firmware (STEPS above).
 pub const BOOT_MENU_STEP: usize = 6;
+
+/// The steps of a folder installation.
+pub const STEPS_FOLDER: &[&str] = &[
+    "Checking the drives",
+    "Copying GH.OS.T to the EFI system partition",
+    "Writing your settings and account",
+    "Adding GH.OS.T to the boot menu",
+    "Finishing",
+];
+const FOLDER_BOOT_MENU_STEP: usize = 3;
+
+/// The steps an installation of this kind goes through.
+pub fn steps(t: &Target) -> &'static [&'static str] {
+    match t {
+        Target::Folder => STEPS_FOLDER,
+        _ => STEPS,
+    }
+}
+
+/// The step that asks the firmware for a boot menu entry.
+pub fn boot_menu_step(t: &Target) -> usize {
+    match t {
+        Target::Folder => FOLDER_BOOT_MENU_STEP,
+        _ => BOOT_MENU_STEP,
+    }
+}
 
 fn clock() -> (u32, u32, u32, u32, u32, u32) {
     let t = crate::drivers::rtc::now(crate::tz::display_offset());
@@ -403,11 +441,14 @@ impl Job {
     }
 
     pub fn done(&self) -> bool {
-        self.step >= STEPS.len()
+        self.step >= steps(&self.plan.target).len()
     }
 
     /// Run the next step. Errors abort the installation.
     pub fn run_step(&mut self) -> Result<(), String> {
+        if let Target::Folder = self.plan.target {
+            return self.run_folder_step();
+        }
         let started = crate::time::uptime_ms();
         let disk = storage::disk(self.plan.disk_id).ok_or("the target disk disappeared")?;
         let g = geometry(&disk);
@@ -498,6 +539,111 @@ impl Job {
         Ok(())
     }
 
+    /// One step of a folder installation (see the module notes).
+    fn run_folder_step(&mut self) -> Result<(), String> {
+        use crate::storage::volumes::{self, Volume};
+        let started = crate::time::uptime_ms();
+        let find = |id: &Option<String>, what: &str| -> Result<Volume, String> {
+            let id = id.as_ref().ok_or_else(|| format!("no {what} chosen"))?;
+            volumes::volumes().into_iter().find(|v| &v.id == id).ok_or_else(|| format!("the {what} disappeared"))
+        };
+        let io = |v: &Volume| -> Result<PartIo, String> {
+            let disk = storage::disk(v.disk_id).ok_or("a disk disappeared")?;
+            let ss = v.part.sector_size as u64;
+            Ok(PartIo { disk, start: v.part.start_lba * ss, len: v.part.sectors * ss })
+        };
+        let target = find(&self.plan.volume, "partition to install into")?;
+        let esp = find(&self.plan.esp_volume, "EFI system partition")?;
+        let r = match self.step {
+            0 => (|| {
+                if crate::bootmedia::payload().is_none() {
+                    return Err("the GH.OS.T system image is not available in memory".to_string());
+                }
+                let tio = io(&target)?;
+                let mut d = Driver::open(|| tio.clone(), false)?;
+                d.set_read_only(false);
+                if let Some(why) = d.write_refusal() {
+                    return Err(format!("GH.OS.T can't write to {}: {why}", target.display_name()));
+                }
+                if !d.writable() {
+                    return Err(format!("GH.OS.T can't write to {} ({})", target.display_name(), d.type_name()));
+                }
+                FatFs::open(io(&esp)?, false, clock).map_err(|e| format!("the EFI system partition can't be opened: {e}"))?;
+                if !esp.part.uuid.contains('-') {
+                    return Err("the EFI system partition isn't on a GPT disk, so GH.OS.T can't add itself to the boot menu".into());
+                }
+                self.esp = Some((esp.part.start_lba, esp.part.start_lba + esp.part.sectors - 1, guid_bytes(&esp.part.uuid), esp.part.index as u32)); // index is the 1-based GPT slot
+                Ok(())
+            })(),
+            1 => (|| {
+                let mut fs = FatFs::open(io(&esp)?, false, clock)?;
+                let bin = crate::bootmedia::payload().ok_or("system image missing")?;
+                mkdirs(&mut fs, "/EFI/GHOST")?;
+                fs.write("/EFI/GHOST/ghost.efi", bin).map_err(|e| format!("couldn't copy GH.OS.T onto the EFI system partition ({e}); it needs {} MB free", bin.len() / 1_000_000 + 1))?;
+                mkdirs(&mut fs, "/GHOST")?;
+                fs.write("/GHOST/boot.id", format!("{:016x}", rng()).as_bytes())?;
+                let cfg = format!("# GH.OS.T installation (in a folder)\nversion={}\ndata={}\nuser={}\n", env!("CARGO_PKG_VERSION"), target.part.uuid, self.plan.user);
+                fs.write("/GHOST/install.cfg", cfg.as_bytes())?;
+                Ok(())
+            })(),
+            2 => (|| {
+                let tio = io(&target)?;
+                let mut d = Driver::open(|| tio.clone(), false)?;
+                d.set_read_only(false);
+                self.write_home(d.fs())
+            })(),
+            FOLDER_BOOT_MENU_STEP => {
+                let (first, last, uuid, slot) = self.esp.ok_or("no system partition")?;
+                if let Err(e) = add_boot_entry(slot, first, last - first + 1, &uuid, self.plan.make_default) {
+                    self.log.push(format!("Boot menu entry not created: {e}"));
+                }
+                Ok(())
+            }
+            _ => (|| {
+                for v in [&target, &esp] {
+                    storage::disk(v.disk_id).ok_or("a disk disappeared")?.lock().flush()?;
+                }
+                Ok(())
+            })(),
+        };
+        crate::klog!("install: step {} ({}) -> {} in {} ms", self.step, STEPS_FOLDER[self.step.min(STEPS_FOLDER.len() - 1)], if r.is_ok() { "ok" } else { "FAILED" }, crate::time::uptime_ms() - started);
+        r?;
+        self.step += 1;
+        Ok(())
+    }
+
+    /// \GHOST\config (settings, drivers, account, Wi-Fi) and \GHOST\home on a filesystem.
+    fn write_home(&self, fs: &mut dyn Fs) -> Result<(), String> {
+        for d in ["/GHOST/config", "/GHOST/home/Desktop", "/GHOST/home/Documents", "/GHOST/home/Downloads", "/GHOST/home/Pictures", "/GHOST/home/Music"] {
+            let mut cur = String::new();
+            for p in d.split('/').filter(|s| !s.is_empty()) {
+                cur.push('/');
+                cur.push_str(p);
+                if fs.stat(&cur).is_err() {
+                    fs.mkdir(&cur)?;
+                }
+            }
+        }
+        fs.write("/GHOST/config/settings.conf", self.plan.settings_conf.as_bytes())?;
+        fs.write("/GHOST/config/drivers.conf", self.plan.drivers_conf.as_bytes())?;
+        let account = self.plan.account_conf.clone().unwrap_or_else(|| account_conf(&self.plan.user, &self.plan.password));
+        fs.write("/GHOST/config/account.conf", account.as_bytes())?;
+        if let Some(w) = &self.plan.wifi_conf {
+            fs.write("/GHOST/config/wifi.conf", w.as_bytes())?;
+        }
+        for (path, data) in crate::setup::installed_home() {
+            let full = format!("/GHOST/home/{path}");
+            // a folder installation over an earlier one keeps the user's own files
+            if fs.stat(&full).is_err() {
+                fs.write(&full, &data)?;
+            }
+        }
+        if fs.stat("/GHOST/home/.ghost-seeded").is_err() {
+            fs.write("/GHOST/home/.ghost-seeded", b"installed\n")?;
+        }
+        Ok(())
+    }
+
     fn partition(&mut self, disk: &Disk, g: &Geometry) -> Result<(), String> {
         let esp_sectors = ESP_MIB * 1024 * 1024 / g.ss;
         let esp_uuid = random_guid();
@@ -517,6 +663,7 @@ impl Job {
                 self.esp = Some((esp.0, esp.1, esp_uuid, 1));
                 self.data = Some((data_first, data_last, data_uuid));
             }
+            Target::Folder => return Err("a folder installation doesn't make partitions".into()),
             Target::FreeSpace => {
                 let (first, last, bytes) = free_space(self.plan.disk_id).ok_or("no free space on this disk")?;
                 if bytes < MIN_BYTES {

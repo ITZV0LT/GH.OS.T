@@ -170,7 +170,11 @@ pub fn mount_persistence(vfs: &mut Vfs) -> bool {
     };
     let ok = volumes::mount_subdir(vfs, &store, "/GHOST/home", "/home/ghost").is_ok()
         && volumes::mount_subdir(vfs, &store, "/GHOST/config", "/system/config").is_ok();
-    crate::klog!("persistence: {}", if ok { "home and settings on the boot volume" } else { "failed" });
+    match (ok, &data) {
+        (false, _) => crate::klog!("persistence: failed"),
+        (true, Some(d)) => crate::klog!("persistence: home and settings in \\GHOST on {} ({})", d.display_name(), d.fs_type.unwrap_or("?")),
+        (true, None) => crate::klog!("persistence: home and settings on the boot volume"),
+    }
     ok
 }
 

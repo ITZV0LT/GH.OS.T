@@ -340,6 +340,7 @@ pub fn disk(id: u32) -> Option<Disk> {
 }
 
 /// Byte access to a region (partition) of a disk.
+#[derive(Clone)]
 pub struct PartIo {
     pub disk: Disk,
     pub start: u64,

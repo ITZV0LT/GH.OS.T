@@ -203,7 +203,8 @@ fn parse_gpt(src: &mut Src, h: &[u8]) -> Option<Vec<Partition>> {
             .collect();
         let (type_name, system) = gpt_type(&guid(&e[..16]));
         out.push(Partition {
-            index: out.len() + 1,
+            // the entry's slot, as firmware boot paths and Linux (sdaN) number it, gaps included
+            index: i + 1,
             start_lba: first,
             sectors: last.saturating_sub(first) + 1,
             sector_size: ss as u32,

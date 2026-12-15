@@ -32,6 +32,36 @@ const T_BACK: u32 = 1;
 const T_NEXT: u32 = 2;
 const T_FIELD: u32 = 100;
 const T_PART: u32 = 1000;
+// date and time page
+const T_CAL_PREV: u32 = 5000;
+const T_CAL_NEXT: u32 = 5001;
+const T_HOUR_UP: u32 = 5002;
+const T_HOUR_DOWN: u32 = 5003;
+const T_MIN_UP: u32 = 5004;
+const T_MIN_DOWN: u32 = 5005;
+const T_AMPM: u32 = 5006;
+const T_WIN_YES: u32 = 5007;
+const T_WIN_NO: u32 = 5008;
+const T_HOUR_BOX: u32 = 5009;
+const T_MIN_BOX: u32 = 5010;
+const T_DAY: u32 = 5100;
+
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/// Day of the week (0 = Sunday).
+fn weekday(y: i64, m: u32, d: u32) -> usize {
+    (crate::drivers::rtc::days_from_civil(y, m as i64, d as i64) + 4).rem_euclid(7) as usize
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum FieldKind {
@@ -49,6 +79,11 @@ struct DiskOption {
     title: String,
     detail: String,
     erase: bool,
+    /// Folder installation: the partition, and the EFI system partition to boot from.
+    volume: Option<String>,
+    esp: Option<String>,
+    /// Why this option can't be used right now (shown; Next refuses it).
+    blocked: Option<String>,
 }
 
 /// What the installation task reports back.
@@ -71,6 +106,15 @@ pub struct Installer {
     text: [String; 4],
     /// The date and time field was typed in (otherwise it follows the clock).
     time_edited: bool,
+    /// The month the calendar shows, and whether the user moved it away from the chosen date.
+    cal: (i64, u32),
+    cal_moved: bool,
+    /// The chosen local date and time (follows the clock until the user changes it).
+    date: (i64, u32, u32),
+    hour: u32,
+    minute: u32,
+    /// Windows was found on this PC's disks (asked once, as the hardware clock question's default).
+    windows_found: Option<bool>,
     /// account.conf that came with custom media (Settings > Create bootable media).
     preset_account: Option<String>,
     drivers_on: Vec<bool>,
@@ -83,6 +127,8 @@ pub struct Installer {
     job: Option<Arc<Mutex<Progress>>>,
     /// The step whose start was last written to the stick's log.
     logged_step: usize,
+    /// The kind of installation running (its steps).
+    job_target: Option<Target>,
     finished: bool,
     failed: Option<String>,
 }
@@ -99,6 +145,12 @@ impl Installer {
             hover: None,
             text: [preset_name.unwrap_or_else(|| String::from("ghost")), String::new(), String::new(), String::new()],
             time_edited: false,
+            cal: (2026, 1),
+            cal_moved: false,
+            date: (2026, 1, 1),
+            hour: 0,
+            minute: 0,
+            windows_found: None,
             preset_account,
             drivers_on: sys.drivers.entries.iter().map(|e| e.state != State::Disabled).collect(),
             disk_options: Vec::new(),
@@ -107,6 +159,7 @@ impl Installer {
             error: None,
             job: None,
             logged_step: usize::MAX,
+            job_target: None,
             finished: false,
             failed: None,
         }
@@ -140,6 +193,9 @@ impl Installer {
                     title: format!("Install alongside on {name}"),
                     detail: format!("Uses {} of free space. Existing partitions are not touched: {contents}", crate::fs::human_size(bytes)),
                     erase: false,
+                    volume: None,
+                    esp: None,
+                    blocked: None,
                 });
             }
             opts.push(DiskOption {
@@ -148,6 +204,40 @@ impl Installer {
                 title: format!("Erase {name}"),
                 detail: format!("Everything on this disk is deleted: {contents}"),
                 erase: !vols.is_empty(),
+                volume: None,
+                esp: None,
+                blocked: None,
+            });
+        }
+        // Folder installations: GH.OS.T into \GHOST on a partition that stays as it is, booting
+        // from the PC's EFI system partition (an internal GPT disk's, not the drive we run from).
+        let vols = volumes::volumes();
+        let esp = vols
+            .iter()
+            .filter(|v| v.part.type_name == "EFI System" && v.fs_type.is_some_and(|f| f.starts_with("FAT")) && v.part.uuid.contains('-') && !boot_disks.contains(&v.disk_id))
+            .min_by_key(|v| (v.removable, v.disk_id))
+            .cloned();
+        for v in vols.iter().filter(|v| !v.part.system && !boot_disks.contains(&v.disk_id) && v.locked.is_empty() && v.encryption().is_none()) {
+            let Some(fs) = v.fs_type else { continue };
+            if !v.can_write && v.write_refusal.is_none() {
+                continue; // a filesystem GH.OS.T only reads
+            }
+            let blocked = match (&esp, &v.write_refusal) {
+                (None, _) => Some("This PC has no EFI system partition on a GPT disk for GH.OS.T to start from.".to_string()),
+                (_, Some(why)) => Some(why.clone()),
+                _ => None,
+            };
+            let size = crate::fs::human_size(v.part.sectors * v.part.sector_size as u64);
+            let esp_on = esp.as_ref().map(|e| e.disk_model.trim().to_string()).unwrap_or_default();
+            opts.push(DiskOption {
+                disk_id: v.disk_id,
+                target: Target::Folder,
+                title: format!("Install into a folder on {} ({fs}, {size})", v.display_name()),
+                detail: blocked.clone().unwrap_or_else(|| format!("Keeps every file on it: GH.OS.T goes into \\GHOST; its start file goes on the EFI system partition of {esp_on}.")),
+                erase: false,
+                volume: Some(v.id.clone()),
+                esp: esp.as_ref().map(|e| e.id.clone()),
+                blocked,
             });
         }
         self.disk_options = opts;
@@ -163,10 +253,10 @@ impl Installer {
                 Some("Use letters, numbers, '-', '_' or '.' in the user name.".into())
             }
             P_ACCOUNT if self.text[1] != self.text[2] => Some("The passwords don't match.".into()),
-            P_REGION if self.time_edited && crate::ui::parse_datetime(&self.text[3]).is_none() => {
-                Some("Type the date and time like 2026-12-08 14:30 (24-hour clock).".into())
-            }
             P_DISK if self.disk_sel.is_none() => Some("Choose where to install GH.OS.T.".into()),
+            P_DISK if self.disk_sel.and_then(|s| self.disk_options.get(s)).is_some_and(|o| o.blocked.is_some()) => {
+                self.disk_sel.and_then(|s| self.disk_options.get(s)).and_then(|o| o.blocked.clone())
+            }
             P_SUMMARY if self.disk_sel.is_some_and(|s| self.disk_options[s].erase) && !self.checks[0] => {
                 Some("Tick the box to confirm that the disk will be erased.".into())
             }
@@ -181,6 +271,15 @@ impl Installer {
         self.error = None;
         if page == P_DISK {
             self.scan_disks();
+        }
+        if page == P_REGION && self.windows_found.is_none() {
+            // Windows keeps local time in the hardware clock; Linux and macOS keep UTC. Start
+            // from what this PC's disks say, so the time shown is right without a question.
+            let windows = volumes::volumes().iter().any(|v| v.fs_type == Some("NTFS") || v.bitlocker.is_some() || v.part.type_name.contains("Microsoft"));
+            self.windows_found = Some(windows);
+            if windows != settings::on("rtc_local") {
+                crate::tz::set_setting("rtc_local", windows as i32);
+            }
         }
     }
 
@@ -199,10 +298,16 @@ impl Installer {
 
     fn start(&mut self, sys: &mut Sys) {
         let Some(opt) = self.disk_sel.and_then(|s| self.disk_options.get(s)).cloned() else { return };
-        // Unmount anything we're about to change.
-        for v in volumes::volumes().into_iter().filter(|v| v.disk_id == opt.disk_id && v.mount.is_some()) {
-            let _ = volumes::unmount(&mut sys.vfs, &v.id);
+        // Unmount anything we're about to change (a folder installation: just its partition
+        // and the EFI system partition; other installations: the whole disk).
+        let folder = matches!(opt.target, Target::Folder);
+        for v in volumes::volumes().into_iter().filter(|v| v.mount.is_some()) {
+            let touched = if folder { Some(&v.id) == opt.volume.as_ref() || Some(&v.id) == opt.esp.as_ref() } else { v.disk_id == opt.disk_id };
+            if touched {
+                let _ = volumes::unmount(&mut sys.vfs, &v.id);
+            }
         }
+        self.job_target = Some(opt.target.clone());
         let disabled: Vec<String> = sys
             .drivers
             .entries
@@ -225,6 +330,8 @@ impl Installer {
                 a.lines().map(|l| if l.starts_with("name=") { format!("name={name}") } else { l.to_string() }).collect::<Vec<_>>().join("\n") + "\n"
             }),
             wifi_conf: sys.vfs.read_string("/system/config/wifi.conf").ok(),
+            volume: opt.volume.clone(),
+            esp_volume: opt.esp.clone(),
         };
         crate::klog!("install: starting on disk{}", opt.disk_id);
         // the steps write gigabytes' worth of disk structures: a background task, so the
@@ -281,34 +388,134 @@ impl Installer {
         }
     }
 
-    /// Set the clock to the typed local date and time (in the chosen time zone).
+    /// Set the clock to the chosen local date and time (in the chosen time zone).
     fn apply_time(&mut self) {
-        let Some((y, mo, d, h, mi, se)) = crate::ui::parse_datetime(&self.text[3]) else { return };
-        crate::drivers::rtc::set_utc(crate::drivers::rtc::local_to_utc(y, mo, d, h, mi, se));
+        let (y, mo, d) = self.date;
+        crate::drivers::rtc::set_utc(crate::drivers::rtc::local_to_utc(y, mo, d, self.hour, self.minute, 0));
         // a typed time stays put: internet time would replace it using a zone that may be wrong
         settings::set("ntp", 0);
         self.time_edited = false;
     }
 
-    fn draw_clock(&mut self, cv: &mut Canvas, th: &Theme, sys: &Sys, x: i32, y: &mut i32, w: i32) {
-        font::draw(cv, x, *y, "Date and time", th.accent, Style::Bold);
-        *y += 26;
+    /// Change the chosen time by `dh` hours and `dm` minutes (wrapping, the date stays).
+    fn bump_time(&mut self, dh: i32, dm: i32) {
+        self.hour = (self.hour as i32 + dh).rem_euclid(24) as u32;
+        self.minute = (self.minute as i32 + dm).rem_euclid(60) as u32;
+        self.time_edited = true;
+    }
+
+    /// The date and time page: a sentence with the time GH.OS.T will use, a month calendar to
+    /// pick the day, an hour and minute to step or scroll, and whether Windows is on this PC.
+    fn draw_datetime(&mut self, cv: &mut Canvas, th: &Theme, x: i32, y: &mut i32, w: i32) {
+        let now = crate::ui::local_time();
         if !self.time_edited {
-            let t = crate::ui::local_time();
-            self.text[3] = format!("{}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute);
+            self.date = (now.year as i64, now.month, now.day);
+            self.hour = now.hour;
+            self.minute = now.minute;
+            if !self.cal_moved {
+                self.cal = (now.year as i64, now.month);
+            }
         }
-        let idx = self.fields.len();
-        let r = Rect::new(x, *y, w.min(360), 40);
-        self.fields.push((r, FieldKind::Text(3)));
-        self.hits.add(r, T_FIELD + idx as u32);
-        widgets::text_field(cv, th, r, &self.text[3], "2026-12-08 14:30", idx == self.focus, sys.blink);
-        *y += 50;
-        let hint = if self.time_edited {
-            "This time is set when you press Next. Year-month-day, then hour:minute on a 24-hour clock."
+        let h24 = settings::on("tray_24h");
+        let (yy, mm, dd) = self.date;
+        let clock = if h24 {
+            format!("{:02}:{:02}", self.hour, self.minute)
         } else {
-            "If this is wrong, type the correct date and time (year-month-day hour:minute, 24-hour clock)."
+            format!("{}:{:02} {}", (self.hour + 11) % 12 + 1, self.minute, if self.hour < 12 { "AM" } else { "PM" })
         };
-        *y += font::draw_wrapped(cv, x, *y, hint, th.faint, Style::Body, w) + 18;
+        let sentence = format!("{}, {} {} {}, {}", WEEKDAYS[weekday(yy, mm, dd)], dd, MONTHS[(mm as usize).clamp(1, 12) - 1], yy, clock);
+        font::draw_fit(cv, x, *y, &sentence, th.text, Style::Title, w);
+        *y += 36;
+        let note = if self.time_edited { "You changed this: GH.OS.T sets its clock to it when you press Next." } else { "From this PC's clock. If it's wrong, pick the right day and time below." };
+        font::draw_fit(cv, x, *y, note, th.faint, Style::Body, w);
+        *y += 34;
+
+        // ---- calendar
+        let cell = 40;
+        let cw = cell * 7;
+        let top = *y;
+        let (cy, cm) = self.cal;
+        for (tag, r, label) in [(T_CAL_PREV, Rect::new(x, top, 32, 32), "<"), (T_CAL_NEXT, Rect::new(x + cw - 36, top, 32, 32), ">")] {
+            self.hits.add(r, tag);
+            cv.round_rect(r, 8, if self.hover == Some(tag) { th.hover } else { th.surface2 }, 255);
+            font::draw_center(cv, r.x, r.w, r.y + 7, label, th.text, Style::Bold);
+        }
+        font::draw_center(cv, x, cw, top + 7, &format!("{} {}", MONTHS[(cm as usize).clamp(1, 12) - 1], cy), th.text, Style::Bold);
+        let sunday_first = settings::get("date_format") == 2;
+        let names = if sunday_first { ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] } else { ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] };
+        for (k, n) in names.iter().enumerate() {
+            font::draw_center(cv, x + k as i32 * cell, cell - 4, top + 44, n, th.faint, Style::Small);
+        }
+        let first = weekday(cy, cm, 1);
+        let offset = if sunday_first { first } else { (first + 6) % 7 };
+        for day in 1..=days_in_month(cy, cm) {
+            let k = offset + day as usize - 1;
+            let r = Rect::new(x + (k % 7) as i32 * cell, top + 66 + (k / 7) as i32 * cell, cell - 4, cell - 4);
+            let tag = T_DAY + day;
+            self.hits.add(r, tag);
+            let chosen = (cy, cm, day) == self.date;
+            let today = (cy, cm, day) == (now.year as i64, now.month, now.day);
+            if chosen {
+                cv.round_rect(r, 8, th.accent, 255);
+            } else if self.hover == Some(tag) {
+                cv.round_rect(r, 8, th.hover, 255);
+            } else if today {
+                cv.round_stroke(r, 8, th.accent, 160);
+            }
+            font::draw_center(cv, r.x, r.w, r.y + (r.h - 16) / 2, &day.to_string(), if chosen { th.on_accent } else { th.text }, Style::Body);
+        }
+
+        // ---- clock: hour and minute, stepped with the arrows or the scroll wheel
+        let cx = x + cw + 56;
+        font::draw(cv, cx, top + 7, "Time", th.text, Style::Bold);
+        let shown_hour = if h24 { self.hour } else { (self.hour + 11) % 12 + 1 };
+        for (k, (value, up, down, boxtag)) in [(shown_hour, T_HOUR_UP, T_HOUR_DOWN, T_HOUR_BOX), (self.minute, T_MIN_UP, T_MIN_DOWN, T_MIN_BOX)].into_iter().enumerate() {
+            let bx = cx + k as i32 * 96;
+            let up_r = Rect::new(bx, top + 44, 76, 28);
+            let box_r = Rect::new(bx, top + 76, 76, 60);
+            let down_r = Rect::new(bx, top + 140, 76, 28);
+            for (tag, r, plus) in [(up, up_r, true), (down, down_r, false)] {
+                self.hits.add(r, tag);
+                cv.round_rect(r, 8, if self.hover == Some(tag) { th.hover } else { th.surface2 }, 255);
+                // drawn, not typed: the font's minus is too small to see
+                let (mx, my) = (r.x + r.w / 2, r.y + r.h / 2);
+                cv.fill(Rect::new(mx - 6, my - 1, 12, 2), th.text);
+                if plus {
+                    cv.fill(Rect::new(mx - 1, my - 6, 2, 12), th.text);
+                }
+            }
+            self.hits.add(box_r, boxtag);
+            cv.round_rect(box_r, 10, th.surface2, 255);
+            cv.round_stroke(box_r, 10, if self.hover == Some(boxtag) { th.accent } else { th.border }, 255);
+            font::draw_center(cv, box_r.x, box_r.w, box_r.y + 16, &format!("{value:02}"), th.text, Style::Title);
+            if k == 0 {
+                font::draw(cv, bx + 82, box_r.y + 16, ":", th.text, Style::Title);
+            }
+        }
+        if !h24 {
+            let r = Rect::new(cx + 196, top + 90, 64, 32);
+            self.hits.add(r, T_AMPM);
+            cv.round_rect(r, 16, if self.hover == Some(T_AMPM) { th.hover } else { th.surface2 }, 255);
+            font::draw_center(cv, r.x, r.w, r.y + 7, if self.hour < 12 { "AM" } else { "PM" }, th.text, Style::Bold);
+        }
+        font::draw_wrapped(cv, cx, top + 182, "Click + or -, or scroll over the hours or minutes.", th.faint, Style::Small, (w - cw - 56).max(160));
+        *y = top + 66 + 6 * cell + 14;
+
+        // ---- Windows on this PC? (it keeps local time in the hardware clock)
+        font::draw(cv, x, *y, "Is Windows also on this PC?", th.text, Style::Bold);
+        let on = settings::on("rtc_local");
+        for (k, (tag, label, chosen)) in [(T_WIN_YES, "Yes", on), (T_WIN_NO, "No", !on)].into_iter().enumerate() {
+            let r = Rect::new(x + 260 + k as i32 * 84, *y - 6, 76, 32);
+            self.hits.add(r, tag);
+            cv.round_rect(r, 16, if chosen { th.accent } else if self.hover == Some(tag) { th.hover } else { th.surface2 }, 255);
+            font::draw_center(cv, r.x, r.w, r.y + 7, label, if chosen { th.on_accent } else { th.text }, Style::Bold);
+        }
+        *y += 34;
+        let why = match self.windows_found {
+            Some(true) => "Windows was found on this PC. Windows keeps the hardware clock in local time, so GH.OS.T does the same and both show the right time.",
+            _ => "No Windows found on this PC, so the hardware clock keeps universal time (UTC), like Linux and macOS. Choose Yes if Windows is on another drive.",
+        };
+        *y += font::draw_wrapped(cv, x, *y, why, th.faint, Style::Body, w) + 18;
     }
 
     // ------------------------------------------------------------------ drawing helpers
@@ -394,7 +601,7 @@ impl App for Installer {
             // the log on the stick before each step, so a step that takes the machine down
             // (the firmware's boot menu entry) is still on record
             self.logged_step = step;
-            if step == install::BOOT_MENU_STEP {
+            if self.job_target.as_ref().is_some_and(|t| step == install::boot_menu_step(t)) {
                 crate::klog!("install: asking the firmware to add GH.OS.T to its boot menu");
             }
             crate::hwreport::installer_logs(sys, "boot-log.txt", crate::syslog::text().as_bytes());
@@ -489,8 +696,8 @@ impl App for Installer {
                 font::draw_fit(cv, x, y, &info, th.faint, Style::Body, w);
             }
             P_REGION => {
-                self.draw_clock(cv, th, sys, x, &mut y, w);
-                for k in ["date_format", "tray_24h", "rtc_local", "timezone"] {
+                self.draw_datetime(cv, th, x, &mut y, w);
+                for k in ["timezone", "date_format", "tray_24h"] {
                     self.setting_row(cv, th, x, &mut y, w, k);
                 }
                 font::draw_wrapped(
@@ -550,7 +757,7 @@ impl App for Installer {
             P_DISK => {
                 if self.disk_options.is_empty() {
                     let h = font::draw_wrapped(cv, x, y, "No usable disk was found (at least 2 GiB, not the installation media).", th.warn, Style::Body, w);
-                    font::draw_wrapped(cv, x, y + h + 4, "SATA and NVMe disks are supported; USB target disks need the upcoming USB driver.", th.faint, Style::Body, w);
+                    font::draw_wrapped(cv, x, y + h + 4, "SATA, NVMe and USB disks are supported.", th.faint, Style::Body, w);
                 }
                 let opts = self.disk_options.clone();
                 for (k, o) in opts.iter().enumerate() {
@@ -567,14 +774,15 @@ impl App for Installer {
                     if sel {
                         cv.circle(cx, cy, 4.5, th.accent, 255);
                     }
-                    icons::draw(cv, Icon::Disk, Rect::new(row.x + 50, row.y + 22, 26, 26), if o.erase { th.warn } else { th.accent });
-                    font::draw_fit(cv, row.x + 90, row.y + 13, &o.title, th.text, Style::Bold, row.w - 110);
-                    font::draw_fit(cv, row.x + 90, row.y + 38, &o.detail, if o.erase { th.warn } else { th.dim }, Style::Body, row.w - 110);
+                    let icon = if matches!(o.target, Target::Folder) { Icon::Folder } else { Icon::Disk };
+                    icons::draw(cv, icon, Rect::new(row.x + 50, row.y + 22, 26, 26), if o.blocked.is_some() { th.faint } else if o.erase { th.warn } else { th.accent });
+                    font::draw_fit(cv, row.x + 90, row.y + 13, &o.title, if o.blocked.is_some() { th.dim } else { th.text }, Style::Bold, row.w - 110);
+                    font::draw_fit(cv, row.x + 90, row.y + 38, &o.detail, if o.erase || o.blocked.is_some() { th.warn } else { th.dim }, Style::Body, row.w - 110);
                     y += 80;
                 }
                 y += 6;
                 self.check_row(cv, th, x, &mut y, "Start GH.OS.T by default when the computer turns on", 1);
-                font::draw_wrapped(cv, x, y + 4, "GH.OS.T never resizes existing partitions. 'Alongside' only uses unallocated space.", th.faint, Style::Body, w);
+                font::draw_wrapped(cv, x, y + 4, "'Alongside' uses unallocated space; 'into a folder' leaves the drive's partitions and files as they are.", th.faint, Style::Body, w);
             }
             P_SUMMARY => {
                 let opt = self.disk_sel.and_then(|s| self.disk_options.get(s)).cloned();
@@ -610,7 +818,8 @@ impl App for Installer {
             }
             _ => {
                 let job_step = self.job.as_ref().map(|j| j.lock().step).unwrap_or(0);
-                for (i, s) in install::STEPS.iter().enumerate() {
+                let steps = self.job_target.as_ref().map(install::steps).unwrap_or(install::STEPS);
+                for (i, s) in steps.iter().enumerate() {
                     let (c, mark) = if i < job_step {
                         (th.ok, "done")
                     } else if i == job_step && self.failed.is_some() {
@@ -626,7 +835,7 @@ impl App for Installer {
                 }
                 let bar = Rect::new(x, y + 10, w, 10);
                 cv.round_rect(bar, 5, th.bg, 255);
-                let frac = job_step as f32 / install::STEPS.len() as f32;
+                let frac = job_step as f32 / steps.len() as f32;
                 cv.round_rect(Rect::new(bar.x, bar.y, (bar.w as f32 * frac) as i32, bar.h), 5, if self.failed.is_some() { th.bad } else { th.accent }, 255);
                 y += 44;
                 if let Some(e) = &self.failed {
@@ -672,6 +881,17 @@ impl App for Installer {
 
     fn mouse(&mut self, ev: Mouse, _r: Rect, sys: &mut Sys) -> bool {
         match ev {
+            Mouse::Wheel { x, y, lines } => match self.hits.at(x, y).map(|(t, _)| t) {
+                Some(T_HOUR_BOX) => {
+                    self.bump_time(lines.signum(), 0);
+                    true
+                }
+                Some(T_MIN_BOX) => {
+                    self.bump_time(0, lines.signum());
+                    true
+                }
+                _ => false,
+            },
             Mouse::Move { x, y, .. } => {
                 let h = self.hits.at(x, y).map(|(t, _)| t);
                 let c = h != self.hover;
@@ -681,6 +901,41 @@ impl App for Installer {
             Mouse::Down { x, y, .. } => {
                 match self.hits.at(x, y).map(|(t, _)| t) {
                     Some(T_NEXT) => self.key(KeyEvent { key: Key::Enter, mods: Default::default() }, sys),
+                    Some(t @ (T_CAL_PREV | T_CAL_NEXT)) => {
+                        let (y, m) = self.cal;
+                        self.cal = if t == T_CAL_PREV { if m == 1 { (y - 1, 12) } else { (y, m - 1) } } else if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+                        self.cal_moved = true;
+                        true
+                    }
+                    Some(t) if (T_DAY + 1..=T_DAY + 31).contains(&t) => {
+                        self.date = (self.cal.0, self.cal.1, t - T_DAY);
+                        self.time_edited = true;
+                        true
+                    }
+                    Some(T_HOUR_UP) => {
+                        self.bump_time(1, 0);
+                        true
+                    }
+                    Some(T_HOUR_DOWN) => {
+                        self.bump_time(-1, 0);
+                        true
+                    }
+                    Some(T_MIN_UP) => {
+                        self.bump_time(0, 1);
+                        true
+                    }
+                    Some(T_MIN_DOWN) => {
+                        self.bump_time(0, -1);
+                        true
+                    }
+                    Some(T_AMPM) => {
+                        self.bump_time(12, 0);
+                        true
+                    }
+                    Some(t @ (T_WIN_YES | T_WIN_NO)) => {
+                        crate::tz::set_setting("rtc_local", (t == T_WIN_YES) as i32);
+                        true
+                    }
                     Some(T_BACK) => {
                         let p = if self.page == P_INSTALL { P_SUMMARY } else { self.page.saturating_sub(1) };
                         self.job = None;

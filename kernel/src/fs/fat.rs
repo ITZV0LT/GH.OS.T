@@ -204,7 +204,12 @@ impl<D: ByteIo> FatFs<D> {
             return Err("FAT geometry is invalid".into());
         }
         let clusters = (total - data_start) / spc;
-        let kind = if clusters < 4085 {
+        // A FAT32 header (no fixed root folder, a 32-bit FAT size) means FAT32 even below 65525
+        // clusters: mkfs.vfat -F 32 makes such small volumes (Linux ESPs), and Linux and
+        // Windows read them as FAT32 too.
+        let kind = if root_entries == 0 && fat16 == 0 {
+            Kind::Fat32
+        } else if clusters < 4085 {
             Kind::Fat12
         } else if clusters < 65525 {
             Kind::Fat16
