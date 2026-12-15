@@ -5,6 +5,7 @@
 //!   fstest <image> torture <seed> <operations>
 //!   fstest <image> format <exfat|ext4|hfsplus|hfsx|ntfs> [label]
 //!   fstest <image> check | repair
+//!   fstest <image> shrink-info | shrink <bytes>
 //!   fstest <stream> unlzfse|unlzvn <out> [size]
 //!   fstest <decmpfs header> decmpfs <resource fork|-> <out> [offset length]
 //!
@@ -205,6 +206,14 @@ trait Fs {
         Err("no streaming".into())
     }
     fn abort(&mut self, _h: u64) {}
+    /// (size now, bytes used, smallest size) for drivers that can shrink their volume.
+    fn shrink_info(&mut self) -> Option<Result<(u64, u64, u64), String>> {
+        None
+    }
+    /// Shrink to `size` bytes; the new size.
+    fn shrink(&mut self, _size: u64) -> Option<Result<u64, String>> {
+        None
+    }
 }
 
 /// The streaming calls of a driver that has them.
@@ -331,6 +340,16 @@ impl Fs for ntfs::Ntfs<Img> {
             return Some(Err("the NTFS checker doesn't repair".into()));
         }
         Some(Ok(fat::Checked { problems: ntfs::Ntfs::check(self), fixed: Vec::new() }))
+    }
+    fn shrink_info(&mut self) -> Option<Result<(u64, u64, u64), String>> {
+        Some(ntfs::Ntfs::shrink_info(self).map(|i| (i.size, i.used, i.min)))
+    }
+    fn shrink(&mut self, size: u64) -> Option<Result<u64, String>> {
+        Some(ntfs::Ntfs::shrink(self, size, &mut |d, t| {
+            if t > 0 && (d == t || d % (64 << 20) == 0) {
+                eprintln!("shrink: moved {} of {} MiB", d >> 20, t >> 20);
+            }
+        }))
     }
 }
 
@@ -1231,6 +1250,31 @@ fn main() {
                         die(&format!("{} problems", c.problems.len()));
                     }
                 }
+            }
+        }
+        "mft-runs" => {
+            let mut fs = ntfs::Ntfs::open(img(image), now).unwrap_or_else(|e| die(&e));
+            for l in fs.layout() {
+                println!("{l}");
+            }
+        }
+        "shrink-info" => {
+            let mut fs = open(image);
+            match fs.shrink_info() {
+                None => die(&format!("{} can't be shrunk", fs.kind())),
+                Some(Err(e)) => die(&e),
+                Some(Ok((size, used, min))) => println!("size {size} used {used} min {min}"),
+            }
+        }
+        "shrink" => {
+            // fstest <image> shrink <bytes>: shrink the volume; the image file is then cut to
+            // the new size by the caller (as a partition would be)
+            let mut fs = open_rw(image);
+            let want: u64 = arg(3).parse().unwrap_or_else(|_| die("size in bytes"));
+            match fs.shrink(want) {
+                None => die(&format!("{} can't be shrunk", fs.kind())),
+                Some(Err(e)) => die(&e),
+                Some(Ok(n)) => println!("shrunk to {n}"),
             }
         }
         "manifest" => {

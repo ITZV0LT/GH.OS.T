@@ -13,7 +13,7 @@
 #![allow(dead_code)]
 
 use super::fat::ByteIo;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -768,7 +768,11 @@ impl<D: ByteIo> Ntfs<D> {
     }
 
     fn record(&mut self, n: u64) -> Result<Rec, String> {
-        let mut b = self.read_raw_record(n)?;
+        let b = self.read_raw_record(n)?;
+        Self::parse_record(n, b)
+    }
+
+    fn parse_record(n: u64, mut b: Vec<u8>) -> Result<Rec, String> {
         if &b[0..4] != b"FILE" {
             return Err(format!("corrupt NTFS: MFT record {n} is damaged"));
         }
@@ -2724,6 +2728,596 @@ impl<D: ByteIo> Ntfs<D> {
             self.idx_insert(&mut tdir, IEntry { mref: f.mref(), key: v, sub: None })
         })();
         self.finish(r)
+    }
+}
+
+// ---------------------------------------------------------------- shrinking
+
+/// What shrinking a volume can do (bytes).
+#[derive(Clone, Copy, Debug)]
+pub struct ShrinkInfo {
+    /// The volume now (its whole partition).
+    pub size: u64,
+    /// What its files take.
+    pub used: u64,
+    /// The smallest it can become: what's used and a little room.
+    pub min: u64,
+}
+
+/// `len` clusters copied from `from` to `to` while shrinking.
+#[derive(Clone, Copy, Debug)]
+struct Move {
+    from: u64,
+    to: u64,
+    len: u64,
+}
+
+/// Free clusters below the new end, handed out best fit first.
+struct FreeList {
+    /// (length, start)
+    runs: BTreeSet<(u64, u64)>,
+    total: u64,
+}
+
+impl FreeList {
+    /// `want` clusters: one run (`whole`), or the biggest runs left when no run is long enough.
+    fn take(&mut self, want: u64, whole: bool) -> Option<Vec<(u64, u64)>> {
+        if let Some(&(len, start)) = self.runs.range((want, 0)..).next() {
+            self.runs.remove(&(len, start));
+            if len > want {
+                self.runs.insert((len - want, start + want));
+            }
+            self.total -= want;
+            return Some(vec![(start, want)]);
+        }
+        if whole || self.total < want {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut left = want;
+        while left > 0 {
+            let &(len, start) = self.runs.iter().next_back()?;
+            self.runs.remove(&(len, start));
+            let t = len.min(left);
+            out.push((start, t));
+            if len > t {
+                self.runs.insert((len - t, start + t));
+            }
+            left -= t;
+        }
+        self.total -= want;
+        Some(out)
+    }
+
+    fn give(&mut self, pieces: &[(u64, u64)]) {
+        for &(s, l) in pieces {
+            self.runs.insert((l, s));
+            self.total += l;
+        }
+    }
+}
+
+/// The first `n` clusters (by VCN) of a run list, and the real clusters cut off after them.
+fn truncate_runs(runs: &[Run], n: u64) -> (Vec<Run>, Vec<(u64, u64)>) {
+    let (mut kept, mut cut) = (Vec::new(), Vec::new());
+    for r in runs {
+        if r.vcn + r.len <= n {
+            kept.push(*r);
+        } else if r.vcn < n {
+            let k = n - r.vcn;
+            kept.push(Run { vcn: r.vcn, len: k, lcn: r.lcn });
+            if let Some(l) = r.lcn {
+                cut.push((l + k, r.len - k));
+            }
+        } else if let Some(l) = r.lcn {
+            cut.push((l, r.len));
+        }
+    }
+    (kept, cut)
+}
+
+/// Where a cluster went (moves sorted by `from`).
+fn remap_lcn(moves: &[Move], l: u64) -> u64 {
+    let i = moves.partition_point(|m| m.from <= l);
+    match i.checked_sub(1).map(|i| moves[i]) {
+        Some(m) if l < m.from + m.len => m.to + (l - m.from),
+        _ => l,
+    }
+}
+
+/// A run list after the moves (sorted by `from`).
+fn remap_runs(runs: &[Run], moves: &[Move]) -> Vec<Run> {
+    let mut out = Vec::new();
+    for r in runs {
+        let Some(mut l) = r.lcn else {
+            out.push(*r);
+            continue;
+        };
+        let (mut vcn, mut left) = (r.vcn, r.len);
+        while left > 0 {
+            let i = moves.partition_point(|m| m.from <= l);
+            let n = match i.checked_sub(1).map(|i| moves[i]) {
+                Some(m) if l < m.from + m.len => {
+                    let n = left.min(m.from + m.len - l);
+                    out.push(Run { vcn, len: n, lcn: Some(m.to + (l - m.from)) });
+                    n
+                }
+                _ => {
+                    let next = moves.get(i).map(|m| m.from).unwrap_or(u64::MAX);
+                    let n = left.min(next - l);
+                    out.push(Run { vcn, len: n, lcn: Some(l) });
+                    n
+                }
+            };
+            vcn += n;
+            l += n;
+            left -= n;
+        }
+    }
+    merge_runs(&mut out);
+    out
+}
+
+impl Attr {
+    /// The same non-resident attribute mapped by other runs (and with other sizes).
+    fn with_runs(&self, runs: &[Run], sizes: Option<(u64, u64, u64)>) -> Attr {
+        let moff = le16(&self.raw, 0x20) as usize;
+        let mp = encode_runs(runs);
+        let len = align8(moff + mp.len());
+        let mut r = self.raw[..moff].to_vec();
+        r.extend_from_slice(&mp);
+        r.resize(len, 0);
+        put32(&mut r, 4, len as u32);
+        if let Some((alloc, size, init)) = sizes {
+            let last = runs.last().map(|x| x.vcn + x.len).unwrap_or(0);
+            put64(&mut r, 0x18, last.wrapping_sub(1));
+            put64(&mut r, 0x28, alloc);
+            put64(&mut r, 0x30, size);
+            put64(&mut r, 0x38, init);
+        }
+        Attr { raw: r }
+    }
+}
+
+/// One attribute's new runs in a shrink plan, and what giving it them costs.
+struct Placed {
+    runs: Vec<Run>,
+    moves: Vec<Move>,
+    /// Free clusters taken for it (handed back if the plan for its record changes).
+    taken: Vec<(u64, u64)>,
+    /// Clusters below the new end it no longer uses.
+    freed: Vec<(u64, u64)>,
+}
+
+impl<D: ByteIo> Ntfs<D> {
+    /// Part of a non-resident stream in as few reads as its runs allow.
+    fn read_stream(&mut self, runs: &[Run], byte: u64, buf: &mut [u8]) -> Result<(), String> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = byte + done as u64;
+            let vcn = pos / self.cs;
+            let r = *runs.iter().find(|r| vcn >= r.vcn && vcn < r.vcn + r.len).ok_or("corrupt NTFS: position not mapped")?;
+            let n = (((r.vcn + r.len) * self.cs - pos) as usize).min(buf.len() - done);
+            match r.lcn {
+                Some(l) => self.dev.read_at((l + vcn - r.vcn) * self.cs + pos % self.cs, &mut buf[done..done + n])?,
+                None => buf[done..done + n].fill(0),
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Every record in use, read a megabyte at a time.
+    fn records_in_use(&mut self, f: &mut dyn FnMut(Rec)) -> Result<(), String> {
+        let count = self.record_count();
+        let per = ((1u64 << 20) / self.rec_size).max(1);
+        let runs = self.mft_runs.clone();
+        let mut n = 0;
+        while n < count {
+            let k = per.min(count - n);
+            let mut buf = vec![0u8; (k * self.rec_size) as usize];
+            self.read_stream(&runs, n * self.rec_size, &mut buf)?;
+            for i in 0..k {
+                let b = &buf[(i * self.rec_size) as usize..((i + 1) * self.rec_size) as usize];
+                if &b[0..4] == b"FILE" && le16(b, 0x16) & MFT_RECORD_IN_USE != 0 {
+                    f(Self::parse_record(n + i, b.to_vec())?);
+                }
+            }
+            n += k;
+        }
+        Ok(())
+    }
+
+    /// $Bitmap's runs and the volume's cluster count, from the records themselves.
+    fn bitmap_stream(&mut self) -> Result<Vec<Run>, String> {
+        let b = self.record(6)?;
+        b.get(AT_DATA, &[]).ok_or("corrupt NTFS: $Bitmap")?.runs()
+    }
+
+    /// Clusters in use, and the free runs below `limit` (only when asked).
+    fn scan_bitmap(&mut self, limit: Option<u64>) -> Result<(u64, Vec<(u64, u64)>), String> {
+        let runs = self.bitmap_stream()?;
+        let mut used = 0u64;
+        let mut free = Vec::new();
+        let mut run_start: Option<u64> = None;
+        let mut c = 0u64;
+        let mut buf = vec![0u8; CHUNK as usize];
+        while c < self.clusters {
+            let bytes = ((self.clusters - c).div_ceil(8)).min(CHUNK) as usize;
+            self.read_stream(&runs, c / 8, &mut buf[..bytes])?;
+            for (i, &byte) in buf[..bytes].iter().enumerate() {
+                let base = c + i as u64 * 8;
+                if base >= self.clusters {
+                    break;
+                }
+                let bits = (self.clusters - base).min(8);
+                let mask = if bits == 8 { 0xFF } else { (1u8 << bits) - 1 };
+                used += (byte & mask).count_ones() as u64;
+                let Some(lim) = limit else { continue };
+                if base >= lim {
+                    continue;
+                }
+                // whole bytes at a time when they're all used or all free
+                if base + 8 <= lim && (byte == 0xFF || byte == 0) {
+                    match (byte, run_start) {
+                        (0xFF, Some(s)) => {
+                            free.push((s, base - s));
+                            run_start = None;
+                        }
+                        (0, None) => run_start = Some(base),
+                        _ => {}
+                    }
+                    continue;
+                }
+                for k in 0..8u64 {
+                    let cl = base + k;
+                    if cl >= lim || cl >= self.clusters {
+                        break;
+                    }
+                    let is_used = byte & (1 << k) != 0;
+                    match (is_used, run_start) {
+                        (true, Some(s)) => {
+                            free.push((s, cl - s));
+                            run_start = None;
+                        }
+                        (false, None) => run_start = Some(cl),
+                        _ => {}
+                    }
+                }
+            }
+            c += bytes as u64 * 8;
+        }
+        if let (Some(s), Some(lim)) = (run_start, limit) {
+            free.push((s, lim.min(self.clusters) - s));
+        }
+        Ok((used, free))
+    }
+
+    /// Where the system files that shrinking moves with care live (for tests): one line each,
+    /// "name: lcn+len ...".
+    pub fn layout(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (n, what) in [(0u64, "$MFT"), (1, "$MFTMirr"), (2, "$LogFile"), (6, "$Bitmap")] {
+            let Ok(r) = self.record(n) else { continue };
+            let Ok(ext) = self.extents(&r, AT_DATA, &[]) else { continue };
+            let runs: Vec<String> = ext.iter().flat_map(|a| a.runs().unwrap_or_default()).filter_map(|x| x.lcn.map(|l| format!("{l}+{}", x.len))).collect();
+            out.push(format!("{what}: {} (of {} clusters)", runs.join(" "), self.clusters));
+        }
+        out
+    }
+
+    /// How far this volume can shrink.
+    pub fn shrink_info(&mut self) -> Result<ShrinkInfo, String> {
+        let (used, _) = self.scan_bitmap(None)?;
+        let reserve = (used / 50).max((32 << 20) / self.cs);
+        let min = ((used + reserve) * self.cs + 512).next_multiple_of(1 << 20);
+        Ok(ShrinkInfo { size: self.dev.size(), used: used * self.cs, min: min.min(self.dev.size()) })
+    }
+
+    /// New runs for an attribute that may reach past `limit`: the clusters past it go to free
+    /// ones below it. `whole` moves every real cluster of the extent into one run (fewer runs to
+    /// store); `first_whole` keeps the run at VCN 0 in one piece ($MFT's first records).
+    fn relocate(runs: &[Run], limit: u64, free: &mut FreeList, whole: bool, first_whole: bool) -> Option<Placed> {
+        let mut p = Placed { runs: Vec::new(), moves: Vec::new(), taken: Vec::new(), freed: Vec::new() };
+        if whole {
+            if runs.iter().any(|r| r.lcn.is_none()) {
+                return None;
+            }
+            let total: u64 = runs.iter().map(|r| r.len).sum();
+            let (start, _) = *free.take(total, true)?.first()?;
+            p.taken.push((start, total));
+            let mut to = start;
+            for r in runs {
+                let l = r.lcn?;
+                p.moves.push(Move { from: l, to, len: r.len });
+                if l < limit {
+                    p.freed.push((l, r.len.min(limit - l)));
+                }
+                to += r.len;
+            }
+            p.runs.push(Run { vcn: runs[0].vcn, len: total, lcn: Some(start) });
+            return Some(p);
+        }
+        for r in runs {
+            let Some(l) = r.lcn else {
+                p.runs.push(*r);
+                continue;
+            };
+            if l + r.len <= limit {
+                p.runs.push(*r);
+                continue;
+            }
+            // the whole run moves when it must stay in one piece
+            let (low, from, vcn, len) = if first_whole && r.vcn == 0 { (0, l, r.vcn, r.len) } else {
+                let low = limit.saturating_sub(l).min(r.len);
+                (low, l + low, r.vcn + low, r.len - low)
+            };
+            if low > 0 {
+                p.runs.push(Run { vcn: r.vcn, len: low, lcn: Some(l) });
+            }
+            let one = first_whole && r.vcn == 0;
+            let Some(pieces) = free.take(len, one) else {
+                free.give(&p.taken);
+                return None;
+            };
+            if from < limit {
+                p.freed.push((from, limit - from));
+            }
+            let (mut v, mut src) = (vcn, from);
+            for &(s, n) in &pieces {
+                p.runs.push(Run { vcn: v, len: n, lcn: Some(s) });
+                p.moves.push(Move { from: src, to: s, len: n });
+                v += n;
+                src += n;
+            }
+            p.taken.extend(pieces);
+        }
+        merge_runs(&mut p.runs);
+        Some(p)
+    }
+
+    /// Shrink the volume to `new_size` bytes (the partition's new size; the caller shrinks the
+    /// partition afterwards). Data past the new end moves to free space below it first, then
+    /// $Bitmap, $BadClus and both boot sectors take the new size. Until the last steps the old
+    /// layout stays whole: nothing is overwritten that the volume still uses.
+    pub fn shrink(&mut self, new_size: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<u64, String> {
+        if self.read_only {
+            return Err(self.refusal.clone().unwrap_or_else(|| "read-only filesystem".into()));
+        }
+        if !self.pending.is_empty() || self.changes > 0 {
+            return Err("files are still being written".into());
+        }
+        let mut boot = [0u8; 512];
+        self.dev.read_at(0, &mut boot)?;
+        let bps = le16(&boot, 0x0B) as u64;
+        let sectors = new_size / bps;
+        let new_num = sectors.checked_sub(1).ok_or("too small")?;
+        let limit = new_num * bps / self.cs;
+        if limit >= self.clusters {
+            return Err("that isn't smaller than the volume".into());
+        }
+        let info = self.shrink_info()?;
+        if new_size < info.min {
+            return Err(format!("it can't be smaller than {} MB (its files take {} MB)", info.min >> 20, info.used >> 20));
+        }
+        let new_bitmap_bytes = limit.div_ceil(8).next_multiple_of(8);
+        let bitmap_clusters = new_bitmap_bytes.div_ceil(self.cs);
+
+        // what reaches past the new end
+        let mut affected: Vec<Rec> = Vec::new();
+        let mut high: Vec<(u64, u64, u64)> = Vec::new(); // (lcn, len, record)
+        let mut bad_runs: Option<String> = None;
+        self.records_in_use(&mut |r: Rec| {
+            let mut hit = matches!(r.num, 6 | 8);
+            for a in r.attrs.iter().filter(|a| a.nonres()) {
+                if r.num == 8 && a.ty() == AT_DATA && !a.name().is_empty() {
+                    continue; // $BadClus:$Bad maps bad clusters, not data
+                }
+                let runs = match a.runs() {
+                    Ok(x) => x,
+                    Err(e) => {
+                        bad_runs.get_or_insert(format!("record {}: {e}", r.num));
+                        continue;
+                    }
+                };
+                for x in runs {
+                    let Some(l) = x.lcn else { continue };
+                    if l + x.len > limit {
+                        hit = true;
+                        let s = l.max(limit);
+                        high.push((s, l + x.len - s, r.num));
+                    }
+                }
+            }
+            if hit {
+                affected.push(r);
+            }
+        })?;
+        if let Some(e) = bad_runs {
+            return Err(format!("this volume needs a check first (run chkdsk in Windows): {e}"));
+        }
+        high.sort_unstable();
+        if let Some(w) = high.windows(2).find(|w| w[0].0 + w[0].1 > w[1].0) {
+            return Err(format!("records {} and {} share clusters: run chkdsk in Windows first", w[0].2, w[1].2));
+        }
+
+        // where it goes
+        let (_, free_runs) = self.scan_bitmap(Some(limit))?;
+        let mut free = FreeList { runs: BTreeSet::new(), total: 0 };
+        free.give(&free_runs);
+        let mut moves: Vec<Move> = Vec::new();
+        let mut freed: Vec<(u64, u64)> = Vec::new();
+        // record -> (attribute index, new attribute)
+        let mut changes: BTreeMap<u64, Vec<(usize, Attr)>> = BTreeMap::new();
+        for rec in &affected {
+            let mut tries = 0;
+            loop {
+                let mut r = rec.clone();
+                let mut placed: Vec<(usize, Attr, Placed)> = Vec::new();
+                let mut failed = None;
+                for i in 0..r.attrs.len() {
+                    let a = r.attrs[i].clone();
+                    if !a.nonres() {
+                        continue;
+                    }
+                    let runs = a.runs()?;
+                    if r.num == 8 && a.ty() == AT_DATA && !a.name().is_empty() {
+                        // $BadClus:$Bad: as long as the volume, sparse but for real bad clusters
+                        let (mut kept, _) = truncate_runs(&runs, limit);
+                        let end = kept.last().map(|x| x.vcn + x.len).unwrap_or(0);
+                        if end < limit {
+                            kept.push(Run { vcn: end, len: limit - end, lcn: None });
+                        }
+                        merge_runs(&mut kept);
+                        let na = a.with_runs(&kept, Some((limit * self.cs, limit * self.cs, a.init_size().min(limit * self.cs))));
+                        placed.push((i, na, Placed { runs: kept, moves: Vec::new(), taken: Vec::new(), freed: Vec::new() }));
+                        continue;
+                    }
+                    let (runs, sizes, cut) = if r.num == 6 && a.ty() == AT_DATA && a.name().is_empty() {
+                        let (kept, cut) = truncate_runs(&runs, bitmap_clusters);
+                        (kept, Some((bitmap_clusters * self.cs, new_bitmap_bytes, new_bitmap_bytes)), cut)
+                    } else {
+                        (runs, None, Vec::new())
+                    };
+                    let reaches = runs.iter().any(|x| x.lcn.is_some_and(|l| l + x.len > limit));
+                    if !reaches && sizes.is_none() {
+                        continue;
+                    }
+                    let first_whole = r.num == 0 && a.ty() == AT_DATA && a.name().is_empty() && a.start_vcn() == 0;
+                    let whole = tries > 0 && reaches;
+                    let Some(mut p) = (if reaches { Self::relocate(&runs, limit, &mut free, whole, first_whole) } else { Some(Placed { runs: runs.clone(), moves: Vec::new(), taken: Vec::new(), freed: Vec::new() }) }) else {
+                        failed = Some(i);
+                        break;
+                    };
+                    p.freed.extend(cut.into_iter().filter(|&(l, _)| l < limit).map(|(l, n)| (l, n.min(limit - l))));
+                    let na = a.with_runs(&p.runs, sizes);
+                    placed.push((i, na, p));
+                }
+                for (i, na, _) in &placed {
+                    r.attrs[*i] = na.clone();
+                }
+                if failed.is_none() && self.fits(&r) {
+                    for (i, na, p) in placed {
+                        moves.extend(p.moves);
+                        freed.extend(p.freed);
+                        changes.entry(r.num).or_default().push((i, na));
+                    }
+                    break;
+                }
+                // undo this record's plan and try again keeping each moved extent in one run
+                for (_, _, p) in &placed {
+                    free.give(&p.taken);
+                }
+                tries += 1;
+                if tries > 1 {
+                    let name = rec.attrs.iter().find(|a| a.ty() == AT_FILE_NAME && !a.nonres() && a.value().len() >= 0x42).map(|a| utf16_name(&key_name(a.value()))).unwrap_or_default();
+                    return Err(if failed.is_some() {
+                        format!("there isn't enough free space in one piece to move \"{name}\" (record {}); try a bigger size, or defragment in Windows first", rec.num)
+                    } else {
+                        format!("\"{name}\" (record {}) is too fragmented to move; defragment in Windows first", rec.num)
+                    });
+                }
+            }
+        }
+        moves.sort_unstable_by_key(|m| m.from);
+
+        // from here on the volume changes
+        self.begin()?;
+        let r = (|| -> Result<(), String> {
+            // 1. copy the data; nothing refers to the copies yet
+            let total: u64 = moves.iter().map(|m| m.len).sum::<u64>() * self.cs;
+            let mut done = 0u64;
+            let step = ((1u64 << 20) / self.cs).max(1);
+            let mut buf = vec![0u8; (step * self.cs) as usize];
+            progress(0, total);
+            for m in &moves {
+                let mut k = 0;
+                while k < m.len {
+                    let n = (m.len - k).min(step);
+                    let bytes = (n * self.cs) as usize;
+                    self.dev.read_at((m.from + k) * self.cs, &mut buf[..bytes])?;
+                    self.put((m.to + k) * self.cs, &buf[..bytes])?;
+                    k += n;
+                    done += n * self.cs;
+                    progress(done, total);
+                }
+            }
+            self.dev.flush()?;
+            // 2. the records point at the copies ($MFT and $MFTMirr first, so records are
+            // written where they now live)
+            self.mft_runs = remap_runs(&self.mft_runs, &moves);
+            self.mirr_lcn = remap_lcn(&moves, self.mirr_lcn);
+            for (&num, list) in &changes {
+                let mut r = self.record(num)?;
+                for (i, na) in list {
+                    let a = r.attrs.get(*i).ok_or("a record changed while shrinking")?;
+                    if a.ty() != na.ty() || a.id() != na.id() || a.start_vcn() != na.start_vcn() {
+                        return Err(format!("record {num} changed while shrinking"));
+                    }
+                    r.attrs[*i] = na.clone();
+                }
+                self.write_record(&r)?;
+            }
+            self.dev.flush()?;
+            // 3. $Bitmap for the new size: copies in use, what was let go free, the bits past
+            // the end set
+            let bm_runs = self.bitmap_stream()?;
+            let mut sets: Vec<(u64, u64)> = moves.iter().map(|m| (m.to, m.len)).collect();
+            sets.sort_unstable();
+            freed.sort_unstable();
+            let mut c = 0u64;
+            let total_bits = new_bitmap_bytes * 8;
+            while c < total_bits {
+                let bytes = ((total_bits - c) / 8).min(CHUNK) as usize;
+                let mut b = vec![0u8; bytes];
+                self.read_stream(&bm_runs, c / 8, &mut b)?;
+                let end = c + bytes as u64 * 8;
+                let set_bit = |b: &mut [u8], cl: u64, on: bool| {
+                    let i = ((cl - c) / 8) as usize;
+                    if on {
+                        b[i] |= 1 << (cl % 8);
+                    } else {
+                        b[i] &= !(1 << (cl % 8));
+                    }
+                };
+                // (both lists are sorted and their ranges don't overlap)
+                for list_on in [(&freed, false), (&sets, true)] {
+                    let (list, on) = list_on;
+                    let first = list.partition_point(|&(s, l)| s + l <= c);
+                    for &(s, l) in list[first..].iter().take_while(|&&(s, _)| s < end) {
+                        for cl in s.max(c)..(s + l).min(end) {
+                            if on || cl < limit {
+                                set_bit(&mut b, cl, on);
+                            }
+                        }
+                    }
+                }
+                for cl in limit.max(c)..end {
+                    set_bit(&mut b, cl, true);
+                }
+                self.write_mapped(&bm_runs, c / 8, &b)?;
+                c = end;
+            }
+            self.dev.flush()?;
+            // 4. the boot sector and its backup in the new last sector; the old backup goes
+            let old_last = le64(&boot, 0x28);
+            put64(&mut boot, 0x28, new_num);
+            put64(&mut boot, 0x30, self.mft_runs.first().and_then(|r| r.lcn).ok_or("corrupt NTFS: $MFT")?);
+            put64(&mut boot, 0x38, self.mirr_lcn);
+            self.put(new_num * bps, &boot)?;
+            self.put(0, &boot)?;
+            if old_last > new_num {
+                self.put(old_last * bps, &[0u8; 512])?;
+            }
+            self.mft_lcn = self.mft_runs[0].lcn.unwrap_or(self.mft_lcn);
+            self.clusters = limit;
+            self.bitmap_runs = bm_runs;
+            self.chunks.clear();
+            self.hint = 0;
+            Ok(())
+        })();
+        self.finish(r)?;
+        Ok(sectors * bps)
     }
 }
 
