@@ -235,6 +235,25 @@ impl Installer {
                 });
             }
             // make room: shrink a partition (its files stay) and install in the space it frees
+            // an encrypted partition can't be shrunk from here: say so and how to fix it
+            for v in vols.iter().filter(|v| !v.part.system && v.encryption().is_some()) {
+                let why = match v.encryption() {
+                    Some("BitLocker") => format!("{} is encrypted with BitLocker. In Windows, turn it off (Settings > Privacy & security > Device encryption, or Control Panel > BitLocker), wait until it's decrypted, then start this installer again.", v.display_name()),
+                    Some(e) => format!("{} is encrypted ({e}); GH.OS.T can't shrink encrypted partitions.", v.display_name()),
+                    None => continue,
+                };
+                opts.push(DiskOption {
+                    disk_id: d.id,
+                    target: Target::Shrink,
+                    title: format!("Make room on {} ({}, {}) and install alongside", v.display_name(), v.encryption().unwrap_or("encrypted"), crate::fs::human_size(v.part.sectors * v.part.sector_size as u64)),
+                    detail: why.clone(),
+                    erase: false,
+                    volume: Some(v.id.clone()),
+                    esp: None,
+                    blocked: Some(why),
+                    shrink: None,
+                });
+            }
             for v in vols.iter().filter(|v| !v.part.system && v.encryption().is_none() && v.locked.is_empty()) {
                 let Some(fs) = v.fs_type.filter(|f| *f == "NTFS") else { continue };
                 let size = v.part.sectors * v.part.sector_size as u64;
