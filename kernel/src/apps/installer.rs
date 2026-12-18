@@ -45,6 +45,10 @@ const T_WIN_NO: u32 = 5008;
 const T_HOUR_BOX: u32 = 5009;
 const T_MIN_BOX: u32 = 5010;
 const T_DAY: u32 = 5100;
+const T_GIVE_DOWN: u32 = 5200;
+const T_GIVE_UP: u32 = 5201;
+const T_GIVE_BAR: u32 = 5202;
+const GIB: u64 = 1 << 30;
 
 const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -84,6 +88,29 @@ struct DiskOption {
     esp: Option<String>,
     /// Why this option can't be used right now (shown; Next refuses it).
     blocked: Option<String>,
+    /// Shrinking installation: the partition and how far it can shrink.
+    shrink: Option<ShrinkOpt>,
+}
+
+/// A partition the installer can shrink to make room for GH.OS.T.
+#[derive(Clone)]
+struct ShrinkOpt {
+    name: String,
+    size: u64,
+    used: u64,
+    /// The most GH.OS.T can get (the partition keeps its files and some room).
+    max_give: u64,
+}
+
+impl ShrinkOpt {
+    /// What GH.OS.T gets unless the user says otherwise: half the free space, at least the
+    /// minimum and no more than there is.
+    fn default_give(&self) -> u64 {
+        ((self.size - self.used) / 2 / GIB * GIB).clamp(install::MIN_BYTES, self.max_give)
+    }
+    fn step(&self) -> u64 {
+        if self.max_give > 256 * GIB { 8 * GIB } else if self.max_give > 64 * GIB { 4 * GIB } else { GIB }
+    }
 }
 
 /// What the installation task reports back.
@@ -94,6 +121,8 @@ struct Progress {
     log: Vec<String>,
     done: bool,
     error: Option<String>,
+    /// A long step's progress: (bytes done, bytes in all).
+    moved: Option<(u64, u64)>,
 }
 
 pub struct Installer {
@@ -120,8 +149,12 @@ pub struct Installer {
     drivers_on: Vec<bool>,
     disk_options: Vec<DiskOption>,
     disk_sel: Option<usize>,
-    /// 0 = confirm erase, 1 = make default
-    checks: [bool; 2],
+    /// 0 = confirm erase, 1 = make default, 2 = only GH.OS.T in the boot order
+    checks: [bool; 3],
+    /// Shrinking installation: bytes GH.OS.T gets.
+    give: u64,
+    /// Another system's boot loader was found (the "only GH.OS.T" choice is offered).
+    other_os: Vec<String>,
     error: Option<String>,
     /// The installation running as a background task (crate::task): its progress.
     job: Option<Arc<Mutex<Progress>>>,
@@ -155,7 +188,9 @@ impl Installer {
             drivers_on: sys.drivers.entries.iter().map(|e| e.state != State::Disabled).collect(),
             disk_options: Vec::new(),
             disk_sel: None,
-            checks: [false, true],
+            checks: [false, true, true],
+            give: 0,
+            other_os: Vec::new(),
             error: None,
             job: None,
             logged_step: usize::MAX,
@@ -196,6 +231,45 @@ impl Installer {
                     volume: None,
                     esp: None,
                     blocked: None,
+                    shrink: None,
+                });
+            }
+            // make room: shrink a partition (its files stay) and install in the space it frees
+            for v in vols.iter().filter(|v| !v.part.system && v.encryption().is_none() && v.locked.is_empty()) {
+                let Some(fs) = v.fs_type.filter(|f| *f == "NTFS") else { continue };
+                let size = v.part.sectors * v.part.sector_size as u64;
+                let vname = v.display_name();
+                let mut blocked = if !v.part.uuid.contains('-') {
+                    Some("This disk uses the older MBR partition table; GH.OS.T makes room only on GPT disks (or install into a folder).".to_string())
+                } else {
+                    v.write_refusal.clone()
+                };
+                let mut so = ShrinkOpt { name: vname.clone(), size, used: 0, max_give: 0 };
+                if blocked.is_none() {
+                    let info = volumes::io(v).ok_or("gone".to_string()).and_then(|io| crate::fs::diskfs::Driver::open(|| io.clone(), true)).and_then(|mut dr| dr.fs().shrink_info().unwrap_or(Err("can't be shrunk".into())));
+                    match info {
+                        Ok((_, used, min)) => {
+                            // the partition keeps its files and room to breathe
+                            let keep = min.max(used + used / 10 + GIB);
+                            so.used = used;
+                            so.max_give = size.saturating_sub(keep) / GIB * GIB;
+                            if so.max_give < install::MIN_BYTES {
+                                blocked = Some(format!("{vname} has only {} free; GH.OS.T needs 2 GiB and {vname} needs room too.", crate::fs::human_size(size.saturating_sub(used))));
+                            }
+                        }
+                        Err(e) => blocked = Some(format!("GH.OS.T can't shrink {vname}: {e}")),
+                    }
+                }
+                opts.push(DiskOption {
+                    disk_id: d.id,
+                    target: Target::Shrink,
+                    title: format!("Make room on {vname} ({fs}, {}) and install alongside", crate::fs::human_size(size)),
+                    detail: blocked.clone().unwrap_or_default(),
+                    erase: false,
+                    volume: Some(v.id.clone()),
+                    esp: None,
+                    blocked,
+                    shrink: Some(so),
                 });
             }
             opts.push(DiskOption {
@@ -207,6 +281,7 @@ impl Installer {
                 volume: None,
                 esp: None,
                 blocked: None,
+                shrink: None,
             });
         }
         // Folder installations: GH.OS.T into \GHOST on a partition that stays as it is, booting
@@ -238,9 +313,21 @@ impl Installer {
                 volume: Some(v.id.clone()),
                 esp: esp.as_ref().map(|e| e.id.clone()),
                 blocked,
+                shrink: None,
             });
         }
         self.disk_options = opts;
+        // other systems this PC starts (the "only GH.OS.T" choice is about them)
+        let entries = crate::firmware::call("reading the boot menu", crate::bootmgr::entries).unwrap_or_default();
+        for (n, d, loader, in_order) in &entries {
+            crate::klog!("install: boot entry Boot{n:04X} \"{d}\"{}{}", if *loader { ", a system's loader" } else { "" }, if *in_order { "" } else { " (not in the boot order)" });
+        }
+        self.other_os.clear();
+        for (n, d, loader, _) in entries {
+            if loader && n != crate::bootmgr::ENTRY && d != "GH.OS.T" && !self.other_os.contains(&d) {
+                self.other_os.push(d);
+            }
+        }
         if self.disk_sel.is_some_and(|s| s >= self.disk_options.len()) {
             self.disk_sel = None;
         }
@@ -332,6 +419,8 @@ impl Installer {
             wifi_conf: sys.vfs.read_string("/system/config/wifi.conf").ok(),
             volume: opt.volume.clone(),
             esp_volume: opt.esp.clone(),
+            give: self.give,
+            only_ghost: self.checks[2],
         };
         crate::klog!("install: starting on disk{}", opt.disk_id);
         // the steps write gigabytes' worth of disk structures: a background task, so the
@@ -340,9 +429,13 @@ impl Installer {
         let shared = progress.clone();
         crate::task::spawn("installer", move || {
             let mut job = Job::new(plan);
+            let moved = shared.clone();
             loop {
-                let r = job.run_step();
+                let r = job.run_step(&mut |done, total| moved.lock().moved = Some((done, total)));
                 let mut p = shared.lock();
+                if p.step != job.step() {
+                    p.moved = None; // a long step's figures belong to that step
+                }
                 p.step = job.step();
                 p.log = job.log.clone();
                 match r {
@@ -382,7 +475,14 @@ impl Installer {
                     *b = !*b;
                 }
             }
-            FieldKind::Disk(k) => self.disk_sel = Some(k),
+            FieldKind::Disk(k) => {
+                if self.disk_sel != Some(k) {
+                    if let Some(so) = self.disk_options.get(k).and_then(|o| o.shrink.as_ref()) {
+                        self.give = so.default_give();
+                    }
+                }
+                self.disk_sel = Some(k);
+            }
             FieldKind::Check(k) => self.checks[k] = !self.checks[k],
             FieldKind::Text(_) => {}
         }
@@ -562,6 +662,55 @@ impl Installer {
         let shown = if secret { "*".repeat(self.text[which].chars().count()) } else { self.text[which].clone() };
         widgets::text_field(cv, th, r, &shown, if secret { "optional" } else { "" }, idx == self.focus, sys.blink);
         *y += 80;
+    }
+
+    /// How much GH.OS.T gets when a partition is shrunk: a bar split between the partition and
+    /// GH.OS.T (click to set), with - and + (and the mouse wheel). Returns the y below it.
+    fn draw_give(&mut self, cv: &mut Canvas, th: &Theme, x: i32, y: i32, w: i32, so: &ShrinkOpt) -> i32 {
+        self.give = self.give.clamp(install::MIN_BYTES, so.max_give);
+        let bw = 34;
+        let down = Rect::new(x, y + 6, bw, 30);
+        let up = Rect::new(x + w - bw, y + 6, bw, 30);
+        let bar = Rect::new(down.right() + 10, y + 6, up.x - down.right() - 20, 30);
+        for (r, t, plus) in [(down, T_GIVE_DOWN, false), (up, T_GIVE_UP, true)] {
+            cv.round_rect(r, 6, if self.hover == Some(t) { th.hover } else { th.surface2 }, 255);
+            cv.round_stroke(r, 6, th.border, 255);
+            let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+            cv.fill(Rect::new(cx - 7, cy - 1, 14, 3), th.text);
+            if plus {
+                cv.fill(Rect::new(cx - 1, cy - 7, 3, 14), th.text);
+            }
+            self.hits.add(r, t);
+        }
+        // the partition's part: its files, then the room it keeps; GH.OS.T's part on the right
+        let px = |b: u64| (b as f64 / so.size as f64 * bar.w as f64) as i32;
+        cv.round_rect(bar, 6, th.surface2, 255);
+        let keep = so.size - self.give;
+        let used_w = px(so.used).max(2);
+        cv.fill(Rect::new(bar.x, bar.y, used_w, bar.h), blend(th.surface2, th.dim, 120));
+        let ghost = Rect::new(bar.x + px(keep), bar.y, bar.w - px(keep), bar.h);
+        cv.round_rect(ghost, 6, th.accent, 255);
+        cv.round_stroke(bar, 6, th.border, 255);
+        let left = format!("{} {}", so.name, crate::fs::human_size(keep));
+        font::draw_fit(cv, bar.x + 10, bar.y + 7, &left, th.text, Style::Body, px(keep) - 16);
+        let right = format!("GH.OS.T {}", crate::fs::human_size(self.give));
+        let rw = font::width(&right, Style::Bold);
+        if rw + 16 < ghost.w {
+            font::draw(cv, ghost.right() - rw - 10, ghost.y + 7, &right, th.on_accent, Style::Bold);
+        }
+        self.hits.add(bar, T_GIVE_BAR);
+        // what the bar can't say
+        let note = format!("Click the bar, or use - and + or the mouse wheel: GH.OS.T can get {} to {}.", crate::fs::human_size(install::MIN_BYTES), crate::fs::human_size(so.max_give));
+        font::draw_fit(cv, x, bar.bottom() + 8, &note, th.faint, Style::Body, w);
+        bar.bottom() + 30
+    }
+
+    /// Change GH.OS.T's share by `steps` (the selected option's step size).
+    fn bump_give(&mut self, steps: i32) {
+        let Some(so) = self.disk_sel.and_then(|s| self.disk_options.get(s)).and_then(|o| o.shrink.clone()) else { return };
+        let step = so.step() as i64;
+        let g = (self.give as i64 + steps as i64 * step).max(0) as u64 / so.step() * so.step();
+        self.give = g.clamp(install::MIN_BYTES, so.max_give);
     }
 
     fn check_row(&mut self, cv: &mut Canvas, th: &Theme, x: i32, y: &mut i32, label: &str, which: usize) {
@@ -774,14 +923,29 @@ impl App for Installer {
                     if sel {
                         cv.circle(cx, cy, 4.5, th.accent, 255);
                     }
-                    let icon = if matches!(o.target, Target::Folder) { Icon::Folder } else { Icon::Disk };
+                    let icon = match o.target {
+                        Target::Folder => Icon::Folder,
+                        _ => Icon::Disk,
+                    };
                     icons::draw(cv, icon, Rect::new(row.x + 50, row.y + 22, 26, 26), if o.blocked.is_some() { th.faint } else if o.erase { th.warn } else { th.accent });
                     font::draw_fit(cv, row.x + 90, row.y + 13, &o.title, if o.blocked.is_some() { th.dim } else { th.text }, Style::Bold, row.w - 110);
-                    font::draw_fit(cv, row.x + 90, row.y + 38, &o.detail, if o.erase || o.blocked.is_some() { th.warn } else { th.dim }, Style::Body, row.w - 110);
+                    let detail = match (&o.shrink, &o.blocked) {
+                        (Some(so), None) if sel => format!("{} keeps {} ({} of files); GH.OS.T gets {}. Files on {} stay.", so.name, crate::fs::human_size(so.size - self.give.min(so.max_give)), crate::fs::human_size(so.used), crate::fs::human_size(self.give.min(so.max_give)), so.name),
+                        (Some(so), None) => format!("{} keeps its files ({}); GH.OS.T can get up to {}.", so.name, crate::fs::human_size(so.used), crate::fs::human_size(so.max_give)),
+                        _ => o.detail.clone(),
+                    };
+                    font::draw_fit(cv, row.x + 90, row.y + 38, &detail, if o.erase || o.blocked.is_some() { th.warn } else { th.dim }, Style::Body, row.w - 110);
                     y += 80;
+                    if let (true, Some(so), None) = (sel, &o.shrink, &o.blocked) {
+                        y = self.draw_give(cv, th, x + 40, y - 6, w - 40, so) + 8;
+                    }
                 }
                 y += 6;
                 self.check_row(cv, th, x, &mut y, "Start GH.OS.T by default when the computer turns on", 1);
+                if self.checks[1] && !self.other_os.is_empty() {
+                    let label = format!("Only GH.OS.T: take {} out of the boot order", self.other_os.join(", "));
+                    self.check_row(cv, th, x + 30, &mut y, &label, 2);
+                }
                 font::draw_wrapped(cv, x, y + 4, "'Alongside' uses unallocated space; 'into a folder' leaves the drive's partitions and files as they are.", th.faint, Style::Body, w);
             }
             P_SUMMARY => {
@@ -797,7 +961,11 @@ impl App for Installer {
                     ("Look", format!("{}, {}", settings::ACCENTS[settings::get("accent") as usize % settings::ACCENTS.len()].0, crate::gfx::wallpaper::NAMES[settings::get("wallpaper") as usize % crate::gfx::wallpaper::NAMES.len()])),
                     ("Drivers", format!("{enabled} of {} enabled", self.drivers_on.len())),
                     ("Watchdog", if settings::on("wd_enabled") { settings::value_label(settings::def("wd_sensitivity").unwrap(), settings::get("wd_sensitivity")) } else { "off".to_string() }),
-                    ("Boot menu", if self.checks[1] { "GH.OS.T starts by default".to_string() } else { "Added to the firmware boot menu".to_string() }),
+                    ("Boot menu", match (self.checks[1], self.checks[2] && !self.other_os.is_empty()) {
+                        (true, true) => format!("Only GH.OS.T starts ({} stays on the disk)", self.other_os.join(", ")),
+                        (true, false) => "GH.OS.T starts by default".to_string(),
+                        _ => "Added to the firmware boot menu".to_string(),
+                    }),
                 ];
                 for (a, b) in rows {
                     font::draw(cv, x, y, a, th.dim, Style::Body);
@@ -806,6 +974,14 @@ impl App for Installer {
                 }
                 y += 16;
                 if let Some(o) = &opt {
+                    if let Some(so) = &o.shrink {
+                        let note = Rect::new(x, y, w, 52);
+                        cv.round_rect(note, th.radius.min(8), blend(th.surface2, th.warn, 30), 255);
+                        icons::draw(cv, Icon::Shield, Rect::new(note.x + 14, note.y + 13, 26, 26), th.warn);
+                        let text = format!("{} is shrunk to {}: files past that point are moved first. Back up anything important before you start.", so.name, crate::fs::human_size(so.size - self.give));
+                        font::draw_fit(cv, note.x + 52, note.y + 16, &text, th.text, Style::Body, note.w - 64);
+                        y += 66;
+                    }
                     if o.erase {
                         let warn = Rect::new(x, y, w, 52);
                         cv.round_rect(warn, th.radius.min(8), blend(th.surface2, th.bad, 40), 255);
@@ -817,20 +993,27 @@ impl App for Installer {
                 }
             }
             _ => {
-                let job_step = self.job.as_ref().map(|j| j.lock().step).unwrap_or(0);
+                let (job_step, moved) = self.job.as_ref().map(|j| {
+                    let p = j.lock();
+                    (p.step, p.moved)
+                }).unwrap_or((0, None));
                 let steps = self.job_target.as_ref().map(install::steps).unwrap_or(install::STEPS);
                 for (i, s) in steps.iter().enumerate() {
+                    let working = match moved {
+                        Some((d, t)) if t > 0 => format!("working... {} of {}", crate::fs::human_size(d), crate::fs::human_size(t)),
+                        _ => "working...".to_string(),
+                    };
                     let (c, mark) = if i < job_step {
-                        (th.ok, "done")
+                        (th.ok, "done".to_string())
                     } else if i == job_step && self.failed.is_some() {
-                        (th.bad, "failed")
+                        (th.bad, "failed".to_string())
                     } else if i == job_step && !self.finished {
-                        (th.accent, "working...")
+                        (th.accent, working)
                     } else {
-                        (th.faint, "")
+                        (th.faint, String::new())
                     };
                     font::draw(cv, x, y, s, if i <= job_step { th.text } else { th.faint }, Style::Body);
-                    font::draw(cv, x + 420, y, mark, c, Style::Body);
+                    font::draw(cv, x + 420, y, &mark, c, Style::Body);
                     y += 30;
                 }
                 let bar = Rect::new(x, y + 10, w, 10);
@@ -890,6 +1073,10 @@ impl App for Installer {
                     self.bump_time(0, lines.signum());
                     true
                 }
+                Some(T_GIVE_BAR | T_GIVE_UP | T_GIVE_DOWN) => {
+                    self.bump_give(-lines.signum());
+                    true
+                }
                 _ => false,
             },
             Mouse::Move { x, y, .. } => {
@@ -930,6 +1117,23 @@ impl App for Installer {
                     }
                     Some(T_AMPM) => {
                         self.bump_time(12, 0);
+                        true
+                    }
+                    Some(T_GIVE_DOWN) => {
+                        self.bump_give(-1);
+                        true
+                    }
+                    Some(T_GIVE_UP) => {
+                        self.bump_give(1);
+                        true
+                    }
+                    Some(T_GIVE_BAR) => {
+                        // a click puts the split there
+                        if let (Some(so), Some((_, r))) = (self.disk_sel.and_then(|s| self.disk_options.get(s)).and_then(|o| o.shrink.clone()), self.hits.at(x, y)) {
+                            let frac = ((x - r.x) as f64 / r.w.max(1) as f64).clamp(0.0, 1.0);
+                            let keep = (frac * so.size as f64) as u64;
+                            self.give = (so.size.saturating_sub(keep) / so.step() * so.step()).clamp(install::MIN_BYTES, so.max_give);
+                        }
                         true
                     }
                     Some(t @ (T_WIN_YES | T_WIN_NO)) => {

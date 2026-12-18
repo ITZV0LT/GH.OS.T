@@ -1,0 +1,18 @@
+[package]
+name = "fakewin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A stand-in for Windows Boot Manager in VM tests (tools/testdisks): an EFI program that
+# registers itself in the firmware boot menu as Windows does and says so on the screen.
+
+[dependencies]
+uefi = { version = "0.41.0", default-features = false, features = ["alloc", "global_allocator", "panic_handler"] }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+
+[profile.dev]
+panic = "abort"

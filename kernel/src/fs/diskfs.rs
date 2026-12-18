@@ -93,6 +93,16 @@ pub trait Fs: Send {
     fn unlock(&mut self, _secret: &str) -> Option<Result<usize, String>> {
         None
     }
+    /// How far the volume can shrink: (size now, bytes used, smallest size). None = GH.OS.T
+    /// can't shrink this filesystem.
+    fn shrink_info(&mut self) -> Option<Result<(u64, u64, u64), String>> {
+        None
+    }
+    /// Shrink the volume to `size` bytes (its partition is made smaller afterwards); returns the
+    /// new size. `progress` hears (bytes moved, bytes to move).
+    fn shrink(&mut self, _size: u64, _progress: &mut dyn FnMut(u64, u64)) -> Option<Result<u64, String>> {
+        None
+    }
     /// What's unlocked, as bytes a driver opened later on the same volume takes back.
     fn keys(&self) -> Vec<u8> {
         Vec::new()
@@ -351,6 +361,12 @@ impl Fs for Ntfs<PartIo> {
             return Some(Err("GH.OS.T checks NTFS drives but doesn't repair them yet; Windows can (chkdsk).".into()));
         }
         Some(Ok(super::fat::Checked { problems: Ntfs::check(self), fixed: alloc::vec::Vec::new() }))
+    }
+    fn shrink_info(&mut self) -> Option<Result<(u64, u64, u64), String>> {
+        Some(Ntfs::shrink_info(self).map(|i| (i.size, i.used, i.min)))
+    }
+    fn shrink(&mut self, size: u64, progress: &mut dyn FnMut(u64, u64)) -> Option<Result<u64, String>> {
+        Some(Ntfs::shrink(self, size, progress))
     }
 }
 

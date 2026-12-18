@@ -173,81 +173,45 @@ fn read_gpt(disk: &Disk, g: &Geometry) -> Option<(Vec<u8>, u64, u64, [u8; 16])> 
 
 /// Largest aligned unallocated region in the GPT, as (first, last) LBA and size in bytes.
 pub fn free_space(disk_id: u32) -> Option<(u64, u64, u64)> {
-    let disk = storage::disk(disk_id)?;
+    free_regions(disk_id).into_iter().max_by_key(|r| r.2)
+}
+
+/// Every aligned unallocated region in the GPT, as (first, last) LBA and size in bytes.
+pub fn free_regions(disk_id: u32) -> Vec<(u64, u64, u64)> {
+    let Some(disk) = storage::disk(disk_id) else { return Vec::new() };
     let g = geometry(&disk);
-    let (entries, first_usable, last_usable, _) = read_gpt(&disk, &g)?;
+    let Some((entries, first_usable, last_usable, _)) = read_gpt(&disk, &g) else { return Vec::new() };
     let mut used: Vec<(u64, u64)> = (0..128)
         .map(|i| &entries[i * 128..i * 128 + 128])
         .filter(|e| e[..16].iter().any(|&b| b != 0))
         .map(|e| (le64(e, 32), le64(e, 40)))
         .collect();
     used.sort();
-    let mut best: Option<(u64, u64)> = None;
+    let mut out = Vec::new();
     let mut cursor = first_usable;
     for (a, b) in used.iter().copied().chain(core::iter::once((last_usable + 1, last_usable + 1))) {
         let start = cursor.next_multiple_of(g.align);
         if a > start {
-            let end = a - 1;
-            if best.is_none_or(|(s, e)| end - start > e - s) {
-                best = Some((start, end));
+            // round the end down to alignment too
+            let e = (a / g.align * g.align).saturating_sub(1);
+            if e > start {
+                out.push((start, e, (e - start + 1) * g.ss));
             }
         }
         cursor = cursor.max(b + 1);
     }
-    let (s, e) = best?;
-    // Round the end down to alignment too.
-    let e = ((e + 1) / g.align * g.align).saturating_sub(1);
-    (e > s).then(|| (s, e, (e - s + 1) * g.ss))
+    out
 }
 
 
 // ------------------------------------------------------------------ boot entry
 
-/// Add (or replace) the "GH.OS.T" entry in the firmware boot menu.
-fn add_boot_entry(slot: u32, start: u64, size: u64, part_guid: &[u8; 16], make_default: bool) -> Result<(), String> {
-    use uefi::runtime::{self, VariableAttributes, VariableVendor};
-    let mut dp = Vec::new();
-    // HD(slot, GPT, guid, start, size)
-    dp.extend_from_slice(&[0x04, 0x01, 42, 0]);
-    dp.extend_from_slice(&slot.to_le_bytes());
-    dp.extend_from_slice(&start.to_le_bytes());
-    dp.extend_from_slice(&size.to_le_bytes());
-    dp.extend_from_slice(part_guid);
-    dp.extend_from_slice(&[2, 2]);
-    // File(\EFI\GHOST\ghost.efi)
-    let path: Vec<u16> = "\\EFI\\GHOST\\ghost.efi".encode_utf16().chain(core::iter::once(0)).collect();
-    let len = 4 + path.len() * 2;
-    dp.extend_from_slice(&[0x04, 0x04]);
-    dp.extend_from_slice(&(len as u16).to_le_bytes());
-    for u in &path {
-        dp.extend_from_slice(&u.to_le_bytes());
-    }
-    dp.extend_from_slice(&[0x7F, 0xFF, 4, 0]);
-    let mut opt = Vec::new();
-    opt.extend_from_slice(&1u32.to_le_bytes()); // LOAD_OPTION_ACTIVE
-    opt.extend_from_slice(&(dp.len() as u16).to_le_bytes());
-    for u in "GH.OS.T".encode_utf16().chain(core::iter::once(0)) {
-        opt.extend_from_slice(&u.to_le_bytes());
-    }
-    opt.extend_from_slice(&dp);
-    let attrs = VariableAttributes::NON_VOLATILE | VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
-    let num: u16 = 0x6057;
-    let name = uefi::CString16::try_from(format!("Boot{num:04X}").as_str()).map_err(|_| "bad variable name")?;
-    // the firmware's own code: on some machines it crashes when called after boot
-    crate::firmware::call("adding the boot menu entry", || -> Result<(), String> {
-        runtime::set_variable(&name, &VariableVendor::GLOBAL_VARIABLE, attrs, &opt).map_err(|e| format!("firmware refused the boot entry ({:?})", e.status()))?;
-        let mut order: Vec<u16> = runtime::get_variable_boxed(uefi::cstr16!("BootOrder"), &VariableVendor::GLOBAL_VARIABLE)
-            .map(|(d, _)| d.chunks(2).filter(|c| c.len() == 2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
-            .unwrap_or_default();
-        order.retain(|&n| n != num);
-        if make_default {
-            order.insert(0, num);
-        } else {
-            order.push(num);
-        }
-        let bytes: Vec<u8> = order.iter().flat_map(|n| n.to_le_bytes()).collect();
-        runtime::set_variable(uefi::cstr16!("BootOrder"), &VariableVendor::GLOBAL_VARIABLE, attrs, &bytes).map_err(|e| format!("firmware refused the boot order ({:?})", e.status()))
-    })?
+/// Add (or replace) the "GH.OS.T" entry in the firmware boot menu and order it as asked.
+fn add_boot_entry(slot: u32, start: u64, size: u64, part_guid: &[u8; 16], policy: crate::bootmgr::Policy) -> Result<Vec<String>, String> {
+    let esp = crate::bootmgr::Esp { slot, start, size, guid: *part_guid };
+    // the firmware's own code: on some machines it crashes when called after boot (then the
+    // installed system sets it up on its first start, while the firmware is still in charge)
+    crate::firmware::call("adding the boot menu entry", || crate::bootmgr::ensure(&esp, policy))?
 }
 
 // ------------------------------------------------------------------ password hashing
@@ -343,6 +307,9 @@ pub enum Target {
     FreeSpace,
     /// Into \GHOST on an existing partition (Plan::volume), booting from Plan::esp_volume.
     Folder,
+    /// Shrink a partition (Plan::volume) by Plan::give bytes and install alongside in the
+    /// space that frees.
+    Shrink,
 }
 
 #[derive(Clone)]
@@ -361,11 +328,28 @@ pub struct Plan {
     /// boot file goes onto (volume ids).
     pub volume: Option<String>,
     pub esp_volume: Option<String>,
+    /// Shrink: how many bytes GH.OS.T gets.
+    pub give: u64,
+    /// Take other systems' loaders out of the boot order (with make_default).
+    pub only_ghost: bool,
+}
+
+impl Plan {
+    fn boot_policy(&self) -> crate::bootmgr::Policy {
+        use crate::bootmgr::Policy;
+        match (self.make_default, self.only_ghost) {
+            (true, true) => Policy::Only,
+            (true, false) => Policy::Default,
+            _ => Policy::Keep,
+        }
+    }
 }
 
 pub struct Job {
     plan: Plan,
     step: usize,
+    /// Shrink: the first block of the space the shrunken partition left.
+    freed_at: Option<u64>,
     esp: Option<(u64, u64, [u8; 16], u32)>,
     data: Option<(u64, u64, [u8; 16])>,
     pub log: Vec<String>,
@@ -394,10 +378,28 @@ pub const STEPS_FOLDER: &[&str] = &[
 ];
 const FOLDER_BOOT_MENU_STEP: usize = 3;
 
+/// The steps of an installation next to a partition it shrinks first: three of its own, then
+/// those of STEPS from "Creating partitions" on.
+pub const STEPS_SHRINK: &[&str] = &[
+    "Checking the partition to shrink",
+    "Moving files to make room",
+    "Shrinking the partition",
+    "Creating partitions",
+    "Formatting the system partition",
+    "Formatting the data partition",
+    "Copying GH.OS.T",
+    "Writing your settings and account",
+    "Adding GH.OS.T to the boot menu",
+    "Finishing",
+];
+/// STEPS_SHRINK[k] is STEPS[k - SHRINK_EXTRA] from step 3 on.
+const SHRINK_EXTRA: usize = 2;
+
 /// The steps an installation of this kind goes through.
 pub fn steps(t: &Target) -> &'static [&'static str] {
     match t {
         Target::Folder => STEPS_FOLDER,
+        Target::Shrink => STEPS_SHRINK,
         _ => STEPS,
     }
 }
@@ -406,6 +408,7 @@ pub fn steps(t: &Target) -> &'static [&'static str] {
 pub fn boot_menu_step(t: &Target) -> usize {
     match t {
         Target::Folder => FOLDER_BOOT_MENU_STEP,
+        Target::Shrink => BOOT_MENU_STEP + SHRINK_EXTRA,
         _ => BOOT_MENU_STEP,
     }
 }
@@ -433,7 +436,7 @@ fn mkdirs(fs: &mut FatFs<PartIo>, path: &str) -> Result<(), String> {
 
 impl Job {
     pub fn new(plan: Plan) -> Self {
-        Job { plan, step: 0, esp: None, data: None, log: Vec::new() }
+        Job { plan, step: 0, freed_at: None, esp: None, data: None, log: Vec::new() }
     }
 
     pub fn step(&self) -> usize {
@@ -444,15 +447,21 @@ impl Job {
         self.step >= steps(&self.plan.target).len()
     }
 
-    /// Run the next step. Errors abort the installation.
-    pub fn run_step(&mut self) -> Result<(), String> {
+    /// Run the next step (`progress` hears about long ones: done, total). Errors abort the
+    /// installation.
+    pub fn run_step(&mut self, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
         if let Target::Folder = self.plan.target {
             return self.run_folder_step();
+        }
+        let shrink = matches!(self.plan.target, Target::Shrink);
+        if shrink && self.step <= SHRINK_EXTRA {
+            return self.run_shrink_step(progress);
         }
         let started = crate::time::uptime_ms();
         let disk = storage::disk(self.plan.disk_id).ok_or("the target disk disappeared")?;
         let g = geometry(&disk);
-        let r = match self.step {
+        let inner = if shrink { self.step - SHRINK_EXTRA } else { self.step };
+        let r = match inner {
             0 => {
                 if g.sectors * g.ss < MIN_BYTES {
                     return Err("the disk is too small (at least 2 GiB is needed)".into());
@@ -486,17 +495,18 @@ impl Job {
                 let bin = crate::bootmedia::payload().ok_or("system image missing")?;
                 mkdirs(&mut fs, "/EFI/GHOST")?;
                 fs.write("/EFI/GHOST/ghost.efi", bin)?;
-                if let Target::WholeDisk = self.plan.target {
-                    mkdirs(&mut fs, "/EFI/BOOT")?;
-                    fs.write("/EFI/BOOT/BOOTX64.EFI", bin)?;
-                }
+                // the fallback path firmware uses when its boot entries are gone (this is
+                // GH.OS.T's own system partition, never another system's)
+                mkdirs(&mut fs, "/EFI/BOOT")?;
+                fs.write("/EFI/BOOT/BOOTX64.EFI", bin)?;
                 mkdirs(&mut fs, "/GHOST")?;
                 fs.write("/GHOST/boot.id", format!("{:016x}", rng()).as_bytes())?;
                 let cfg = format!(
-                    "# GH.OS.T installation\nversion={}\ndata={}\nuser={}\n",
+                    "# GH.OS.T installation\nversion={}\ndata={}\nuser={}\nboot={}\n",
                     env!("CARGO_PKG_VERSION"),
                     guid_string(&data_uuid),
-                    self.plan.user
+                    self.plan.user,
+                    self.plan.boot_policy().name()
                 );
                 fs.write("/GHOST/install.cfg", cfg.as_bytes())?;
                 Ok(())
@@ -522,10 +532,17 @@ impl Job {
             }
             BOOT_MENU_STEP => {
                 let (first, last, uuid, slot) = self.esp.ok_or("no system partition")?;
-                match add_boot_entry(slot, first, last - first + 1, &uuid, self.plan.make_default) {
-                    Ok(()) => Ok(()),
+                match add_boot_entry(slot, first, last - first + 1, &uuid, self.plan.boot_policy()) {
+                    Ok(changes) => {
+                        for c in changes {
+                            crate::klog!("install: boot menu: {c}");
+                        }
+                        Ok(())
+                    }
                     Err(e) => {
-                        // Not fatal: whole-disk installs also boot via the fallback path.
+                        // Not fatal: GH.OS.T sets it up when it first starts (pick it once in
+                        // the firmware's boot menu), and whole-disk installs boot by the
+                        // fallback path anyway.
                         self.log.push(format!("Boot menu entry not created: {e}"));
                         Ok(())
                     }
@@ -533,7 +550,74 @@ impl Job {
             }
             _ => disk.lock().flush(),
         };
-        crate::klog!("install: step {} ({}) -> {} in {} ms", self.step, STEPS[self.step.min(STEPS.len() - 1)], if r.is_ok() { "ok" } else { "FAILED" }, crate::time::uptime_ms() - started);
+        let names = steps(&self.plan.target);
+        crate::klog!("install: step {} ({}) -> {} in {} ms", self.step, names[self.step.min(names.len() - 1)], if r.is_ok() { "ok" } else { "FAILED" }, crate::time::uptime_ms() - started);
+        r?;
+        self.step += 1;
+        Ok(())
+    }
+
+    /// The first steps of a shrinking installation: check the partition, move its files out
+    /// of the way and shrink the filesystem, then the partition table entry.
+    fn run_shrink_step(&mut self, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+        use crate::storage::volumes;
+        let started = crate::time::uptime_ms();
+        let id = self.plan.volume.clone().ok_or("no partition chosen to shrink")?;
+        let v = volumes::volumes().into_iter().find(|v| v.id == id).ok_or("the partition to shrink disappeared")?;
+        let disk = storage::disk(v.disk_id).ok_or("the target disk disappeared")?;
+        let g = geometry(&disk);
+        let io = PartIo { disk: disk.clone(), start: v.part.start_lba * g.ss, len: v.part.sectors * g.ss };
+        let end = v.part.start_lba + v.part.sectors;
+        // the new end: GH.OS.T's share off the old one, on a megabyte boundary
+        let new_end = end.saturating_sub(self.plan.give / g.ss) / g.align * g.align;
+        let new_sectors = new_end.saturating_sub(v.part.start_lba);
+        let name = v.display_name();
+        let open = || -> Result<Driver, String> {
+            let mut d = Driver::open(|| io.clone(), false)?;
+            d.set_read_only(false);
+            if let Some(why) = d.write_refusal() {
+                return Err(format!("GH.OS.T can't change {name}: {why}"));
+            }
+            Ok(d)
+        };
+        let r = match self.step {
+            0 => (|| {
+                if crate::bootmedia::payload().is_none() {
+                    return Err("the GH.OS.T system image is not available in memory".to_string());
+                }
+                if self.plan.give < MIN_BYTES {
+                    return Err("GH.OS.T needs at least 2 GiB".into());
+                }
+                let (entries, _, _, _) = read_gpt(&disk, &g).ok_or("the disk has no GPT partition table")?;
+                let guid = guid_bytes(&v.part.uuid);
+                if !(0..128).any(|i| entries[i * 128 + 16..i * 128 + 32] == guid && le64(&entries, i * 128 + 32) == v.part.start_lba) {
+                    return Err(format!("{name} isn't in the partition table any more"));
+                }
+                let mut d = open()?;
+                let (_, used, min) = d.fs().shrink_info().ok_or_else(|| format!("GH.OS.T can't shrink {} partitions yet", d.type_name()))??;
+                if new_sectors * g.ss < min {
+                    return Err(format!("{name} can only shrink to {} (its files take {}); give GH.OS.T less space", crate::fs::human_size(min), crate::fs::human_size(used)));
+                }
+                crate::klog!("install: shrinking {name} from {} to {} ({} used)", crate::fs::human_size(v.part.sectors * g.ss), crate::fs::human_size(new_sectors * g.ss), crate::fs::human_size(used));
+                Ok(())
+            })(),
+            1 => (|| {
+                let mut d = open()?;
+                d.fs().shrink(new_sectors * g.ss, progress).ok_or("this filesystem can't be shrunk")??;
+                disk.lock().flush()
+            })(),
+            _ => (|| {
+                let (mut entries, _, _, disk_guid) = read_gpt(&disk, &g).ok_or("the disk has no GPT partition table")?;
+                let guid = guid_bytes(&v.part.uuid);
+                let slot = (0..128).find(|&i| entries[i * 128 + 16..i * 128 + 32] == guid).ok_or("the partition left the partition table")?;
+                entries[slot * 128 + 40..slot * 128 + 48].copy_from_slice(&(new_end - 1).to_le_bytes());
+                write_tables(&disk, &g, &entries, &disk_guid)?;
+                self.freed_at = Some(new_end);
+                storage::volumes::mark_dirty();
+                Ok(())
+            })(),
+        };
+        crate::klog!("install: step {} ({}) -> {} in {} ms", self.step, STEPS_SHRINK[self.step], if r.is_ok() { "ok" } else { "FAILED" }, crate::time::uptime_ms() - started);
         r?;
         self.step += 1;
         Ok(())
@@ -582,7 +666,7 @@ impl Job {
                 fs.write("/EFI/GHOST/ghost.efi", bin).map_err(|e| format!("couldn't copy GH.OS.T onto the EFI system partition ({e}); it needs {} MB free", bin.len() / 1_000_000 + 1))?;
                 mkdirs(&mut fs, "/GHOST")?;
                 fs.write("/GHOST/boot.id", format!("{:016x}", rng()).as_bytes())?;
-                let cfg = format!("# GH.OS.T installation (in a folder)\nversion={}\ndata={}\nuser={}\n", env!("CARGO_PKG_VERSION"), target.part.uuid, self.plan.user);
+                let cfg = format!("# GH.OS.T installation (in a folder)\nversion={}\ndata={}\nuser={}\nboot={}\n", env!("CARGO_PKG_VERSION"), target.part.uuid, self.plan.user, self.plan.boot_policy().name());
                 fs.write("/GHOST/install.cfg", cfg.as_bytes())?;
                 Ok(())
             })(),
@@ -594,8 +678,13 @@ impl Job {
             })(),
             FOLDER_BOOT_MENU_STEP => {
                 let (first, last, uuid, slot) = self.esp.ok_or("no system partition")?;
-                if let Err(e) = add_boot_entry(slot, first, last - first + 1, &uuid, self.plan.make_default) {
-                    self.log.push(format!("Boot menu entry not created: {e}"));
+                match add_boot_entry(slot, first, last - first + 1, &uuid, self.plan.boot_policy()) {
+                    Ok(changes) => {
+                        for c in changes {
+                            crate::klog!("install: boot menu: {c}");
+                        }
+                    }
+                    Err(e) => self.log.push(format!("Boot menu entry not created: {e}")),
                 }
                 Ok(())
             }
@@ -664,8 +753,12 @@ impl Job {
                 self.data = Some((data_first, data_last, data_uuid));
             }
             Target::Folder => return Err("a folder installation doesn't make partitions".into()),
-            Target::FreeSpace => {
-                let (first, last, bytes) = free_space(self.plan.disk_id).ok_or("no free space on this disk")?;
+            Target::FreeSpace | Target::Shrink => {
+                let region = match self.freed_at {
+                    Some(at) => free_regions(self.plan.disk_id).into_iter().find(|&(s, e, _)| s <= at.next_multiple_of(g.align) && at <= e),
+                    None => free_space(self.plan.disk_id),
+                };
+                let (first, last, bytes) = region.ok_or("no free space on this disk")?;
                 if bytes < MIN_BYTES {
                     return Err("not enough free space (at least 2 GiB is needed)".into());
                 }

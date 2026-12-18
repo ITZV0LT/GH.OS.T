@@ -17,6 +17,7 @@ mod bootmaker;
 mod apps;
 mod arch;
 mod bootmedia;
+mod bootmgr;
 mod install;
 mod devinfo;
 mod dma;

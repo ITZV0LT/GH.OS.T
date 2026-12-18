@@ -56,6 +56,43 @@ fn find_boot_partition() -> Option<(u64, u64)> {
     }
     None
 }
+/// The EFI system partition we started from, as a boot menu entry names it (GPT disks only).
+fn boot_esp() -> Option<crate::bootmgr::Esp> {
+    use uefi::proto::device_path::DevicePath;
+    use uefi::proto::device_path::media::{HardDrive, PartitionSignature};
+    use uefi::proto::loaded_image::LoadedImage;
+    let dev = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle()).ok()?.device()?;
+    let dp = boot::open_protocol_exclusive::<DevicePath>(dev).ok()?;
+    for node in dp.node_iter() {
+        if let Ok(hd) = <&HardDrive>::try_from(node) {
+            let PartitionSignature::Guid(g) = hd.partition_signature() else { return None };
+            return Some(crate::bootmgr::Esp { slot: hd.partition_number(), start: hd.partition_start(), size: hd.partition_size(), guid: g.to_bytes() });
+        }
+    }
+    None
+}
+
+/// An installed GH.OS.T keeps the boot menu the way the installation asked (install.cfg
+/// "boot=only|default|keep"): its entry there, first, other systems out of the boot order.
+/// Done now, while the firmware is in charge, so it also works on firmware that fails when
+/// asked later, and it undoes a Windows update that put Windows Boot Manager back on top.
+fn keep_boot_menu(cfg: &str) {
+    let Some(policy) = cfg.lines().find_map(|l| l.strip_prefix("boot=")).and_then(crate::bootmgr::Policy::parse) else { return };
+    let Some(esp) = boot_esp() else {
+        crate::klog!("boot menu: started from a disk without GPT; left as it is");
+        return;
+    };
+    match crate::bootmgr::ensure(&esp, policy) {
+        Ok(c) if c.is_empty() => crate::klog!("boot menu: as it should be ({})", policy.name()),
+        Ok(c) => {
+            for l in c {
+                crate::klog!("boot menu: {l}");
+            }
+        }
+        Err(e) => crate::klog!("boot menu: {e}"),
+    }
+}
+
 static PRESETS: spin::Once<Vec<(&'static str, Vec<u8>)>> = spin::Once::new();
 static MODE: spin::Once<(Media, Mode)> = spin::Once::new();
 
@@ -114,7 +151,9 @@ pub fn probe() -> Probe {
         p.media = Media::Installer;
     } else if let Ok(d) = fs.read(uefi::cstr16!("GHOST\\install.cfg")) {
         p.media = Media::Installed;
-        p.install_cfg = Some(String::from_utf8_lossy(&d).into_owned());
+        let cfg = String::from_utf8_lossy(&d).into_owned();
+        keep_boot_menu(&cfg);
+        p.install_cfg = Some(cfg);
     }
     // Keep our own binary: once the firmware is gone we may not be able to read this medium
     // (USB sticks need the xHCI driver), but the installer still needs to copy it.
