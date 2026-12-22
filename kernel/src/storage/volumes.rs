@@ -303,7 +303,7 @@ pub fn unlock_inside(vfs: &mut Vfs, id: &str, secret: &str) -> Result<String, St
     };
     // a mounted volume is unlocked in its own driver: its files appear where it's mounted
     let (keys, locked) = match &shared {
-        Some(s) => unlock(&mut *s.lock())?,
+        Some(s) => unlock(&mut *crate::task::lock(&s))?,
         None => unlock(&mut open_driver(&v, true)?)?,
     };
     {
@@ -338,15 +338,57 @@ pub fn lock_inside(vfs: &mut Vfs, id: &str) -> Result<(), String> {
 }
 
 fn open_shared(v: &Volume, read_only: bool) -> Result<Shared, String> {
-    let mut st = STATE.lock();
-    if let Some((_, s)) = st.open.iter().find(|(i, _)| *i == v.id) {
-        s.lock().set_read_only(read_only);
-        return Ok(s.clone());
+    // (STATE is let go before waiting for the driver: a task holding it may need STATE)
+    let open = STATE.lock().open.iter().find(|(i, _)| *i == v.id).map(|(_, s)| s.clone());
+    if let Some(s) = open {
+        crate::task::lock(&s).set_read_only(read_only);
+        return Ok(s);
     }
     let drv = open_driver(v, read_only)?;
     let shared = Arc::new(Mutex::new(drv));
-    st.open.push((v.id.clone(), shared.clone()));
+    STATE.lock().open.push((v.id.clone(), shared.clone()));
     Ok(shared)
+}
+
+/// Whether a volume's driver is open (mounted, or holding GH.OS.T's home and settings).
+pub fn in_use(id: &str) -> bool {
+    STATE.lock().open.iter().any(|(i, _)| i == id)
+}
+
+/// Whether GH.OS.T keeps its home and settings on this volume.
+pub fn is_data_drive(v: &Volume) -> bool {
+    install_value("data").is_some_and(|d| d.trim().eq_ignore_ascii_case(&v.part.uuid))
+}
+
+/// Do something with a volume's filesystem, mounted or not: through the driver it's mounted
+/// with (two drivers writing one volume would each go by their own idea of what's free), or
+/// one opened for this. With `write`, writing is on meanwhile, or this fails with why not.
+pub fn with_fs<R>(id: &str, write: bool, f: impl FnOnce(&mut dyn crate::fs::diskfs::Fs) -> Result<R, String>) -> Result<R, String> {
+    let v = find(id).ok_or("the drive disappeared")?;
+    let open = STATE.lock().open.iter().find(|(i, _)| i == id).map(|(_, s)| s.clone());
+    let run = |d: &mut Driver| -> Result<R, String> {
+        if !write {
+            return f(d.fs());
+        }
+        let was = d.writable();
+        d.set_read_only(false);
+        if !d.writable() {
+            return Err(format!("GH.OS.T can't write to {}: {}", v.display_name(), d.write_refusal().unwrap_or_else(|| "it's read-only".into())));
+        }
+        let r = f(d.fs());
+        d.set_read_only(!was);
+        r
+    };
+    let r = match open {
+        Some(s) => run(&mut crate::task::lock(&s)),
+        None => run(&mut open_driver(&v, !write)?),
+    };
+    if write {
+        if let Some(d) = super::disk(v.disk_id) {
+            d.lock().flush()?;
+        }
+    }
+    r
 }
 
 /// Mount a volume at /mnt/<name>. Write access only if requested *and* the driver supports it.
@@ -376,7 +418,7 @@ pub fn mount_subdir(vfs: &mut Vfs, id: &str, prefix: &str, point: &str) -> Resul
     let v = find(id).ok_or("volume not found")?;
     let shared = open_shared(&v, false)?;
     {
-        let mut d = shared.lock();
+        let mut d = crate::task::lock(&shared);
         let f = d.fs();
         let mut cur = String::new();
         for part in prefix.split('/').filter(|s| !s.is_empty()) {
@@ -446,7 +488,7 @@ pub fn check(vfs: &mut Vfs, id: &str, fix: bool) -> Result<crate::fs::fat::Check
     let shared = STATE.lock().open.iter().find(|(i, _)| *i == id).map(|(_, s)| s.clone());
     let r = match shared {
         // a mounted volume is checked through its own driver (it knows about files in use)
-        Some(s) if !fix => s.lock().fs().check(false),
+        Some(s) if !fix => crate::task::lock(&s).fs().check(false),
         _ => {
             let mut drv = open_driver(&v, true)?;
             let r = drv.fs().check(fix);

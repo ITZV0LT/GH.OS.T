@@ -1214,6 +1214,9 @@ impl<D: ByteIo> Ntfs<D> {
         let mut names: Vec<(u64, Vec<u16>, u64, u8)> = Vec::new(); // (parent, name, file mref, namespace)
         let mut indexed: Vec<(u64, Vec<u16>, u64)> = Vec::new(); // (folder, name, file mref)
         let mut seqs: BTreeMap<u64, u16> = BTreeMap::new();
+        // records with a reparse point / an object id (what $Reparse and $ObjId may index)
+        let mut reparse: BTreeSet<u64> = BTreeSet::new();
+        let mut objid: BTreeSet<u64> = BTreeSet::new();
         for n in 0..self.record_count() {
             let rec = match self.record(n) {
                 Ok(r) => r,
@@ -1231,7 +1234,14 @@ impl<D: ByteIo> Ntfs<D> {
                 continue;
             }
             seqs.insert(n, rec.seq());
+            let owner = if rec.base() != 0 { rec.base() & 0xFFFF_FFFF_FFFF } else { n };
             for a in &rec.attrs {
+                if a.ty() == AT_REPARSE_POINT {
+                    reparse.insert(owner);
+                }
+                if a.ty() == AT_OBJECT_ID {
+                    objid.insert(owner);
+                }
                 if !a.nonres() {
                     continue;
                 }
@@ -1255,11 +1265,13 @@ impl<D: ByteIo> Ntfs<D> {
                     Err(e) => p.push(format!("record {n}: {e}")),
                 }
             }
+            // (a very fragmented file's names may have moved to an extension record)
+            let file = if rec.base() != 0 { rec.base() } else { rec.mref() };
+            for a in rec.attrs.iter().filter(|a| a.ty() == AT_FILE_NAME && !a.nonres() && a.value().len() >= 0x42) {
+                names.push((le64(a.value(), 0) & 0xFFFF_FFFF_FFFF, key_name(a.value()), file, a.value()[0x41]));
+            }
             if rec.base() != 0 {
                 continue;
-            }
-            for a in rec.attrs.iter().filter(|a| a.ty() == AT_FILE_NAME && !a.nonres() && a.value().len() >= 0x42) {
-                names.push((le64(a.value(), 0) & 0xFFFF_FFFF_FFFF, key_name(a.value()), rec.mref(), a.value()[0x41]));
             }
             let hdr_links = le16(&rec.hdr, 0x12);
             if n >= 24 && hdr_links != rec.links() && rec.get(AT_ATTRIBUTE_LIST, &[]).is_none() {
@@ -1288,11 +1300,13 @@ impl<D: ByteIo> Ntfs<D> {
             p.push(format!("... {wrong} clusters wrong in $Bitmap"));
         }
         // names in records against index entries
+        let index_set: BTreeSet<(u64, &[u16], u64)> = indexed.iter().map(|(d, n, m)| (*d, n.as_slice(), m & 0xFFFF_FFFF_FFFF)).collect();
+        let name_set: BTreeSet<(u64, &[u16], u64)> = names.iter().map(|(d, n, m, _)| (*d, n.as_slice(), m & 0xFFFF_FFFF_FFFF)).collect();
         for (dir, name, mref, ns) in &names {
             if (*mref & 0xFFFF_FFFF_FFFF) == 5 {
                 continue;
             }
-            if !indexed.iter().any(|(d, n, m)| d == dir && n == name && (*m & 0xFFFF_FFFF_FFFF) == (*mref & 0xFFFF_FFFF_FFFF)) {
+            if !index_set.contains(&(*dir, name.as_slice(), mref & 0xFFFF_FFFF_FFFF)) {
                 p.push(format!("record {}: name {:?} (namespace {ns}) isn't in folder {dir}'s index", mref & 0xFFFF_FFFF_FFFF, utf16_name(name)));
             }
         }
@@ -1303,11 +1317,70 @@ impl<D: ByteIo> Ntfs<D> {
                 Some(&s) if s != (mref >> 48) as u16 => p.push(format!("folder {dir}: {:?} points to record {num} with sequence {}, the record has {s}", utf16_name(name), mref >> 48)),
                 _ => {}
             }
-            if !names.iter().any(|(d, n, m, _)| d == dir && n == name && (*m & 0xFFFF_FFFF_FFFF) == num) {
+            if !name_set.contains(&(*dir, name.as_slice(), num)) {
                 p.push(format!("folder {dir}: {:?} -> record {num}, which has no such name", utf16_name(name)));
             }
         }
+        // $Reparse and $ObjId point only at records that have a reparse point / object id
+        for (path, idx, set, what) in [("/$Extend/$Reparse", "$R", &reparse, "a reparse point"), ("/$Extend/$ObjId", "$O", &objid, "an object id")] {
+            let units: Vec<u16> = idx.encode_utf16().collect();
+            let entries = match self.view_entries(path, &units) {
+                Ok(e) => e,
+                Err(e) => {
+                    p.push(format!("{path}: {e}"));
+                    continue;
+                }
+            };
+            let mut bad = 0;
+            for e in &entries {
+                let m = if idx == "$R" {
+                    if e.len() < 0x1C {
+                        continue;
+                    }
+                    le64(e, 0x14)
+                } else {
+                    let off = le16(e, 0) as usize;
+                    if off + 8 > e.len() {
+                        continue;
+                    }
+                    le64(e, off)
+                };
+                let num = m & 0xFFFF_FFFF_FFFF;
+                if !set.contains(&num) {
+                    if bad < 10 {
+                        p.push(format!("{path}: an entry points to record {num}, which {}", if seqs.contains_key(&num) { format!("has no {what}") } else { "isn't in use".into() }));
+                    }
+                    bad += 1;
+                }
+            }
+            if bad > 10 {
+                p.push(format!("{path}: ... {bad} such entries"));
+            }
+        }
         p
+    }
+
+    /// Every entry of a view index (in order), as raw bytes; empty if the file isn't there.
+    pub fn view_entries(&mut self, path: &str, name: &[u16]) -> Result<Vec<Vec<u8>>, String> {
+        let Ok(rec) = self.lookup(path) else { return Ok(Vec::new()) };
+        let Some(root) = rec.get(AT_INDEX_ROOT, name) else { return Ok(Vec::new()) };
+        let v = root.value().to_vec();
+        if v.len() < 0x20 {
+            return Err("corrupt index root".into());
+        }
+        let ib = le32(&v, 8) as u64;
+        if !(512..=65536).contains(&ib) {
+            return Err("corrupt index root".into());
+        }
+        let unit = if ib >= self.cs { self.cs } else { 512 };
+        let (top, top_end) = raw_entries(&v, 0x10 + le32(&v, 0x10) as usize, 0x10 + le32(&v, 0x14) as usize)?;
+        let mut runs = Vec::new();
+        for a in self.extents(&rec, AT_INDEX_ALLOCATION, name)? {
+            runs.extend(a.runs()?);
+        }
+        let mut all = Vec::new();
+        self.raw_walk(&runs, ib, unit, &top, top_end, &mut all, 0)?;
+        Ok(all)
     }
 
     /// Check one folder's index; returns its entries.
@@ -1503,14 +1576,26 @@ impl<D: ByteIo> Ntfs<D> {
     }
 
     fn mark(&mut self, start: u64, n: u64, used: bool) -> Result<(), String> {
-        for c in start..start + n {
+        let end = start + n;
+        let mut c = start;
+        while c < end {
             let k = c / 8 / CHUNK;
-            let i = (c / 8 % CHUNK) as usize;
+            let stop = ((k + 1) * CHUNK * 8).min(end);
             let b = self.chunk(k)?;
-            if used {
-                b[i] |= 1 << (c % 8);
-            } else {
-                b[i] &= !(1 << (c % 8));
+            while c < stop {
+                let i = (c / 8 % CHUNK) as usize;
+                if c % 8 == 0 && c + 8 <= stop {
+                    // whole bytes at a time (freeing a big file touches millions of bits)
+                    b[i] = if used { 0xFF } else { 0 };
+                    c += 8;
+                    continue;
+                }
+                if used {
+                    b[i] |= 1 << (c % 8);
+                } else {
+                    b[i] &= !(1 << (c % 8));
+                }
+                c += 1;
             }
             self.chunks.get_mut(&k).unwrap().1 = true;
         }
@@ -3314,6 +3399,746 @@ impl<D: ByteIo> Ntfs<D> {
             self.bitmap_runs = bm_runs;
             self.chunks.clear();
             self.hint = 0;
+            Ok(())
+        })();
+        self.finish(r)?;
+        Ok(sectors * bps)
+    }
+}
+
+// ---------------------------------------------------------------- whole trees at once
+
+/// No parent known (a record without names, or not in use).
+const NO_PARENT: u32 = u32::MAX;
+const SV_USED: u8 = 1;
+const SV_DIR: u8 = 2;
+/// An extension record (its base is in Survey::ext).
+const SV_EXT: u8 = 4;
+/// A OneDrive-style placeholder whose contents are only in the cloud.
+const SV_ONLINE_ONLY: u8 = 8;
+const AT_OBJECT_ID: u32 = 0x40;
+const MASK48: u64 = 0xFFFF_FFFF_FFFF;
+
+/// What one pass over the MFT tells about every record: where its names are, how big it is.
+struct Survey {
+    /// The folder of each record's first name.
+    parent: Vec<u32>,
+    /// More folders, for files with hard links in several.
+    extra: BTreeMap<u32, Vec<u32>>,
+    /// Extension record -> its base record.
+    ext: BTreeMap<u32, u32>,
+    /// Bytes of each file's unnamed data stream.
+    size: Vec<u64>,
+    flags: Vec<u8>,
+}
+
+impl Survey {
+    fn parents(&self, n: usize) -> impl Iterator<Item = u32> + '_ {
+        let first = (self.parent[n] != NO_PARENT).then_some(self.parent[n]);
+        first.into_iter().chain(self.extra.get(&(n as u32)).into_iter().flatten().copied())
+    }
+
+    /// (bytes, files, online-only files) under each of `roots` (records), each counted once.
+    fn totals(&self, roots: &[u64]) -> Vec<(u64, u64, u64)> {
+        let index: BTreeMap<u32, usize> = roots.iter().enumerate().map(|(i, &r)| (r as u32, i)).collect();
+        let mut out = vec![(0u64, 0u64, 0u64); roots.len()];
+        for n in 0..self.parent.len() {
+            let f = self.flags[n];
+            if f & SV_USED == 0 || f & SV_EXT != 0 {
+                continue;
+            }
+            let mut cur = n as u32;
+            for _ in 0..256 {
+                if let Some(&i) = index.get(&cur) {
+                    out[i].0 += self.size[n];
+                    if f & SV_DIR == 0 {
+                        out[i].1 += 1;
+                    }
+                    if f & SV_ONLINE_ONLY != 0 {
+                        out[i].2 += 1;
+                    }
+                    break;
+                }
+                let p = self.parent[cur as usize];
+                if p == NO_PARENT || p == cur || cur == 5 || p as usize >= self.parent.len() {
+                    break;
+                }
+                cur = p;
+            }
+        }
+        out
+    }
+}
+
+/// A view index entry ($Reparse's $R, $ObjId's $O: key and data) kept as its bytes, without
+/// the pointer to a child node; with that child.
+type RawEntry = (Vec<u8>, Option<u64>);
+
+fn raw_entries(d: &[u8], start: usize, end: usize) -> Result<(Vec<RawEntry>, Option<u64>), String> {
+    let mut p = start;
+    let end = end.min(d.len());
+    let mut out = Vec::new();
+    loop {
+        if p + 0x10 > end {
+            return Err("corrupt NTFS index".into());
+        }
+        let len = le16(d, p + 8) as usize;
+        let flags = le16(d, p + 0x0C);
+        if len < 0x10 || p + len > end || len % 8 != 0 {
+            return Err("corrupt NTFS index".into());
+        }
+        let sub = if flags & 1 != 0 {
+            if len < 0x18 {
+                return Err("corrupt NTFS index".into());
+            }
+            Some(le64(d, p + len - 8))
+        } else {
+            None
+        };
+        if flags & 2 != 0 {
+            return Ok((out, sub));
+        }
+        let body = len - if sub.is_some() { 8 } else { 0 };
+        let mut e = d[p..p + body].to_vec();
+        put16(&mut e, 8, body as u16);
+        put16(&mut e, 0x0C, 0);
+        out.push((e, sub));
+        p += len;
+    }
+}
+
+fn raw_len(e: &RawEntry) -> usize {
+    e.0.len() + if e.1.is_some() { 8 } else { 0 }
+}
+
+fn ser_raw(entries: &[RawEntry], end_sub: Option<u64>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (e, sub) in entries {
+        let mut b = e.clone();
+        if let Some(v) = sub {
+            b.extend_from_slice(&v.to_le_bytes());
+            put16(&mut b, 0x0C, 1);
+        }
+        let n = b.len() as u16;
+        put16(&mut b, 8, n);
+        out.extend(b);
+    }
+    let len = 0x10 + if end_sub.is_some() { 8 } else { 0 };
+    let mut b = vec![0u8; len];
+    put16(&mut b, 8, len as u16);
+    put16(&mut b, 0x0C, 2 | end_sub.is_some() as u16);
+    if let Some(v) = end_sub {
+        put64(&mut b, len - 8, v);
+    }
+    out.extend(b);
+    out
+}
+
+impl<D: ByteIo> Ntfs<D> {
+    /// One pass over the MFT (`progress` hears records done of `total`, from `base`).
+    fn survey(&mut self, progress: &mut dyn FnMut(u64, u64), base: u64, total: u64) -> Result<Survey, String> {
+        let count = self.record_count() as usize;
+        let mut sv = Survey { parent: vec![NO_PARENT; count], extra: BTreeMap::new(), ext: BTreeMap::new(), size: vec![0; count], flags: vec![0; count] };
+        let per = ((1u64 << 20) / self.rec_size).max(1);
+        let runs = self.mft_runs.clone();
+        let mut n = 0u64;
+        while n < count as u64 {
+            let k = per.min(count as u64 - n);
+            let mut buf = vec![0u8; (k * self.rec_size) as usize];
+            self.read_stream(&runs, n * self.rec_size, &mut buf)?;
+            for i in 0..k {
+                let num = (n + i) as usize;
+                let b = &buf[(i * self.rec_size) as usize..((i + 1) * self.rec_size) as usize];
+                if &b[0..4] != b"FILE" || le16(b, 0x16) & MFT_RECORD_IN_USE == 0 {
+                    continue;
+                }
+                let mut f = SV_USED;
+                if le16(b, 0x16) & MFT_RECORD_IS_DIR != 0 {
+                    f |= SV_DIR;
+                }
+                let base_ref = (le64(b, 0x20) & MASK48) as usize;
+                let owner = if base_ref != 0 && base_ref != num && base_ref < count {
+                    f |= SV_EXT;
+                    sv.ext.insert(num as u32, base_ref as u32);
+                    base_ref
+                } else {
+                    num
+                };
+                sv.flags[num] |= f;
+                // a record that doesn't parse keeps no names: nothing below counts it removed
+                let Ok(r) = Self::parse_record(num as u64, b.to_vec()) else { continue };
+                for a in &r.attrs {
+                    match a.ty() {
+                        AT_FILE_NAME if !a.nonres() && a.value().len() >= 0x42 => {
+                            let p = (le64(a.value(), 0) & MASK48) as u32;
+                            if sv.parent[owner] == NO_PARENT {
+                                sv.parent[owner] = p;
+                            } else if sv.parent[owner] != p {
+                                let e = sv.extra.entry(owner as u32).or_default();
+                                if !e.contains(&p) {
+                                    e.push(p);
+                                }
+                            }
+                        }
+                        AT_DATA if a.name().is_empty() && a.start_vcn() == 0 => {
+                            sv.size[owner] = if a.nonres() { a.data_size() } else { a.value().len() as u64 };
+                        }
+                        AT_STANDARD_INFORMATION if !a.nonres() && a.value().len() >= 0x24 => {
+                            // offline, or "recall on data access": contents only in the cloud
+                            if le32(a.value(), 0x20) & (0x1000 | 0x0040_0000) != 0 {
+                                sv.flags[owner] |= SV_ONLINE_ONLY;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            n += k;
+            progress(base + n, total);
+        }
+        Ok(sv)
+    }
+
+    /// Bytes, files and online-only files under each path (a missing path counts nothing).
+    pub fn tree_sizes(&mut self, paths: &[String], progress: &mut dyn FnMut(u64, u64)) -> Result<Vec<(u64, u64, u64)>, String> {
+        let mut roots = Vec::new();
+        for p in paths {
+            roots.push(self.lookup(p).map(|r| r.num).unwrap_or(u64::MAX));
+        }
+        let count = self.record_count();
+        let sv = self.survey(progress, 0, count)?;
+        Ok(sv.totals(&roots))
+    }
+
+    /// Remove whole folders (and files) with everything under them, in one go: their entries
+    /// leave their folders first (from then on nothing can reach them), then every record
+    /// under them is freed in MFT order with its clusters. Files with another name outside
+    /// the trees stay (they lose only the names inside). Nothing in `keep` may be inside a
+    /// tree. Returns (files removed, bytes freed).
+    pub fn remove_trees(&mut self, paths: &[String], keep: &[String], progress: &mut dyn FnMut(u64, u64)) -> Result<(u64, u64), String> {
+        if self.read_only {
+            return Err(self.refusal.clone().unwrap_or_else(|| "read-only filesystem".into()));
+        }
+        if !self.pending.is_empty() || self.changes > 0 {
+            return Err("files are still being written".into());
+        }
+        // the tops: (folder they're in, record)
+        let mut tops: Vec<(u64, u64)> = Vec::new();
+        for p in paths {
+            if p.trim_matches('/').is_empty() {
+                return Err("the whole volume can't be removed this way".into());
+            }
+            let (dir, _, units) = self.parent_and_name(p)?;
+            let Some(e) = self.idx_lookup(&dir, &units)? else { continue };
+            let num = e.mref & MASK48;
+            if num < 24 || dir.num == 11 {
+                return Err(format!("{p} is an NTFS system file"));
+            }
+            tops.push((dir.num, num));
+        }
+        let mut kept = Vec::new();
+        for k in keep {
+            if let Ok(r) = self.lookup(k) {
+                kept.push(r.num);
+            }
+        }
+        let count = self.record_count() as usize;
+        let sv = self.survey(progress, 0, 2 * count as u64)?;
+
+        // which records go: 0 unknown, 1 goes, 2 stays
+        let mut state = vec![0u8; count];
+        for &(_, n) in &tops {
+            state[n as usize] = 1;
+        }
+        for n in 0..24.min(count) {
+            state[n] = 2;
+        }
+        // a folder goes when a folder above it does
+        let mut chain: Vec<usize> = Vec::new();
+        let mut folder_goes = |state: &mut Vec<u8>, d: usize| -> bool {
+            chain.clear();
+            let mut cur = d;
+            let verdict = loop {
+                if cur >= count {
+                    break 2;
+                }
+                if state[cur] != 0 {
+                    break state[cur];
+                }
+                chain.push(cur);
+                let p = sv.parent[cur];
+                if p == NO_PARENT || p as usize == cur || chain.len() > 1024 {
+                    break 2;
+                }
+                cur = p as usize;
+            };
+            for &c in &chain {
+                state[c] = verdict;
+            }
+            verdict == 1
+        };
+        let top_set: BTreeSet<u64> = tops.iter().map(|&(_, t)| t).collect();
+        let mut doomed = vec![false; count];
+        let mut partial: Vec<u64> = Vec::new();
+        for n in 0..count {
+            let f = sv.flags[n];
+            if f & SV_USED == 0 || f & SV_EXT != 0 {
+                continue;
+            }
+            if top_set.contains(&(n as u64)) {
+                doomed[n] = true;
+                continue;
+            }
+            if f & SV_DIR != 0 {
+                doomed[n] = folder_goes(&mut state, n);
+                continue;
+            }
+            let parents: Vec<u32> = sv.parents(n).collect();
+            if parents.is_empty() || n < 24 {
+                continue;
+            }
+            let gone = parents.iter().filter(|&&p| folder_goes(&mut state, p as usize)).count();
+            if gone == parents.len() {
+                doomed[n] = true;
+            } else if gone > 0 {
+                partial.push(n as u64);
+            }
+        }
+        for (&e, &b) in &sv.ext {
+            if (b as usize) < count && doomed[b as usize] {
+                doomed[e as usize] = true;
+            }
+        }
+        for &k in &kept {
+            if doomed.get(k as usize).copied().unwrap_or(false) {
+                return Err("internal error: something to keep is inside what would be removed".into());
+            }
+        }
+        let files = (0..count).filter(|&n| doomed[n] && sv.flags[n] & (SV_DIR | SV_EXT) == 0).count() as u64;
+        let mut freed = 0u64;
+
+        self.begin()?;
+        let r = (|| -> Result<(), String> {
+            // 1. out of their folders
+            for &(pd, num) in &tops {
+                if doomed[pd as usize] {
+                    continue;
+                }
+                let f = self.record(num)?;
+                for (_, name, ns) in Self::names_in(&f, pd) {
+                    let mut dir = self.record(pd)?;
+                    let r = self.idx_remove(&mut dir, &name, f.mref());
+                    if ns != NS_DOS {
+                        r?; // (an 8.3 twin may not be indexed on its own)
+                    }
+                }
+            }
+            self.dev.flush()?;
+            // 2. the records and their clusters, a megabyte of MFT at a time
+            let per = ((1u64 << 20) / self.rec_size).max(1);
+            let runs = self.mft_runs.clone();
+            let mut n = 0u64;
+            while n < count as u64 {
+                let k = per.min(count as u64 - n);
+                if !(n..n + k).any(|x| doomed[x as usize]) {
+                    n += k;
+                    progress(count as u64 + n, 2 * count as u64);
+                    continue;
+                }
+                let mut buf = vec![0u8; (k * self.rec_size) as usize];
+                self.read_stream(&runs, n * self.rec_size, &mut buf)?;
+                for i in 0..k {
+                    let num = n + i;
+                    if !doomed[num as usize] {
+                        continue;
+                    }
+                    let o = (i * self.rec_size) as usize;
+                    let b = &mut buf[o..o + self.rec_size as usize];
+                    if &b[0..4] != b"FILE" || le16(b, 0x16) & MFT_RECORD_IN_USE == 0 {
+                        continue;
+                    }
+                    if let Ok(rec) = Self::parse_record(num, b.to_vec()) {
+                        for a in rec.attrs.iter().filter(|a| a.nonres()) {
+                            if let Ok(rs) = a.runs() {
+                                freed += rs.iter().filter(|x| x.lcn.is_some()).map(|x| x.len).sum::<u64>() * self.cs;
+                                self.free_runs(&rs)?;
+                            }
+                        }
+                    }
+                    // not in use, and a new sequence number (both in the first sector, clear of
+                    // the update sequence array, so the fixups stay valid)
+                    let mut seq = le16(b, 0x10).wrapping_add(1);
+                    if seq == 0 {
+                        seq = 1;
+                    }
+                    put16(b, 0x10, seq);
+                    let fl = le16(b, 0x16) & !(MFT_RECORD_IN_USE | MFT_RECORD_IS_DIR);
+                    put16(b, 0x16, fl);
+                    self.set_mft_bit(num, false);
+                }
+                self.write_mapped(&runs, n * self.rec_size, &buf)?;
+                n += k;
+                progress(count as u64 + n, 2 * count as u64);
+            }
+            self.dev.flush()?;
+            // 3. files that stay lose their names inside the removed folders
+            for &num in &partial {
+                let mut rec = self.record(num)?;
+                if rec.get(AT_ATTRIBUTE_LIST, &[]).is_some() {
+                    continue; // its names may sit in extension records: left for chkdsk
+                }
+                let before = rec.attrs.len();
+                rec.attrs.retain(|a| !(a.ty() == AT_FILE_NAME && !a.nonres() && a.value().len() >= 0x42 && doomed.get((le64(a.value(), 0) & MASK48) as usize).copied().unwrap_or(false)));
+                if rec.attrs.len() != before && rec.links() > 0 {
+                    self.write_record(&rec)?;
+                }
+            }
+            // 4. $Reparse and $ObjId forget the removed files
+            let gone = |m: u64| doomed.get((m & MASK48) as usize).copied().unwrap_or(false);
+            self.view_purge("/$Extend/$Reparse", &[b'$' as u16, b'R' as u16], &|e: &[u8]| e.len() >= 0x1C && gone(le64(e, 0x14)))?;
+            self.view_purge("/$Extend/$ObjId", &[b'$' as u16, b'O' as u16], &|e: &[u8]| {
+                let off = le16(e, 0) as usize;
+                off + 8 <= e.len() && gone(le64(e, off))
+            })?;
+            Ok(())
+        })();
+        self.finish(r)?;
+        Ok((files, freed))
+    }
+
+    /// Drop the entries `dead` picks from a view index (an index of a system file, like
+    /// $Reparse's $R) and write the index anew. Returns how many went.
+    fn view_purge(&mut self, path: &str, name: &[u16], dead: &dyn Fn(&[u8]) -> bool) -> Result<usize, String> {
+        let Ok(mut rec) = self.lookup(path) else { return Ok(0) };
+        if rec.get(AT_ATTRIBUTE_LIST, &[]).is_some() {
+            return Ok(0); // too big to rewrite here; stale entries are only noise for chkdsk
+        }
+        let Some(root) = rec.get(AT_INDEX_ROOT, name) else { return Ok(0) };
+        let v = root.value().to_vec();
+        if v.len() < 0x20 {
+            return Err(format!("corrupt NTFS: {path} index root"));
+        }
+        let info = v[..0x10].to_vec();
+        let ib = le32(&v, 8) as u64;
+        if !(512..=65536).contains(&ib) {
+            return Err(format!("corrupt NTFS: {path} index root"));
+        }
+        let unit = if ib >= self.cs { self.cs } else { 512 };
+        let eo = 0x10 + le32(&v, 0x10) as usize;
+        let il = 0x10 + le32(&v, 0x14) as usize;
+        let (top, top_end) = raw_entries(&v, eo, il)?;
+        let runs = match rec.get(AT_INDEX_ALLOCATION, name) {
+            Some(a) => a.runs()?,
+            None => Vec::new(),
+        };
+        let mut all = Vec::new();
+        self.raw_walk(&runs, ib, unit, &top, top_end, &mut all, 0)?;
+        let before = all.len();
+        all.retain(|e| !dead(e));
+        let removed = before - all.len();
+        if removed > 0 {
+            self.raw_rebuild(&mut rec, name, &info, ib, unit, all)?;
+        }
+        Ok(removed)
+    }
+
+    fn raw_block(&mut self, runs: &[Run], ib: u64, unit: u64, vcn: u64) -> Result<(Vec<RawEntry>, Option<u64>), String> {
+        let mut b = vec![0u8; ib as usize];
+        self.read_mapped(runs, vcn * unit, &mut b)?;
+        if &b[0..4] != b"INDX" {
+            return Err("corrupt NTFS index block".into());
+        }
+        Self::unfix(&mut b)?;
+        let eo = 0x18 + le32(&b, 0x18) as usize;
+        let il = 0x18 + le32(&b, 0x1C) as usize;
+        raw_entries(&b, eo, il)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn raw_walk(&mut self, runs: &[Run], ib: u64, unit: u64, entries: &[RawEntry], end_sub: Option<u64>, out: &mut Vec<Vec<u8>>, depth: u32) -> Result<(), String> {
+        if depth > 16 {
+            return Err("corrupt NTFS index (too deep)".into());
+        }
+        for (e, sub) in entries {
+            if let Some(v) = sub {
+                let (c, ce) = self.raw_block(runs, ib, unit, *v)?;
+                self.raw_walk(runs, ib, unit, &c, ce, out, depth + 1)?;
+            }
+            out.push(e.clone());
+        }
+        if let Some(v) = end_sub {
+            let (c, ce) = self.raw_block(runs, ib, unit, v)?;
+            self.raw_walk(runs, ib, unit, &c, ce, out, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn raw_set_root(&self, rec: &mut Rec, name: &[u16], info: &[u8], entries: &[RawEntry], end_sub: Option<u64>) -> Result<bool, String> {
+        let ents = ser_raw(entries, end_sub);
+        let mut v = vec![0u8; 0x20];
+        v[..0x10].copy_from_slice(info);
+        put32(&mut v, 0x10, 0x10);
+        put32(&mut v, 0x14, (0x10 + ents.len()) as u32);
+        put32(&mut v, 0x18, (0x10 + ents.len()) as u32);
+        v[0x1C] = end_sub.is_some() as u8;
+        v.extend(ents);
+        let i = rec.find(AT_INDEX_ROOT, name).ok_or("corrupt NTFS: index root")?;
+        let old = rec.attrs[i].clone();
+        rec.attrs[i] = old.with_value(&v);
+        if !self.fits(rec) {
+            rec.attrs[i] = old;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn raw_write_block(&mut self, runs: &[Run], ib: u64, unit: u64, vcn: u64, entries: &[RawEntry], end_sub: Option<u64>) -> Result<(), String> {
+        let uc = (ib / 512) as usize + 1;
+        let eo = align8(0x28 + uc * 2);
+        let ents = ser_raw(entries, end_sub);
+        if eo + ents.len() > ib as usize {
+            return Err("internal error: index node overflow".into());
+        }
+        let mut b = vec![0u8; ib as usize];
+        b[0..4].copy_from_slice(b"INDX");
+        put16(&mut b, 4, 0x28);
+        put16(&mut b, 6, uc as u16);
+        put64(&mut b, 0x10, vcn);
+        put32(&mut b, 0x18, (eo - 0x18) as u32);
+        put32(&mut b, 0x1C, (eo - 0x18 + ents.len()) as u32);
+        put32(&mut b, 0x20, (ib - 0x18) as u32);
+        b[0x24] = end_sub.is_some() as u8;
+        b[eo..eo + ents.len()].copy_from_slice(&ents);
+        self.fix(&mut b);
+        self.write_mapped(runs, vcn * unit, &b)
+    }
+
+    /// Write a view index anew from its entries (in order), like idx_rebuild does folders.
+    fn raw_rebuild(&mut self, rec: &mut Rec, name: &[u16], info: &[u8], ib: u64, unit: u64, all: Vec<Vec<u8>>) -> Result<(), String> {
+        let items: Vec<RawEntry> = all.into_iter().map(|e| (e, None)).collect();
+        if rec.get(AT_INDEX_ALLOCATION, name).is_none() {
+            if self.raw_set_root(rec, name, info, &items, None)? {
+                return self.write_record(rec);
+            }
+            return Err("internal error: a smaller index doesn't fit".into());
+        }
+        let cap = self.node_capacity(ib);
+        let per_vcn = ib / unit;
+        // (vcn, entries, child after the last)
+        let mut blocks: Vec<(u64, Vec<RawEntry>, Option<u64>)> = Vec::new();
+        let mut level: Vec<RawEntry> = Vec::new();
+        let mut cur: Vec<RawEntry> = Vec::new();
+        let mut used = 0x10usize;
+        for e in items {
+            if used + raw_len(&e) <= cap {
+                used += raw_len(&e);
+                cur.push(e);
+            } else {
+                let vcn = blocks.len() as u64 * per_vcn;
+                blocks.push((vcn, core::mem::take(&mut cur), None));
+                level.push((e.0, Some(vcn)));
+                used = 0x10;
+            }
+        }
+        if cur.is_empty() && !level.is_empty() {
+            let s = level.pop().unwrap();
+            let lk = blocks.last_mut().unwrap();
+            let x = lk.1.pop().ok_or("internal error: empty index leaf")?;
+            let lv = lk.0;
+            level.push((x.0, Some(lv)));
+            cur.push((s.0, None));
+        }
+        let vcn = blocks.len() as u64 * per_vcn;
+        blocks.push((vcn, cur, None));
+        let mut last = vcn;
+        loop {
+            let mut probe = rec.clone();
+            if self.raw_set_root(&mut probe, name, info, &level, Some(last))? {
+                break;
+            }
+            if level.is_empty() || blocks.len() > 1 << 20 {
+                return Err("this index's record is too full for GH.OS.T to change it".into());
+            }
+            let mut next: Vec<RawEntry> = Vec::new();
+            let mut cur: Vec<RawEntry> = Vec::new();
+            let mut used = 0x18usize;
+            for e in core::mem::take(&mut level) {
+                if used + raw_len(&e) <= cap {
+                    used += raw_len(&e);
+                    cur.push(e);
+                } else {
+                    let vcn = blocks.len() as u64 * per_vcn;
+                    blocks.push((vcn, core::mem::take(&mut cur), e.1));
+                    next.push((e.0, Some(vcn)));
+                    used = 0x18;
+                }
+            }
+            if cur.is_empty() && !next.is_empty() {
+                let p = next.pop().unwrap();
+                let n = blocks.last_mut().unwrap();
+                let porig = n.2;
+                let x = n.1.pop().ok_or("internal error: empty index node")?;
+                n.2 = x.1;
+                let nv = n.0;
+                next.push((x.0, Some(nv)));
+                cur = vec![(p.0, porig)];
+            }
+            let vcn = blocks.len() as u64 * per_vcn;
+            blocks.push((vcn, cur, Some(last)));
+            last = vcn;
+            level = next;
+        }
+        let ai = rec.find(AT_INDEX_ALLOCATION, name).ok_or("corrupt NTFS: index allocation")?;
+        let a = rec.attrs[ai].clone();
+        if a.start_vcn() != 0 {
+            return Err("this index is too large for GH.OS.T to change".into());
+        }
+        let mut runs = a.runs()?;
+        let need = blocks.len() as u64 * ib;
+        let mut alloc = a.alloc_size();
+        if need > alloc {
+            let n = (need - alloc).div_ceil(self.cs);
+            let near = runs.last().and_then(|r| r.lcn.map(|l| l + r.len));
+            let pieces = self.alloc(n, near)?;
+            let vcn = runs.last().map(|r| r.vcn + r.len).unwrap_or(0);
+            runs.extend(Self::to_runs(&pieces, vcn));
+            merge_runs(&mut runs);
+            alloc += n * self.cs;
+            let total_blocks = alloc / ib;
+            let mut na = Attr::nonresident(AT_INDEX_ALLOCATION, name, &runs, alloc, total_blocks * ib, total_blocks * ib, a.id());
+            put16(&mut na.raw, 0x0C, a.flags());
+            rec.attrs[ai] = na;
+        }
+        let total_blocks = rec.attrs[ai].data_size() / ib;
+        let mut bm = vec![0u8; (total_blocks.div_ceil(64) * 8) as usize];
+        for i in 0..blocks.len() {
+            bm[i / 8] |= 1 << (i % 8);
+        }
+        let bi = rec.find(AT_BITMAP, name).ok_or("corrupt NTFS: index bitmap")?;
+        if rec.attrs[bi].nonres() {
+            let ba = rec.attrs[bi].clone();
+            let size = ba.data_size() as usize;
+            if bm.len() > size {
+                return Err("this index is too large for GH.OS.T to change".into());
+            }
+            bm.resize(size, 0);
+            let bruns = ba.runs()?;
+            self.write_mapped(&bruns, 0, &bm)?;
+        } else {
+            rec.attrs[bi] = rec.attrs[bi].with_value(&bm);
+        }
+        if !self.raw_set_root(rec, name, info, &level, Some(last))? {
+            return Err("this index is too large for GH.OS.T to change".into());
+        }
+        for (vcn, entries, end) in &blocks {
+            self.raw_write_block(&runs, ib, unit, *vcn, entries, *end)?;
+        }
+        self.write_record(rec)
+    }
+
+    /// Grow the volume to `new_size` bytes (its partition must already be that big): $Bitmap
+    /// gets bits for the new clusters (free), $BadClus covers them, and the boot sector and
+    /// its backup in the new last sector say so.
+    pub fn grow(&mut self, new_size: u64) -> Result<u64, String> {
+        if self.read_only {
+            return Err(self.refusal.clone().unwrap_or_else(|| "read-only filesystem".into()));
+        }
+        if !self.pending.is_empty() || self.changes > 0 {
+            return Err("files are still being written".into());
+        }
+        if new_size > self.dev.size() {
+            return Err("the partition isn't that big".into());
+        }
+        let mut boot = [0u8; 512];
+        self.dev.read_at(0, &mut boot)?;
+        let bps = le16(&boot, 0x0B) as u64;
+        let sectors = new_size / bps;
+        let new_num = sectors.checked_sub(1).ok_or("too small")?;
+        let new_clusters = new_num * bps / self.cs;
+        let old_clusters = self.clusters;
+        if new_clusters <= old_clusters {
+            return Err("that isn't bigger than the volume".into());
+        }
+        self.begin()?;
+        let r = (|| -> Result<(), String> {
+            // the old backup boot sector is free space now; it sits in the first new cluster,
+            // which may become part of $Bitmap just below, so it goes first
+            let old_last = le64(&boot, 0x28);
+            if old_last < new_num {
+                self.put(old_last * bps, &[0u8; 512])?;
+            }
+            // $Bitmap: room for a bit per new cluster (whole 8-byte steps), in the new space
+            let mut b6 = self.record(6)?;
+            let di = b6.find(AT_DATA, &[]).ok_or("corrupt NTFS: $Bitmap")?;
+            let da = b6.attrs[di].clone();
+            let old_bytes = da.data_size();
+            let new_bytes = new_clusters.div_ceil(8).next_multiple_of(8);
+            let mut runs = da.runs()?;
+            let mut alloc = da.alloc_size();
+            let mut taken: Option<(u64, u64)> = None;
+            if new_bytes > alloc {
+                let n = (new_bytes - alloc).div_ceil(self.cs);
+                if old_clusters + n > new_clusters {
+                    return Err("that's too little to grow by".into());
+                }
+                // the new clusters are free by definition: the first ones hold the bitmap's tail
+                let vcn = runs.last().map(|r| r.vcn + r.len).unwrap_or(0);
+                runs.push(Run { vcn, len: n, lcn: Some(old_clusters) });
+                merge_runs(&mut runs);
+                alloc += n * self.cs;
+                taken = Some((old_clusters, n));
+                self.put(old_clusters * self.cs, &vec![0u8; (n * self.cs) as usize])?;
+            }
+            // the old tail bits (past the old end, set) are real free clusters now; the bytes
+            // past the old size start out zero; the new tail bits are set
+            let first_byte = old_clusters / 8;
+            let mut tail = vec![0u8; (new_bytes - first_byte) as usize];
+            // in the byte the old end falls in, only the bits below it are real clusters
+            let lowbits = (old_clusters % 8) as u32;
+            if lowbits != 0 && first_byte < old_bytes {
+                self.read_mapped(&da.runs()?, first_byte, &mut tail[..1])?;
+                tail[0] &= ((1u16 << lowbits) - 1) as u8;
+            }
+            let set = |t: &mut [u8], c: u64| t[(c / 8 - first_byte) as usize] |= 1 << (c % 8);
+            if let Some((s, n)) = taken {
+                for c in s..s + n {
+                    set(&mut tail, c);
+                }
+            }
+            for c in new_clusters..new_bytes * 8 {
+                set(&mut tail, c);
+            }
+            let mut na = Attr::nonresident(AT_DATA, &[], &runs, alloc, new_bytes, new_bytes, da.id());
+            put16(&mut na.raw, 0x0C, da.flags());
+            b6.attrs[di] = na;
+            if !self.fits(&b6) {
+                return Err("$Bitmap is too fragmented to grow".into());
+            }
+            self.write_mapped(&runs, first_byte, &tail)?;
+            self.dev.flush()?;
+            self.write_record(&b6)?;
+            // $BadClus:$Bad: as long as the volume, sparse but for real bad clusters
+            let mut b8 = self.record(8)?;
+            let bad: Vec<u16> = "$Bad".encode_utf16().collect();
+            if let Some(bi) = b8.find(AT_DATA, &bad) {
+                let a = b8.attrs[bi].clone();
+                let mut br = a.runs()?;
+                let end = br.last().map(|x| x.vcn + x.len).unwrap_or(0);
+                if end < new_clusters {
+                    br.push(Run { vcn: end, len: new_clusters - end, lcn: None });
+                    merge_runs(&mut br);
+                }
+                b8.attrs[bi] = a.with_runs(&br, Some((new_clusters * self.cs, new_clusters * self.cs, a.init_size())));
+                self.write_record(&b8)?;
+            }
+            self.dev.flush()?;
+            // the boot sector: backup in the new last sector first, then the first sector
+            put64(&mut boot, 0x28, new_num);
+            self.put(new_num * bps, &boot)?;
+            self.put(0, &boot)?;
+            self.clusters = new_clusters;
+            self.bitmap_runs = runs;
+            self.chunks.clear();
             Ok(())
         })();
         self.finish(r)?;

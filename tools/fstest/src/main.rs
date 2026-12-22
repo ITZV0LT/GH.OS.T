@@ -5,7 +5,8 @@
 //!   fstest <image> torture <seed> <operations>
 //!   fstest <image> format <exfat|ext4|hfsplus|hfsx|ntfs> [label]
 //!   fstest <image> check | repair
-//!   fstest <image> shrink-info | shrink <bytes>
+//!   fstest <image> shrink-info | shrink <bytes> | grow <bytes>
+//!   fstest <image> tree-sizes <path>... | remove-trees <path>... [--keep <path>...]
 //!   fstest <stream> unlzfse|unlzvn <out> [size]
 //!   fstest <decmpfs header> decmpfs <resource fork|-> <out> [offset length]
 //!
@@ -1257,6 +1258,44 @@ fn main() {
             for l in fs.layout() {
                 println!("{l}");
             }
+        }
+        "tree-sizes" => {
+            // fstest <image> tree-sizes <path>...: bytes, files and online-only files under each
+            let mut fs = ntfs::Ntfs::open(img(image), now).unwrap_or_else(|e| die(&e));
+            let paths: Vec<String> = a[3..].to_vec();
+            let t = fs.tree_sizes(&paths, &mut |_, _| {}).unwrap_or_else(|e| die(&e));
+            for (p, (bytes, files, online)) in paths.iter().zip(t) {
+                println!("{p}\t{bytes}\t{files}\t{online}");
+            }
+        }
+        "remove-trees" => {
+            // fstest <image> remove-trees <path>... [--keep <path>...]
+            let mut fs = ntfs::Ntfs::open(img(image), now).unwrap_or_else(|e| die(&e));
+            if !fs.set_read_only(false) {
+                die(fs.write_refusal().unwrap_or("read-only"));
+            }
+            let split = a.iter().position(|x| x == "--keep").unwrap_or(a.len());
+            let paths: Vec<String> = a[3..split].to_vec();
+            let keep: Vec<String> = a.get(split + 1..).map(|k| k.to_vec()).unwrap_or_default();
+            let started = std::time::Instant::now();
+            let (files, bytes) = fs
+                .remove_trees(&paths, &keep, &mut |d, t| {
+                    if t > 0 && d * 4 / t != (d.saturating_sub(1)) * 4 / t {
+                        eprintln!("remove-trees: {d} of {t} records");
+                    }
+                })
+                .unwrap_or_else(|e| die(&e));
+            println!("removed {files} files, freed {bytes} bytes in {} ms", started.elapsed().as_millis());
+        }
+        "grow" => {
+            // fstest <image> grow <bytes>: the image file must already be that big
+            let mut fs = ntfs::Ntfs::open(img(image), now).unwrap_or_else(|e| die(&e));
+            if !fs.set_read_only(false) {
+                die(fs.write_refusal().unwrap_or("read-only"));
+            }
+            let want: u64 = arg(3).parse().unwrap_or_else(|_| die("size in bytes"));
+            let n = fs.grow(want).unwrap_or_else(|e| die(&e));
+            println!("grown to {n}");
         }
         "shrink-info" => {
             let mut fs = open(image);

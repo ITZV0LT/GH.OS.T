@@ -32,7 +32,7 @@ impl Source {
             Source::Volume(fs, path) => {
                 let mut done = 0;
                 while done < buf.len() {
-                    let n = fs.lock().fs().read_at(path, off + done as u64, &mut buf[done..])?;
+                    let n = crate::task::lock(fs).fs().read_at(path, off + done as u64, &mut buf[done..])?;
                     if n == 0 {
                         // past the end of the file: zeros (images may be shorter than they say)
                         buf[done..].fill(0);
@@ -55,7 +55,7 @@ impl Source {
 
     fn write(&self, off: u64, data: &[u8]) -> Result<(), String> {
         match self {
-            Source::Volume(fs, path) => fs.lock().fs().write_in_place(path, off, data),
+            Source::Volume(fs, path) => crate::task::lock(fs).fs().write_in_place(path, off, data),
             Source::Memory(m) => {
                 let mut m = m.lock();
                 let end = off as usize + data.len();

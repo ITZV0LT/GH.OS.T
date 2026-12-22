@@ -1,6 +1,7 @@
 //! Adapts on-disk filesystem drivers (FAT, exFAT, ext, ...) to the VFS `FileSystem` interface.
 //! One opened volume can back several mounts (e.g. `/mnt/GHOST` and `/home/ghost` via a prefix).
 
+use crate::task;
 use super::apfs::Apfs;
 use super::xfs::Xfs;
 use super::btrfs::Btrfs;
@@ -101,6 +102,19 @@ pub trait Fs: Send {
     /// Shrink the volume to `size` bytes (its partition is made smaller afterwards); returns the
     /// new size. `progress` hears (bytes moved, bytes to move).
     fn shrink(&mut self, _size: u64, _progress: &mut dyn FnMut(u64, u64)) -> Option<Result<u64, String>> {
+        None
+    }
+    /// Grow the volume to `size` bytes (its partition was made bigger first).
+    fn grow(&mut self, _size: u64) -> Option<Result<u64, String>> {
+        None
+    }
+    /// (bytes, files, online-only files) under each path, from one pass over the volume.
+    fn tree_sizes(&mut self, _paths: &[String], _progress: &mut dyn FnMut(u64, u64)) -> Option<Result<Vec<(u64, u64, u64)>, String>> {
+        None
+    }
+    /// Remove whole folders with everything in them at once (nothing in `keep` may be inside);
+    /// returns (files removed, bytes freed).
+    fn remove_trees(&mut self, _paths: &[String], _keep: &[String], _progress: &mut dyn FnMut(u64, u64)) -> Option<Result<(u64, u64), String>> {
         None
     }
     /// What's unlocked, as bytes a driver opened later on the same volume takes back.
@@ -367,6 +381,15 @@ impl Fs for Ntfs<PartIo> {
     }
     fn shrink(&mut self, size: u64, progress: &mut dyn FnMut(u64, u64)) -> Option<Result<u64, String>> {
         Some(Ntfs::shrink(self, size, progress))
+    }
+    fn grow(&mut self, size: u64) -> Option<Result<u64, String>> {
+        Some(Ntfs::grow(self, size))
+    }
+    fn tree_sizes(&mut self, paths: &[String], progress: &mut dyn FnMut(u64, u64)) -> Option<Result<Vec<(u64, u64, u64)>, String>> {
+        Some(Ntfs::tree_sizes(self, paths, progress))
+    }
+    fn remove_trees(&mut self, paths: &[String], keep: &[String], progress: &mut dyn FnMut(u64, u64)) -> Option<Result<(u64, u64), String>> {
+        Some(Ntfs::remove_trees(self, paths, keep, progress))
     }
 }
 
@@ -661,7 +684,8 @@ fn err(e: String) -> FsError {
     }
 }
 
-/// A mount of (part of) a disk volume.
+/// A mount of (part of) a disk volume. A background task may hold the driver while it lets the
+/// desktop run (removing Windows from the drive GH.OS.T's home is on), hence task::lock.
 pub struct DiskMount {
     pub fs: Shared,
     /// Path inside the volume that appears as the mount root ("" = whole volume).
@@ -680,62 +704,62 @@ impl FileSystem for DiskMount {
         self.type_name
     }
     fn read_only(&self) -> bool {
-        !self.fs.lock().writable()
+        !task::lock(&self.fs).writable()
     }
     fn backing(&self) -> usize {
         Arc::as_ptr(&self.fs) as usize
     }
     fn list(&self, path: &str) -> FsResult<Vec<DirEntry>> {
         let p = self.p(path);
-        self.fs.lock().fs().list(&p).map_err(err)
+        task::lock(&self.fs).fs().list(&p).map_err(err)
     }
     fn stat(&self, path: &str) -> FsResult<DirEntry> {
         let p = self.p(path);
-        self.fs.lock().fs().stat(&p).map_err(err)
+        task::lock(&self.fs).fs().stat(&p).map_err(err)
     }
     fn read(&self, path: &str) -> FsResult<Vec<u8>> {
         let p = self.p(path);
-        self.fs.lock().fs().read(&p).map_err(err)
+        task::lock(&self.fs).fs().read(&p).map_err(err)
     }
     fn read_head(&self, path: &str, max: usize) -> FsResult<Vec<u8>> {
         let p = self.p(path);
-        self.fs.lock().fs().read_head(&p, max).map_err(err)
+        task::lock(&self.fs).fs().read_head(&p, max).map_err(err)
     }
     fn write(&mut self, path: &str, data: &[u8]) -> FsResult<()> {
         let p = self.p(path);
-        self.fs.lock().fs().write(&p, data).map_err(err)
+        task::lock(&self.fs).fs().write(&p, data).map_err(err)
     }
     fn mkdir(&mut self, path: &str) -> FsResult<()> {
         let p = self.p(path);
-        self.fs.lock().fs().mkdir(&p).map_err(err)
+        task::lock(&self.fs).fs().mkdir(&p).map_err(err)
     }
     fn remove(&mut self, path: &str) -> FsResult<()> {
         let p = self.p(path);
-        self.fs.lock().fs().remove(&p).map_err(err)
+        task::lock(&self.fs).fs().remove(&p).map_err(err)
     }
     fn rename(&mut self, from: &str, to: &str) -> FsResult<()> {
         let (a, b) = (self.p(from), self.p(to));
-        self.fs.lock().fs().rename(&a, &b).map_err(err)
+        task::lock(&self.fs).fs().rename(&a, &b).map_err(err)
     }
     fn read_at(&self, path: &str, off: u64, buf: &mut [u8]) -> FsResult<usize> {
         let p = self.p(path);
-        self.fs.lock().fs().read_at(&p, off, buf).map_err(err)
+        task::lock(&self.fs).fs().read_at(&p, off, buf).map_err(err)
     }
     fn streams(&self) -> bool {
-        self.fs.lock().fs().streams()
+        task::lock(&self.fs).fs().streams()
     }
     fn create(&mut self, path: &str, size: u64) -> FsResult<u64> {
         let p = self.p(path);
-        self.fs.lock().fs().create(&p, size).map_err(err)
+        task::lock(&self.fs).fs().create(&p, size).map_err(err)
     }
     fn write_at(&mut self, h: u64, off: u64, data: &[u8]) -> FsResult<()> {
-        self.fs.lock().fs().write_at(h, off, data).map_err(err)
+        task::lock(&self.fs).fs().write_at(h, off, data).map_err(err)
     }
     fn close(&mut self, h: u64) -> FsResult<()> {
-        self.fs.lock().fs().close(h).map_err(err)
+        task::lock(&self.fs).fs().close(h).map_err(err)
     }
     fn abort(&mut self, h: u64) {
-        self.fs.lock().fs().abort(h)
+        task::lock(&self.fs).fs().abort(h)
     }
     fn shared(&self) -> Option<(Shared, String)> {
         Some((self.fs.clone(), self.prefix.clone()))
