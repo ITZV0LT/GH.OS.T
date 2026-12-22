@@ -1520,3 +1520,300 @@ impl<D: ByteIo> ExFat<D> {
         self.finish(r)
     }
 }
+
+// ---------------------------------------------------------------- shrinking
+
+/// Something with clusters of its own, met while walking a volume that shrinks.
+struct Owned {
+    clusters: Vec<u32>,
+    contiguous: bool,
+    /// Its entry set: where each 32-byte entry is on the device, and the entries. None = the
+    /// root folder (the boot sector points at it).
+    set: Option<(Vec<u64>, Vec<u8>)>,
+}
+
+impl<D: ByteIo> ExFat<D> {
+    /// How far the volume can shrink: (size now, bytes used, smallest size).
+    pub fn shrink_info(&mut self) -> Result<(u64, u64, u64), String> {
+        let cl = self.chain(self.bitmap_first, Some(self.bitmap_len), false)?;
+        let map = self.read_clusters(&cl, Some(self.bitmap_len))?;
+        let used = (0..self.clusters).filter(|&i| map[(i / 8) as usize] & (1 << (i % 8)) != 0).count() as u64;
+        let cb = self.cluster_bytes;
+        let least = (used + used / 50 + 8).min(self.clusters as u64);
+        // (Windows wants at least 1 MiB of volume)
+        Ok((self.heap_offset + self.clusters as u64 * cb, self.heap_offset + used * cb, (self.heap_offset + least * cb).max(4 << 20)))
+    }
+
+    /// Everything on the volume that has clusters: the root folder, the allocation bitmap, the
+    /// up-case table, every folder and file.
+    fn owned(&mut self) -> Result<Vec<Owned>, String> {
+        let damaged = |what: &str| format!("this drive is damaged ({what}); check it in Disk Manager first");
+        let mut out = Vec::new();
+        let root = self.chain(self.root_cluster, None, false)?;
+        out.push(Owned { clusters: root.clone(), contiguous: false, set: None });
+        let mut work = vec![root];
+        while let Some(cl) = work.pop() {
+            let raw = self.read_clusters(&cl, None)?;
+            let n = raw.len() / 32;
+            let mut i = 0;
+            while i < n {
+                let t = raw[i * 32];
+                if t == 0 {
+                    break;
+                }
+                if t == 0x81 || t == 0x82 {
+                    let s = &raw[i * 32..i * 32 + 32];
+                    let clusters = self.chain(le32(s, 20), Some(le64(s, 24)), false)?;
+                    out.push(Owned { clusters, contiguous: false, set: Some((vec![self.entry_offset(&cl, i * 32)], s.to_vec())) });
+                    i += 1;
+                    continue;
+                }
+                let sec = raw[i * 32 + 1] as usize;
+                if t != 0x85 || i + 1 + sec > n {
+                    if t & 0xC0 == 0x80 && t != 0x83 && t != 0xA0 {
+                        return Err(damaged("an unknown entry"));
+                    }
+                    i += 1;
+                    continue;
+                }
+                let set = raw[i * 32..(i + 1 + sec) * 32].to_vec();
+                if sec < 2 || set[32] != 0xC0 || set.chunks(32).any(|e| e[0] == 0xE1) {
+                    return Err(damaged("an entry GH.OS.T doesn't know"));
+                }
+                let (first, len, contiguous) = (le32(&set, 52), le64(&set, 56), set[33] & 0x02 != 0);
+                if first != 0 && len != 0 {
+                    let clusters = self.chain(first, Some(len), contiguous)?;
+                    if clusters.len() as u64 != len.div_ceil(self.cluster_bytes) {
+                        return Err(damaged("a file with missing pieces"));
+                    }
+                    if le16(&set, 4) & ATTR_DIR != 0 {
+                        work.push(clusters.clone());
+                    }
+                    let at = (i..i + 1 + sec).map(|k| self.entry_offset(&cl, k * 32)).collect();
+                    out.push(Owned { clusters, contiguous, set: Some((at, set)) });
+                }
+                i += 1 + sec;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Shrink the volume to at most `new_size` bytes; returns its new size. What lies past the
+    /// new end is copied into free space first; then entries and chains point at the copies.
+    /// `progress` hears (bytes moved, bytes to move).
+    pub fn shrink(&mut self, new_size: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<u64, String> {
+        if self.read_only {
+            return Err(self.refusal.clone().unwrap_or_else(|| "read-only filesystem".into()));
+        }
+        if !self.pending.is_empty() || self.changes > 0 {
+            return Err("files are still being written to this drive".into());
+        }
+        let keep = (new_size.saturating_sub(self.heap_offset) / self.cluster_bytes).min(u32::MAX as u64 - 16) as u32;
+        if keep >= self.clusters {
+            return Ok(self.heap_offset + self.clusters as u64 * self.cluster_bytes);
+        }
+        if self.heap_offset + (keep as u64) * self.cluster_bytes < 1 << 20 {
+            return Err("an exFAT volume can't be that small".into());
+        }
+        let found = self.check(false)?;
+        if let Some(p) = found.problems.first() {
+            return Err(format!("this drive has errors ({p}); check and repair it in Disk Manager first"));
+        }
+        self.begin()?;
+        let r = self.shrink_inner(keep, progress);
+        self.finish(r)?;
+        Ok(self.heap_offset + self.clusters as u64 * self.cluster_bytes)
+    }
+
+    fn shrink_inner(&mut self, keep: u32, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+        let end = keep + 2; // the first cluster that goes
+        let cb = self.cluster_bytes;
+        let mut all = self.owned()?;
+        let total: u64 = all.iter().map(|o| o.clusters.iter().filter(|&&c| c >= end).count() as u64).sum::<u64>() * cb;
+        let free_below = (2..end).filter(|&c| self.is_free(c)).count() as u64;
+        if free_below * cb < total {
+            return Err("not enough free space to move the files at its end".into());
+        }
+        // ---- 1: copy, and note each cluster's new place
+        let mut to: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut old: Vec<u32> = Vec::new();
+        let mut done = 0u64;
+        // big things first: they are likeliest to find a stretch that keeps them in one piece
+        let mut order: Vec<usize> = (0..all.len()).filter(|&i| all[i].clusters.iter().any(|&c| c >= end)).collect();
+        order.sort_by_key(|&i| core::cmp::Reverse(all[i].clusters.len()));
+        let mut from = 2u32;
+        for &i in &order {
+            let tail: Vec<usize> = (0..all[i].clusters.len()).filter(|&k| all[i].clusters[k] >= end).collect();
+            let new = self.free_below(end, tail.len(), &mut from)?;
+            let before = all[i].clusters.clone();
+            let mut k = 0;
+            while k < tail.len() {
+                let mut n = 1;
+                while (n as u64) < ((1 << 20) / cb).max(1) && k + n < tail.len() && before[tail[k + n]] == before[tail[k]] + n as u32 && new[k + n] == new[k] + n as u32 {
+                    n += 1;
+                }
+                let mut buf = vec![0u8; n * cb as usize];
+                self.dev.read_at(self.cluster_offset(before[tail[k]]), &mut buf)?;
+                self.put(self.cluster_offset(new[k]), &buf)?;
+                k += n;
+                done += n as u64 * cb;
+                progress(done, total);
+            }
+            for (k, &at) in tail.iter().enumerate() {
+                to.insert(before[at], new[k]);
+                old.push(before[at]);
+                all[i].clusters[at] = new[k];
+            }
+        }
+        // entries inside folders that moved are changed in the copy
+        let heap = self.heap_offset;
+        let moved_to = |at: u64| -> u64 {
+            let c = ((at - heap) / cb) as u32 + 2;
+            heap + (to.get(&c).copied().unwrap_or(c) as u64 - 2) * cb + (at - heap) % cb
+        };
+        let copies: alloc::collections::BTreeSet<u32> = to.values().copied().collect();
+        // ---- 2: chains of what moved: the new clusters' own links first, then the whole chain
+        for &i in &order {
+            let o = &mut all[i];
+            let cl = o.clusters.clone();
+            o.contiguous = o.contiguous && Self::is_run(&cl);
+            if o.contiguous {
+                continue;
+            }
+            self.link_new(&cl, &copies)?;
+        }
+        self.flush_bitmap()?;
+        self.dev.flush()?;
+        for &i in &order {
+            if !all[i].contiguous {
+                let cl = all[i].clusters.clone();
+                self.link(&cl)?;
+            }
+        }
+        // the bitmap covers fewer clusters now: its file loses what it doesn't need
+        let new_len = (keep as u64).div_ceil(8);
+        for i in 0..all.len() {
+            let is_bitmap = all[i].set.as_ref().is_some_and(|(_, s)| s[0] == 0x81);
+            if !is_bitmap && !order.contains(&i) {
+                continue;
+            }
+            let first = all[i].clusters.first().copied().unwrap_or(0);
+            let contiguous = all[i].contiguous;
+            match &mut all[i].set {
+                None => self.root_cluster = first,
+                Some((at, s)) => {
+                    if s[0] == 0x81 || s[0] == 0x82 {
+                        s[20..24].copy_from_slice(&first.to_le_bytes());
+                        if s[0] == 0x81 {
+                            put64(s, 24, new_len);
+                        }
+                    } else {
+                        s[33] = s[33] & !0x02 | if contiguous { 0x02 } else { 0 };
+                        put32(s, 52, first);
+                        let sum = set_checksum(s);
+                        put16(s, 2, sum);
+                    }
+                    let (at, s) = (at.clone(), s.clone());
+                    for (k, &a) in at.iter().enumerate() {
+                        self.put(moved_to(a), &s[k * 32..k * 32 + 32])?;
+                    }
+                }
+            }
+            if is_bitmap {
+                // from here on the bitmap is written where it is now, at its new length
+                let n = new_len.div_ceil(cb) as usize;
+                let extra = all[i].clusters.split_off(n);
+                self.bitmap_first = first;
+                self.bitmap_clusters = all[i].clusters.clone();
+                old.extend(extra.iter().filter(|&&c| c < end));
+                let cl = self.bitmap_clusters.clone();
+                self.link(&cl)?;
+            }
+        }
+        // ---- 3: the clusters that were left are free; the volume gets its new size
+        for c in old {
+            self.mark(c, false);
+        }
+        self.bitmap.truncate(new_len as usize);
+        if keep % 8 != 0 {
+            let last = self.bitmap.len() - 1;
+            self.bitmap[last] &= (1 << (keep % 8)) - 1;
+        }
+        self.bitmap_len = new_len;
+        self.clusters = keep;
+        self.used = (0..keep).filter(|&i| self.bitmap[(i / 8) as usize] & (1 << (i % 8)) != 0).count() as u32;
+        self.bitmap_dirty = Some((0, self.bitmap.len()));
+        self.chain_cache = None;
+        self.flush_bitmap()?;
+        self.dev.flush()?;
+        self.write_boot(keep)
+    }
+
+    /// Free clusters below `end` for `n` moved ones: a stretch if there is one, else the first
+    /// free ones. They're marked used.
+    fn free_below(&mut self, end: u32, n: usize, from: &mut u32) -> Result<Vec<u32>, String> {
+        let mut run = 0usize;
+        let mut c = 2;
+        let mut found = None;
+        while c < end && n > 1 {
+            run = if self.is_free(c) { run + 1 } else { 0 };
+            if run == n {
+                found = Some(c + 1 - n as u32);
+                break;
+            }
+            c += 1;
+        }
+        let out: Vec<u32> = match found {
+            Some(s) => (s..s + n as u32).collect(),
+            None => {
+                let v: Vec<u32> = (*from..end).filter(|&c| self.is_free(c)).take(n).collect();
+                if let Some(&l) = v.last() {
+                    *from = l + 1; // everything before it is taken now
+                }
+                v
+            }
+        };
+        if out.len() < n {
+            return Err("not enough free space to move the files at its end".into());
+        }
+        for &c in &out {
+            self.mark(c, true);
+        }
+        Ok(out)
+    }
+
+    /// Write the chain links of the clusters in `cl` that are copies (not live yet).
+    fn link_new(&mut self, cl: &[u32], copies: &alloc::collections::BTreeSet<u32>) -> Result<(), String> {
+        for (k, c) in cl.iter().enumerate().filter(|(_, c)| copies.contains(c)) {
+            let next = cl.get(k + 1).copied().unwrap_or(EOC);
+            self.put(self.fat_offset + *c as u64 * 4, &next.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Both boot regions with the volume's size and root folder as they are now (the backup
+    /// first, so one good copy exists at every moment).
+    fn write_boot(&mut self, clusters: u32) -> Result<(), String> {
+        let mut b = [0u8; 512];
+        self.dev.read_at(0, &mut b)?;
+        let bps = 1u64 << b[108];
+        let mut region = vec![0u8; 11 * bps as usize];
+        self.dev.read_at(0, &mut region)?;
+        put64(&mut region, 72, (self.heap_offset + clusters as u64 * self.cluster_bytes) / bps);
+        put32(&mut region, 92, clusters);
+        put32(&mut region, 96, self.root_cluster);
+        let sum = boot_checksum(&region);
+        let sums: Vec<u8> = (0..bps / 4).flat_map(|_| sum.to_le_bytes()).collect();
+        for base in [12 * bps, 0] {
+            let mut r = region.clone();
+            if base != 0 {
+                // the backup's flags don't track the volume's state
+                put16(&mut r, 106, 0);
+            }
+            self.put(base, &r)?;
+            self.put(base + 11 * bps, &sums)?;
+            self.dev.flush()?;
+        }
+        Ok(())
+    }
+}

@@ -34,6 +34,7 @@ mod interrupts;
 mod paging;
 mod net;
 mod partition;
+mod partplan;
 mod perf;
 mod power;
 mod serial;

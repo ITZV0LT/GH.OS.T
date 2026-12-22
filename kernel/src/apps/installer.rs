@@ -1,6 +1,7 @@
 //! "Install GH.OS.T": the offline setup wizard.
 //! Fully keyboard-driven (Tab / arrows / Space / Enter) because touchpads may not work yet.
 
+use super::partedit::Editor;
 use super::winremove as win;
 use super::{Action, App, AppId, Level, Mouse, Sys};
 use crate::drivers::State;
@@ -79,6 +80,8 @@ enum FieldKind {
     Check(usize),
     /// An item on the "Your files" page.
     Keep(usize),
+    /// Open the partition editor.
+    EditParts,
 }
 
 #[derive(Clone)]
@@ -95,6 +98,13 @@ struct DiskOption {
     blocked: Option<String>,
     /// Shrinking installation: the partition and how far it can shrink.
     shrink: Option<ShrinkOpt>,
+}
+
+impl DiskOption {
+    /// What makes this option the same one after another look at the disks.
+    fn key(&self) -> (u32, usize, Option<String>) {
+        (self.disk_id, self.target.clone() as usize, self.volume.clone())
+    }
 }
 
 /// A partition the installer can shrink to make room for GH.OS.T.
@@ -165,6 +175,9 @@ pub struct Installer {
     keep_scan: Option<Arc<Mutex<win::Scan>>>,
     keep_items: Vec<crate::winremove::Item>,
     keep_volume: Option<String>,
+    /// The partition editor (its plan is kept when it's closed), and whether it's open.
+    editor: Option<Editor>,
+    editing: bool,
     recovery_bytes: u64,
     /// Another drive with (maybe) Windows: start files, boot entries and recovery stay for it.
     other_windows: Option<String>,
@@ -211,6 +224,8 @@ impl Installer {
             keep_scan: None,
             keep_items: Vec::new(),
             keep_volume: None,
+            editor: None,
+            editing: false,
             recovery_bytes: 0,
             other_windows: None,
             scroll: 0,
@@ -224,9 +239,9 @@ impl Installer {
         }
     }
 
-    fn scan_disks(&mut self) {
-        // never offer the drive GH.OS.T is running from: an installed system (boot id), the
-        // partition the firmware started us from, or the installation stick
+    /// The disks GH.OS.T runs from (never offered): an installed system's (boot id), the one
+    /// the firmware started us from, the installation stick.
+    fn boot_disks() -> Vec<u32> {
         let boot_part = crate::bootmedia::boot_partition();
         let mut boot_disks: Vec<u32> = volumes::volumes()
             .iter()
@@ -234,6 +249,42 @@ impl Installer {
             .map(|v| v.disk_id)
             .collect();
         boot_disks.extend(crate::hwreport::installer_stick_disk());
+        boot_disks
+    }
+
+    /// "Edit partitions": every disk GH.OS.T could go on, as it is and as planned so far.
+    fn open_editor(&mut self) {
+        if self.editor.is_none() {
+            let boot = Self::boot_disks();
+            let disks = volumes::disks().into_iter().filter(|(d, _)| !boot.contains(&d.id) && d.bytes >= install::MIN_BYTES && !d.write_protected).filter_map(|(d, _)| crate::partplan::Layout::read(d.id)).collect();
+            self.editor = Some(Editor::new(disks));
+        }
+        self.editing = true;
+        self.scroll = 0;
+        self.error = None;
+    }
+
+    /// The plan made in the editor as an option on the Disk page.
+    fn custom_option(&self) -> Option<DiskOption> {
+        let e = self.editor.as_ref()?;
+        let l = e.ghost_disk()?;
+        let changes: Vec<String> = e.changed().iter().flat_map(|l| l.changes()).collect();
+        Some(DiskOption {
+            disk_id: l.disk_id,
+            target: Target::Custom,
+            title: format!("Your partition plan on {}", l.name),
+            detail: changes.join("; "),
+            erase: e.changed().iter().any(|l| l.fresh || !l.gone.is_empty()),
+            volume: None,
+            esp: None,
+            blocked: None,
+            shrink: None,
+        })
+    }
+
+    fn scan_disks(&mut self) {
+        let boot_disks = Self::boot_disks();
+        let chosen = self.disk_sel.and_then(|s| self.disk_options.get(s)).map(DiskOption::key);
         let all_vols = volumes::volumes();
         let esps: Vec<volumes::Volume> = all_vols
             .iter()
@@ -285,7 +336,7 @@ impl Installer {
                 });
             }
             for v in vols.iter().filter(|v| !v.part.system && v.encryption().is_none() && v.locked.is_empty()) {
-                let Some(fs) = v.fs_type.filter(|f| *f == "NTFS") else { continue };
+                let Some(fs) = v.fs_type.filter(|f| matches!(*f, "NTFS" | "exFAT" | "FAT32")) else { continue };
                 let size = v.part.sectors * v.part.sector_size as u64;
                 let vname = v.display_name();
                 let mut blocked = if !v.part.uuid.contains('-') {
@@ -308,6 +359,10 @@ impl Installer {
                         }
                         Err(e) => blocked = Some(format!("GH.OS.T can't shrink {vname}: {e}")),
                     }
+                }
+                // (Windows' own kind of drive says why it can't; small data drives aren't offered)
+                if fs != "NTFS" && blocked.is_some() {
+                    continue;
                 }
                 opts.push(DiskOption {
                     disk_id: d.id,
@@ -385,6 +440,11 @@ impl Installer {
                 shrink: None,
             });
         }
+        if let Some(o) = self.custom_option() {
+            opts.insert(0, o);
+        }
+        // the choice stays on the same option, wherever it is now
+        self.disk_sel = chosen.and_then(|k| opts.iter().position(|o| o.key() == k));
         self.disk_options = opts;
         // other systems this PC starts (the "only GH.OS.T" choice is about them)
         let entries = crate::firmware::call("reading the boot menu", crate::bootmgr::entries).unwrap_or_default();
@@ -396,9 +456,6 @@ impl Installer {
             if loader && n != crate::bootmgr::ENTRY && d != "GH.OS.T" && !self.other_os.contains(&d) {
                 self.other_os.push(d);
             }
-        }
-        if self.disk_sel.is_some_and(|s| s >= self.disk_options.len()) {
-            self.disk_sel = None;
         }
     }
 
@@ -415,7 +472,7 @@ impl Installer {
             }
             P_KEEP if self.keep_volume.is_none() => Some("Wait until GH.OS.T has looked at what's on the drive.".into()),
             P_SUMMARY if self.disk_sel.is_some_and(|s| self.disk_options[s].erase) && !self.checks[0] => {
-                Some("Tick the box to confirm that the disk will be erased.".into())
+                Some("Tick the box to confirm what will be erased.".into())
             }
             P_SUMMARY if self.replacing() && !self.checks[0] => Some("Tick the box to confirm that Windows will be deleted.".into()),
             _ => None,
@@ -474,7 +531,23 @@ impl Installer {
         }
     }
 
+    /// The editor's "Done": its plan becomes the chosen option.
+    fn finish_editing(&mut self) {
+        if self.editor.as_ref().is_none_or(|e| e.ghost_disk().is_none()) {
+            self.error = Some("GH.OS.T needs a place: choose free space, then \"Put GH.OS.T here\".".into());
+            return;
+        }
+        self.editing = false;
+        self.go(P_DISK);
+        self.disk_sel = self.disk_options.iter().position(|o| matches!(o.target, Target::Custom));
+        self.checks[0] = false;
+    }
+
     fn next(&mut self, sys: &mut Sys) {
+        if self.editing {
+            self.finish_editing();
+            return;
+        }
         if self.page >= P_INSTALL || !self.validate() {
             return;
         }
@@ -496,8 +569,9 @@ impl Installer {
         // Unmount anything we're about to change (a folder installation: just its partition
         // and the EFI system partition; other installations: the whole disk).
         let folder = matches!(opt.target, Target::Folder | Target::Replace);
+        let layouts = if matches!(opt.target, Target::Custom) { self.editor.as_ref().map(|e| e.changed()).unwrap_or_default() } else { Vec::new() };
         for v in volumes::volumes().into_iter().filter(|v| v.mount.is_some()) {
-            let touched = if folder { Some(&v.id) == opt.volume.as_ref() || Some(&v.id) == opt.esp.as_ref() } else { v.disk_id == opt.disk_id };
+            let touched = if folder { Some(&v.id) == opt.volume.as_ref() || Some(&v.id) == opt.esp.as_ref() } else { v.disk_id == opt.disk_id || layouts.iter().any(|l| l.disk_id == v.disk_id) };
             if touched {
                 let _ = volumes::unmount(&mut sys.vfs, &v.id);
             }
@@ -531,6 +605,7 @@ impl Installer {
             only_ghost: self.checks[2],
             keep: if matches!(opt.target, Target::Replace) { self.keep_items.clone() } else { Vec::new() },
             drop_recovery: self.checks[3] && self.recovery_bytes > 0,
+            layouts,
         };
         crate::klog!("install: starting on disk{}", opt.disk_id);
         // the steps write gigabytes' worth of disk structures: a background task, so the
@@ -595,6 +670,7 @@ impl Installer {
                 self.disk_sel = Some(k);
             }
             FieldKind::Check(k) => self.checks[k] = !self.checks[k],
+            FieldKind::EditParts => self.open_editor(),
             FieldKind::Keep(k) => {
                 if let Some(i) = self.keep_items.get_mut(k) {
                     i.keep = !i.keep;
@@ -990,6 +1066,7 @@ impl App for Installer {
             P_ACCOUNT => "Your account",
             P_LOOK => "Look & feel",
             P_DRIVERS => "Drivers & security",
+            P_DISK if self.editing => "Edit partitions",
             P_DISK => "Where should GH.OS.T go?",
             P_KEEP => "What to keep from Windows",
             P_SUMMARY => "Ready to install",
@@ -1086,6 +1163,11 @@ impl App for Installer {
                     self.setting_row(cv, th, x, &mut y, w, k);
                 }
             }
+            P_DISK if self.editing => {
+                if let Some(e) = &mut self.editor {
+                    y = e.draw(cv, th, x, y, w);
+                }
+            }
             P_DISK => {
                 if self.disk_options.is_empty() {
                     let h = font::draw_wrapped(cv, x, y, "No usable disk was found (at least 2 GiB, not the installation media).", th.warn, Style::Body, w);
@@ -1124,7 +1206,15 @@ impl App for Installer {
                         y = self.draw_give(cv, th, x + 40, y - 6, w - 40, so) + 8;
                     }
                 }
-                y += 6;
+                let idx = self.fields.len();
+                let label = if self.editor.as_ref().is_some_and(|e| e.ghost_disk().is_some()) { "Change your partition plan..." } else { "Edit partitions..." };
+                let eb = Rect::new(x, y + 2, font::width(label, Style::Bold) + 40, 36);
+                self.fields.push((eb, FieldKind::EditParts));
+                self.hits.add(eb, T_FIELD + idx as u32);
+                widgets::button(cv, th, eb, label, false, self.hover == Some(T_FIELD + idx as u32));
+                self.focus_ring(cv, th, eb, idx);
+                font::draw_fit(cv, eb.right() + 14, eb.y + 10, "Shrink, delete and make partitions yourself, and choose where GH.OS.T goes.", th.dim, Style::Body, w - eb.w - 14);
+                y += 54;
                 self.check_row(cv, th, x, &mut y, "Start GH.OS.T by default when the computer turns on", 1);
                 if self.checks[1] && !self.other_os.is_empty() {
                     let label = format!("Only GH.OS.T: take {} out of the boot order", self.other_os.join(", "));
@@ -1184,7 +1274,23 @@ impl App for Installer {
                         font::draw_fit(cv, note.x + 52, note.y + 16, &text, th.text, Style::Body, note.w - 64);
                         y += 66;
                     }
-                    if o.erase {
+                    if matches!(o.target, Target::Custom) {
+                        font::draw(cv, x, y, "Your partition plan", th.accent, Style::Bold);
+                        y += 26;
+                        let planned = self.editor.as_ref().map(|e| e.changed()).unwrap_or_default();
+                        for l in &planned {
+                            for c in l.changes() {
+                                let t = if planned.len() > 1 { format!("- {}: {c}", l.name) } else { format!("- {c}") };
+                                y += font::draw_wrapped(cv, x, y, &t, th.text, Style::Body, w) + 4;
+                            }
+                        }
+                        y += 10;
+                        if o.erase {
+                            self.check_row(cv, th, x, &mut y, "I understand that everything in the deleted partitions will be gone", 0);
+                        } else {
+                            y += font::draw_wrapped(cv, x, y, "Partitions that get smaller keep their files. Back up anything important before you start.", th.warn, Style::Body, w) + 8;
+                        }
+                    } else if o.erase {
                         let warn = Rect::new(x, y, w, 52);
                         cv.round_rect(warn, th.radius.min(8), blend(th.surface2, th.bad, 40), 255);
                         icons::draw(cv, Icon::Shield, Rect::new(warn.x + 14, warn.y + 13, 26, 26), th.bad);
@@ -1242,7 +1348,8 @@ impl App for Installer {
             let content = y + self.scroll - top + 50;
             let max = (content - view.h).max(0);
             if core::mem::take(&mut self.follow) {
-                if let Some((f, _)) = self.fields.get(self.focus) {
+                let f = if self.editing { self.editor.as_ref().and_then(|e| e.focus_rect()) } else { self.fields.get(self.focus).map(|f| f.0) };
+                if let Some(f) = f {
                     if f.y < view.y {
                         self.scroll -= view.y - f.y + 8;
                     } else if f.bottom() > view.bottom() {
@@ -1267,6 +1374,7 @@ impl App for Installer {
         }
         let installing = self.page == P_INSTALL && !self.finished && self.failed.is_none();
         let next_label = match self.page {
+            P_DISK if self.editing => "Done",
             P_SUMMARY => "Install",
             P_INSTALL if self.finished => "Restart now",
             P_INSTALL => "Please wait",
@@ -1286,6 +1394,30 @@ impl App for Installer {
     }
 
     fn mouse(&mut self, ev: Mouse, _r: Rect, sys: &mut Sys) -> bool {
+        if self.editing {
+            // what isn't the title or the footer is the editor's
+            let over = match ev {
+                Mouse::Down { x, y, .. } | Mouse::Move { x, y, .. } | Mouse::Wheel { x, y, .. } => self.hits.at(x, y).is_some(),
+                Mouse::Up { .. } => false,
+            };
+            if let Some(e) = self.editor.as_mut() {
+                match ev {
+                    Mouse::Up { .. } => e.up(),
+                    Mouse::Move { held: false, .. } => e.up(),
+                    _ => {}
+                }
+                let used = match ev {
+                    Mouse::Move { x, y, held } if !over || held => e.moved(x, y),
+                    Mouse::Down { x, y, .. } if !over => e.down(x, y),
+                    Mouse::Wheel { x, y, lines } if !over => e.wheel(x, y, lines),
+                    _ => false,
+                };
+                self.error = e.error.clone().or(if used { None } else { self.error.take() });
+                if used {
+                    return true;
+                }
+            }
+        }
         match ev {
             Mouse::Wheel { x, y, lines } => match self.hits.at(x, y).map(|(t, _)| t) {
                 Some(T_HOUR_BOX) => {
@@ -1314,6 +1446,10 @@ impl App for Installer {
             }
             Mouse::Down { x, y, .. } => {
                 match self.hits.at(x, y).map(|(t, _)| t) {
+                    Some(T_NEXT) if self.editing => {
+                        self.finish_editing();
+                        true
+                    }
                     Some(T_NEXT) => self.key(KeyEvent { key: Key::Enter, mods: Default::default() }, sys),
                     Some(t @ (T_CAL_PREV | T_CAL_NEXT)) => {
                         let (y, m) = self.cal;
@@ -1367,6 +1503,11 @@ impl App for Installer {
                         crate::tz::set_setting("rtc_local", (t == T_WIN_YES) as i32);
                         true
                     }
+                    Some(T_BACK) if self.editing => {
+                        self.editing = false;
+                        self.go(P_DISK);
+                        true
+                    }
                     Some(T_BACK) => {
                         let p = self.prev_page();
                         self.job = None;
@@ -1396,6 +1537,23 @@ impl App for Installer {
     }
 
     fn key(&mut self, k: KeyEvent, sys: &mut Sys) -> bool {
+        if self.editing {
+            self.follow = true;
+            if k.key == Key::Escape {
+                self.editing = false;
+                self.go(P_DISK);
+                return true;
+            }
+            // Enter on a control uses it; "Done" is Ctrl+Enter or the button
+            if k.key == Key::Enter && k.mods.ctrl {
+                self.finish_editing();
+                return true;
+            }
+            let Some(e) = self.editor.as_mut() else { return false };
+            let used = e.key(k.key, k.mods.shift);
+            self.error = e.error.clone();
+            return used;
+        }
         let n = self.fields.len().max(1);
         let focused = self.fields.get(self.focus).map(|f| f.1);
         self.follow = true;
@@ -1422,6 +1580,10 @@ impl App for Installer {
                         self.disk_sel = Some(d);
                         return true;
                     }
+                }
+                if let Some(FieldKind::EditParts) = focused {
+                    self.open_editor();
+                    return true;
                 }
                 self.next(sys);
             }

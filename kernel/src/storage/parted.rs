@@ -63,7 +63,7 @@ impl FsKind {
         }
     }
 
-    fn gpt_type(self) -> &'static str {
+    pub(crate) fn gpt_type(self) -> &'static str {
         match self {
             FsKind::ExFat | FsKind::Ntfs | FsKind::Fat32 => install::DATA_TYPE,
             FsKind::Ext4 => LINUX_TYPE,
@@ -321,7 +321,7 @@ fn unix_now() -> u64 {
 }
 
 /// Write an empty filesystem over first..first+sectors of a disk.
-fn format_region(disk_id: u32, first: u64, sectors: u64, kind: FsKind, label: &str) -> Result<(), String> {
+pub(crate) fn format_region(disk_id: u32, first: u64, sectors: u64, kind: FsKind, label: &str) -> Result<(), String> {
     let (disk, info) = disk_rw(disk_id)?;
     let ss = info.sector_size as u64;
     if matches!(kind, FsKind::ExFat | FsKind::Ntfs | FsKind::Fat32) && ss != 512 {

@@ -1262,3 +1262,249 @@ pub fn format_fat16<D: ByteIo>(dev: &mut D, label: &str, serial: u32) -> Result<
     vol[11] = 0x08;
     dev.write_at((reserved + nfats * fat) * bps, &vol)
 }
+
+// ---------------------------------------------------------------- shrinking
+
+/// An entry pointing past the new end: where its 32 bytes are on the device, and the cluster.
+struct Ref {
+    at: u64,
+    first: u32,
+}
+
+impl<D: ByteIo> FatFs<D> {
+    /// The fewest clusters this kind of FAT can have (fewer would make it a smaller kind).
+    fn min_clusters(&self) -> u32 {
+        match self.kind {
+            Kind::Fat12 => 16,
+            Kind::Fat16 => 4085 + 16,
+            // small FAT32 volumes exist (mkfs.vfat -F 32); they may stay small, not become small
+            Kind::Fat32 if self.clusters >= 65525 => 65525 + 16,
+            Kind::Fat32 => 16,
+        }
+    }
+
+    /// The whole table in memory (index = cluster number).
+    fn load_fat(&mut self) -> Result<Vec<u32>, String> {
+        let total = self.clusters as usize + 2;
+        let mut out = Vec::with_capacity(total);
+        if self.kind == Kind::Fat12 {
+            for c in 0..total as u32 {
+                out.push(self.get_fat(c)?);
+            }
+            return Ok(out);
+        }
+        let w = if self.kind == Kind::Fat16 { 2 } else { 4 };
+        let mut buf = vec![0u8; 256 * 1024];
+        while out.len() < total {
+            let n = (total - out.len()).min(buf.len() / w);
+            self.dev.read_at(self.fat_offset + (out.len() * w) as u64, &mut buf[..n * w])?;
+            for i in 0..n {
+                out.push(if w == 2 { le16(&buf, i * 2) } else { le32(&buf, i * 4) & 0x0FFF_FFFF });
+            }
+        }
+        Ok(out)
+    }
+
+    fn is_bad(&self, v: u32) -> bool {
+        v == self.eoc() & !0x8 // ...FF7
+    }
+
+    /// How far the volume can shrink: (size now, bytes used, smallest size).
+    pub fn shrink_info(&mut self) -> Result<(u64, u64, u64), String> {
+        let fat = self.load_fat()?;
+        let used = fat[2..].iter().filter(|&&v| v != 0 && !self.is_bad(v)).count() as u64;
+        let cb = self.cluster_bytes as u64;
+        let least = (used + used / 50 + 8).max(self.min_clusters() as u64).min(self.clusters as u64);
+        Ok((self.data_offset + self.clusters as u64 * cb, self.data_offset + used * cb, self.data_offset + least * cb))
+    }
+
+    /// Shrink the volume to at most `new_size` bytes; returns its new size. Files past the new
+    /// end are copied into free space first, and only then do the table and the folders point at
+    /// the copies, so stopping halfway loses nothing (at worst some space until a check).
+    /// `progress` hears (bytes moved, bytes to move).
+    pub fn shrink(&mut self, new_size: u64, progress: &mut dyn FnMut(u64, u64)) -> Result<u64, String> {
+        self.check_writable()?;
+        if !self.pending.is_empty() {
+            return Err("files are still being written to this drive".into());
+        }
+        let cb = self.cluster_bytes as u64;
+        let keep = (new_size.saturating_sub(self.data_offset) / cb).min(u32::MAX as u64 - 2) as u32;
+        if keep >= self.clusters {
+            return Ok(self.data_offset + self.clusters as u64 * cb);
+        }
+        if keep < self.min_clusters() {
+            return Err("a FAT volume can't be that small".into());
+        }
+        let end = keep + 2; // the first cluster that goes
+        let old_end = self.clusters + 2;
+        let fat = self.load_fat()?;
+
+        // ---- walk every folder: each file's chain checked, each entry pointing past the end noted
+        let mut seen = vec![0u64; (old_end as usize).div_ceil(64)];
+        let damaged = || String::from("this drive's file table is damaged; check and repair it in Windows or Linux first");
+        let mut claim = |fs: &Self, first: u32| -> Result<Vec<u32>, String> {
+            let mut out = Vec::new();
+            let mut c = first;
+            loop {
+                if c < 2 || c >= old_end || fat[c as usize] == 0 || seen[c as usize / 64] >> (c % 64) & 1 == 1 {
+                    return Err(damaged());
+                }
+                seen[c as usize / 64] |= 1 << (c % 64);
+                out.push(c);
+                let next = fat[c as usize];
+                if fs.is_end(next) {
+                    return Ok(out);
+                }
+                c = next;
+            }
+        };
+        let mut refs: Vec<Ref> = Vec::new();
+        let mut work: Vec<Vec<u32>> = Vec::new();
+        if self.kind == Kind::Fat32 {
+            work.push(claim(self, self.root_cluster)?);
+        } else {
+            work.push(Vec::new()); // the fixed root folder
+        }
+        while let Some(chain) = work.pop() {
+            let spans: Vec<(u64, usize)> = if chain.is_empty() {
+                vec![(self.root_offset, self.root_entries as usize * 32)]
+            } else {
+                chain.iter().map(|&c| (self.cluster_offset(c), cb as usize)).collect()
+            };
+            'folder: for (off, len) in spans {
+                let mut raw = vec![0u8; len];
+                self.dev.read_at(off, &mut raw)?;
+                for (i, s) in raw.chunks(32).enumerate() {
+                    if s[0] == 0 {
+                        break 'folder;
+                    }
+                    if s[0] == 0xE5 || s[11] & 0x08 != 0 {
+                        continue;
+                    }
+                    let hi = if self.kind == Kind::Fat32 { le16(s, 20) } else { 0 };
+                    let first = le16(s, 26) | hi << 16;
+                    if first == 0 {
+                        continue; // an empty file, or ".." of a folder in the root
+                    }
+                    if first >= end {
+                        refs.push(Ref { at: off + i as u64 * 32, first });
+                    }
+                    if s[0] == b'.' {
+                        continue; // "." and "..": the folder itself and the one above it
+                    }
+                    let sub = claim(self, first)?;
+                    if s[11] & 0x10 != 0 {
+                        work.push(sub);
+                    }
+                }
+            }
+        }
+
+        // ---- a new place for every cluster past the end
+        let moving: Vec<u32> = (end..old_end).filter(|&c| fat[c as usize] != 0 && !self.is_bad(fat[c as usize])).collect();
+        let mut free = (2..end).filter(|&c| fat[c as usize] == 0);
+        let mut to: BTreeMap<u32, u32> = BTreeMap::new();
+        for &c in &moving {
+            to.insert(c, free.next().ok_or("not enough free space to move the files at its end")?);
+        }
+        let place = |c: u32| to.get(&c).copied().unwrap_or(c);
+        let total = moving.len() as u64 * cb;
+
+        // ---- 1: copy (runs that stay together in one go)
+        let mut done = 0u64;
+        let max_run = ((1 << 20) / cb).max(1) as usize;
+        let mut i = 0;
+        while i < moving.len() {
+            let mut n = 1;
+            while n < max_run && i + n < moving.len() && moving[i + n] == moving[i] + n as u32 && to[&moving[i + n]] == to[&moving[i]] + n as u32 {
+                n += 1;
+            }
+            let mut buf = vec![0u8; n * cb as usize];
+            self.dev.read_at(self.cluster_offset(moving[i]), &mut buf)?;
+            self.dev.write_at(self.cluster_offset(to[&moving[i]]), &buf)?;
+            i += n;
+            done += n as u64 * cb;
+            progress(done, total);
+        }
+        // the copies' own chains
+        for &c in &moving {
+            let v = fat[c as usize];
+            let v = if self.is_end(v) { v } else { place(v) };
+            self.set_fat(to[&c], v)?;
+        }
+        // ---- 2: entries inside copied folders say where things are now
+        let where_is = |fs: &Self, at: u64| -> u64 {
+            if at < fs.data_offset {
+                return at;
+            }
+            let c = ((at - fs.data_offset) / cb) as u32 + 2;
+            fs.cluster_offset(place(c)) + (at - fs.data_offset) % cb
+        };
+        let set_first = |fs: &mut Self, at: u64, first: u32| -> Result<(), String> {
+            let n = place(first);
+            fs.dev.write_at(at + 26, &(n as u16).to_le_bytes())?;
+            if fs.kind == Kind::Fat32 {
+                fs.dev.write_at(at + 20, &((n >> 16) as u16).to_le_bytes())?;
+            }
+            Ok(())
+        };
+        let (moved, still): (Vec<(u64, u32)>, Vec<(u64, u32)>) = {
+            let (m, s): (Vec<&Ref>, Vec<&Ref>) = refs.iter().partition(|r| where_is(self, r.at) != r.at);
+            (m.iter().map(|r| (where_is(self, r.at), r.first)).collect(), s.iter().map(|r| (r.at, r.first)).collect())
+        };
+        for (at, first) in moved {
+            set_first(self, at, first)?;
+        }
+        self.dev.flush()?;
+        // ---- 3: the files switch over to their copies
+        for (at, first) in still {
+            set_first(self, at, first)?;
+        }
+        for c in 2..end {
+            let v = fat[c as usize];
+            if v >= end && v < old_end && !self.is_end(v) && !self.is_bad(v) {
+                self.set_fat(c, place(v))?;
+            }
+        }
+        let mut b = vec![0u8; self.bps as usize];
+        self.dev.read_at(0, &mut b)?;
+        let backup = if self.kind == Kind::Fat32 { le16(&b, 50) } else { 0 };
+        if self.kind == Kind::Fat32 && self.root_cluster >= end {
+            self.root_cluster = place(self.root_cluster);
+            b[44..48].copy_from_slice(&self.root_cluster.to_le_bytes());
+            self.dev.write_at(0, &b)?;
+        }
+        self.dev.flush()?;
+        // ---- 4: the space past the new end is let go, and the volume gets its new size
+        self.clusters = keep;
+        self.next_free = 2;
+        self.chain_cache = None;
+        for c in moving {
+            self.set_fat(c, 0)?;
+        }
+        let sectors = (self.data_offset + keep as u64 * cb) / self.bps as u64;
+        if le16(&b, 19) != 0 && sectors < 0x1_0000 {
+            b[19..21].copy_from_slice(&(sectors as u16).to_le_bytes());
+        } else {
+            b[19..21].fill(0);
+            b[32..36].copy_from_slice(&(sectors as u32).to_le_bytes());
+        }
+        self.dev.write_at(0, &b)?;
+        if backup != 0 && backup != 0xFFFF {
+            self.dev.write_at(backup as u64 * self.bps as u64, &b)?;
+        }
+        if self.fsinfo != 0 {
+            let used = self.load_fat()?[2..].iter().filter(|&&v| v != 0).count() as u32;
+            let mut fi = [0u8; 8];
+            self.dev.read_at(self.fsinfo + 484, &mut fi[..4])?;
+            if &fi[..4] == b"rrAa" {
+                fi[..4].copy_from_slice(&(keep - used).to_le_bytes());
+                fi[4..].copy_from_slice(&2u32.to_le_bytes());
+                self.dev.write_at(self.fsinfo + 488, &fi)?;
+            }
+        }
+        self.dev.flush()?;
+        Ok(self.data_offset + keep as u64 * cb)
+    }
+}
+

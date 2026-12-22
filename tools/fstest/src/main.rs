@@ -271,6 +271,12 @@ impl Fs for fat::FatFs<Img> {
         fat::FatFs::rename(self, a, b)
     }
     streams!(fat::FatFs<Img>);
+    fn shrink_info(&mut self) -> Option<Result<(u64, u64, u64), String>> {
+        Some(fat::FatFs::shrink_info(self))
+    }
+    fn shrink(&mut self, size: u64) -> Option<Result<u64, String>> {
+        Some(fat::FatFs::shrink(self, size, &mut |_, _| {}))
+    }
 }
 
 impl Fs for exfat::ExFat<Img> {
@@ -304,6 +310,12 @@ impl Fs for exfat::ExFat<Img> {
     streams!(exfat::ExFat<Img>);
     fn check(&mut self, fix: bool) -> Option<Result<fat::Checked, String>> {
         Some(exfat::ExFat::check(self, fix))
+    }
+    fn shrink_info(&mut self) -> Option<Result<(u64, u64, u64), String>> {
+        Some(exfat::ExFat::shrink_info(self))
+    }
+    fn shrink(&mut self, size: u64) -> Option<Result<u64, String>> {
+        Some(exfat::ExFat::shrink(self, size, &mut |_, _| {}))
     }
 }
 

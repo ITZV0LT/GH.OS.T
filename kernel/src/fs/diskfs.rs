@@ -227,6 +227,12 @@ impl Fs for FatFs<PartIo> {
     fn writable(&self) -> bool {
         !self.read_only
     }
+    fn shrink_info(&mut self) -> Option<Result<(u64, u64, u64), String>> {
+        Some(FatFs::shrink_info(self))
+    }
+    fn shrink(&mut self, size: u64, progress: &mut dyn FnMut(u64, u64)) -> Option<Result<u64, String>> {
+        Some(FatFs::shrink(self, size, progress))
+    }
 }
 
 impl Fs for ExFat<PartIo> {
@@ -276,6 +282,12 @@ impl Fs for ExFat<PartIo> {
     }
     fn check(&mut self, fix: bool) -> Option<Result<super::fat::Checked, String>> {
         Some(ExFat::check(self, fix))
+    }
+    fn shrink_info(&mut self) -> Option<Result<(u64, u64, u64), String>> {
+        Some(ExFat::shrink_info(self))
+    }
+    fn shrink(&mut self, size: u64, progress: &mut dyn FnMut(u64, u64)) -> Option<Result<u64, String>> {
+        Some(ExFat::shrink(self, size, progress))
     }
 }
 

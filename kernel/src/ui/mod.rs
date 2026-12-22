@@ -441,6 +441,10 @@ impl Desktop {
     // ------------------------------------------------------------------ windows
 
     pub fn open(&mut self, id: AppId, arg: Option<String>) {
+        if id == AppId::Installer {
+            // the drive pop-ups would sit on its buttons
+            self.toasts.retain(|t| !t.title.starts_with("Drive ") && !t.title.starts_with("Encrypted drive"));
+        }
         // a new window takes the keyboard from the desktop
         self.desk_focus = false;
         if single_instance(id) {
@@ -1347,7 +1351,7 @@ impl Desktop {
     pub fn offer_volumes(&mut self, added: Vec<String>, at_boot: bool) {
         use crate::storage::volumes::{self, Choice};
         // While installing, drives stay unmounted and quiet: the installer owns the disks.
-        if crate::bootmedia::mode() == crate::bootmedia::Mode::Install {
+        if crate::bootmedia::mode() == crate::bootmedia::Mode::Install || self.windows.iter().any(|w| w.app.id() == AppId::Installer) {
             return;
         }
         for id in added {

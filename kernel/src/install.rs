@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 
 pub const ESP_TYPE: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 pub const DATA_TYPE: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
-const ESP_MIB: u64 = 512;
+pub(crate) const ESP_MIB: u64 = 512;
 pub const MIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 // ------------------------------------------------------------------ helpers
@@ -314,6 +314,8 @@ pub enum Target {
     /// drive: the files the user keeps (Plan::keep) move into the home, the rest of Windows
     /// goes, and so do its start files, boot menu entries and recovery partition.
     Replace,
+    /// Partitions changed by hand first (Plan::layouts); GH.OS.T goes where the plan says.
+    Custom,
 }
 
 #[derive(Clone)]
@@ -340,6 +342,8 @@ pub struct Plan {
     pub keep: Vec<crate::winremove::Item>,
     /// Replace: delete Windows' recovery partition (the Windows partition grows into it).
     pub drop_recovery: bool,
+    /// Custom: the disks with planned changes (one of them has GH.OS.T's place).
+    pub layouts: Vec<crate::partplan::Layout>,
 }
 
 impl Plan {
@@ -419,12 +423,30 @@ pub const STEPS_SHRINK: &[&str] = &[
 /// STEPS_SHRINK[k] is STEPS[k - SHRINK_EXTRA] from step 3 on.
 const SHRINK_EXTRA: usize = 2;
 
+/// The steps of an installation with partitions edited by hand: four of its own, then those of
+/// STEPS from "Formatting the system partition" on.
+pub const STEPS_CUSTOM: &[&str] = &[
+    "Checking your partition plan",
+    "Making partitions smaller",
+    "Changing the partition table",
+    "Formatting the new partitions",
+    "Formatting the system partition",
+    "Formatting the data partition",
+    "Copying GH.OS.T",
+    "Writing your settings and account",
+    "Adding GH.OS.T to the boot menu",
+    "Finishing",
+];
+/// STEPS_CUSTOM[k] is STEPS[k - CUSTOM_EXTRA] from step 4 on.
+const CUSTOM_EXTRA: usize = 2;
+
 /// The steps an installation of this kind goes through.
 pub fn steps(t: &Target) -> &'static [&'static str] {
     match t {
         Target::Folder => STEPS_FOLDER,
         Target::Shrink => STEPS_SHRINK,
         Target::Replace => STEPS_REPLACE,
+        Target::Custom => STEPS_CUSTOM,
         _ => STEPS,
     }
 }
@@ -435,6 +457,7 @@ pub fn boot_menu_step(t: &Target) -> usize {
         Target::Folder => FOLDER_BOOT_MENU_STEP,
         Target::Replace => REPLACE_BOOT_MENU_STEP,
         Target::Shrink => BOOT_MENU_STEP + SHRINK_EXTRA,
+        Target::Custom => BOOT_MENU_STEP + CUSTOM_EXTRA,
         _ => BOOT_MENU_STEP,
     }
 }
@@ -486,10 +509,14 @@ impl Job {
         if shrink && self.step <= SHRINK_EXTRA {
             return self.run_shrink_step(progress);
         }
+        let custom = matches!(self.plan.target, Target::Custom);
+        if custom && self.step < 2 + CUSTOM_EXTRA {
+            return self.run_custom_step(progress);
+        }
         let started = crate::time::uptime_ms();
         let disk = storage::disk(self.plan.disk_id).ok_or("the target disk disappeared")?;
         let g = geometry(&disk);
-        let inner = if shrink { self.step - SHRINK_EXTRA } else { self.step };
+        let inner = if shrink { self.step - SHRINK_EXTRA } else if custom { self.step - CUSTOM_EXTRA } else { self.step };
         let r = match inner {
             0 => {
                 if g.sectors * g.ss < MIN_BYTES {
@@ -647,6 +674,54 @@ impl Job {
             })(),
         };
         crate::klog!("install: step {} ({}) -> {} in {} ms", self.step, STEPS_SHRINK[self.step], if r.is_ok() { "ok" } else { "FAILED" }, crate::time::uptime_ms() - started);
+        r?;
+        self.step += 1;
+        Ok(())
+    }
+
+    /// The partition plan made by hand: all disks checked before the first is changed, then
+    /// filesystems made smaller, then the tables, then the new partitions' filesystems.
+    fn run_custom_step(&mut self, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+        let started = crate::time::uptime_ms();
+        let layouts = self.plan.layouts.clone();
+        let r = (|| {
+            match self.step {
+                0 => {
+                    if crate::bootmedia::payload().is_none() {
+                        return Err("the GH.OS.T system image is not available in memory".to_string());
+                    }
+                    if layouts.iter().filter(|l| l.ghost().is_some()).count() != 1 {
+                        return Err("the plan has no place for GH.OS.T".into());
+                    }
+                    for l in &layouts {
+                        for c in l.changes() {
+                            crate::klog!("install: plan for {}: {c}", l.name);
+                        }
+                        l.verify()?;
+                    }
+                }
+                1 => {
+                    for l in &layouts {
+                        l.shrink(progress)?;
+                    }
+                }
+                2 => {
+                    for l in &layouts {
+                        if let Some([esp, data]) = l.write_table()? {
+                            self.esp = Some(esp);
+                            self.data = Some((data.0, data.1, data.2));
+                        }
+                    }
+                }
+                _ => {
+                    for l in &layouts {
+                        l.format_new()?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        crate::klog!("install: step {} ({}) -> {} in {} ms", self.step, STEPS_CUSTOM[self.step], if r.is_ok() { "ok" } else { "FAILED" }, crate::time::uptime_ms() - started);
         r?;
         self.step += 1;
         Ok(())
@@ -909,7 +984,7 @@ impl Job {
                 self.esp = Some((esp.0, esp.1, esp_uuid, 1));
                 self.data = Some((data_first, data_last, data_uuid));
             }
-            Target::Folder | Target::Replace => return Err("this installation doesn't make partitions".into()),
+            Target::Folder | Target::Replace | Target::Custom => return Err("this installation doesn't make partitions".into()),
             Target::FreeSpace | Target::Shrink => {
                 let region = match self.freed_at {
                     Some(at) => free_regions(self.plan.disk_id).into_iter().find(|&(s, e, _)| s <= at.next_multiple_of(g.align) && at <= e),

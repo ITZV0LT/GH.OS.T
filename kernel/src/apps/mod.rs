@@ -10,6 +10,7 @@ pub mod explorer;
 pub mod fileops;
 pub mod imageview;
 pub mod installer;
+pub mod partedit;
 pub mod music;
 pub mod recorder;
 pub mod recycle;
