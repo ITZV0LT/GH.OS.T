@@ -11,13 +11,24 @@
 #   ntfs-shrink-test.sh [variant...]    (default: all)
 set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-FSTEST="$ROOT/tools/fstest/target/release/fstest.exe"
-WORK=/tmp/ghost-ntfsshrink
-MNT=/tmp/ghost-ntfsshrink-mnt
-WIN=/mnt/c/Users/royce/AppData/Local/Temp/ghost-ntfsshrink.img
-WINP=$(wslpath -w "$WIN")
-mkdir -p "$WORK" "$MNT"
+# the checker as a Linux program (see ntfs-remove-test.sh for how to build it)
+FSTEST="$ROOT/tools/fstest/target/x86_64-unknown-linux-musl/release/fstest"
+for src in kernel/src/fs/ntfs.rs tools/fstest/src/main.rs; do
+  [ "$FSTEST" -nt "$ROOT/$src" ] || { echo "fstest is missing or older than $src: build it first"; exit 1; }
+done
+# images live in memory (nothing lands on C: or in WSL's disk file, which never shrinks again)
+# and go at the end; the variants run at the same time. Logs: build/vmtmp.
+WORK="$ROOT/build/vmtmp/ntfs-shrink"
+RAM=/dev/shm/ghost-ntfsshrink
+mkdir -p "$WORK" "$RAM"
 fails=0
+cleanup() {
+  local m
+  for m in "$RAM"/*.mnt; do mountpoint -q "$m" && umount -l "$m"; done
+  rm -rf "$RAM"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 manifest() {
   python3 - "$1" <<'EOF'
@@ -39,8 +50,8 @@ for l in sorted(out):
 EOF
 }
 
-mnt() { ntfs-3g "$@" "$IMG" "$MNT" || { echo "  FAIL: ntfs-3g can't mount"; return 1; }; }
-umnt() { sync; umount "$MNT"; }
+mnt() { ntfs-3g -o big_writes "$@" "$IMG" "$MNT" || { echo "  FAIL: ntfs-3g can't mount"; return 1; }; }
+umnt() { sync -f "$MNT"; umount "$MNT"; }
 
 # Files of many sizes until the volume is ~90% full, then every other one deleted, so data and
 # free space are spread to the very end.
@@ -106,7 +117,7 @@ extras() {
 run() {
   local name=$1 size=$2 make=$3 fraction=$4
   echo "== $name"
-  IMG="$WORK/$name.img"
+  IMG="$RAM/$name.img"; MNT="$RAM/$name.mnt"; mkdir -p "$MNT"
   rm -f "$IMG"
   truncate -s "$size" "$IMG"
   eval "$make" > /dev/null || { echo "  FAIL: can't make the volume"; fails=$((fails + 1)); return; }
@@ -124,18 +135,16 @@ run() {
   }
   mnt -o ro && { manifest "$MNT" > "$WORK/$name.before"; umnt; }
   echo "  $(wc -l < "$WORK/$name.before") entries"
-  cp "$IMG" "$WIN"
-  read -r _ sz _ used _ min <<< "$("$FSTEST" "$WINP" shrink-info | tr -d '\r')"
+  read -r _ sz _ used _ min <<< "$("$FSTEST" "$IMG" shrink-info | tr -d '\r')"
   # where $MFT, $MFTMirr and $LogFile are (do they reach past the new end?)
   local mft; mft=$(ntfsinfo -m "$IMG" 2>/dev/null | awk '/MFT LCN|MFTMirr LCN|Cluster Size:/ {printf "%s ", $0}')
   local target=$(((min + (sz - min) * fraction / 100) / 1048576 * 1048576))
   echo "  $(echo $mft | tr -s ' \t' ' ')"
-  "$FSTEST" "$WINP" mft-runs 2>/dev/null | tr -d '\r' | sed 's/^/  /'
+  "$FSTEST" "$IMG" mft-runs 2>/dev/null | tr -d '\r' | sed 's/^/  /'
   echo "  size $((sz >> 20)) MiB, used $((used >> 20)) MiB, min $((min >> 20)) MiB -> shrinking to $((target >> 20)) MiB"
   local t0=$(date +%s%N)
-  "$FSTEST" "$WINP" shrink "$target" 2>&1 | tr -d '\r' | awk '/^shrink: moved/ { last = $0; next } { print "  " $0 } END { if (last) print "  " last }'
+  "$FSTEST" "$IMG" shrink "$target" 2>&1 | tr -d '\r' | awk '/^shrink: moved/ { last = $0; next } { print "  " $0 } END { if (last) print "  " last }'
   echo "  took $((($(date +%s%N) - t0) / 1000000)) ms"
-  cp "$WIN" "$IMG"
   truncate -s "$target" "$IMG"
   local bad=0
   if ! ntfsresize --check --no-progress-bar "$IMG" > "$WORK/$name.resize" 2>&1; then
@@ -144,8 +153,7 @@ run() {
   if ! ntfsfix -n "$IMG" > "$WORK/$name.fix" 2>&1 || grep -qi "bad\|error\|corrupt" "$WORK/$name.fix"; then
     echo "  FAIL: ntfsfix -n"; sed 's/^/    /' "$WORK/$name.fix" | tail -6; bad=1
   fi
-  cp "$IMG" "$WIN"
-  if ! "$FSTEST" "$WINP" check 2>&1 | tr -d '\r' > "$WORK/$name.check"; then
+  if ! "$FSTEST" "$IMG" check > "$WORK/$name.check" 2>&1; then
     echo "  FAIL: fstest check"; sed 's/^/    /' "$WORK/$name.check" | head -8; bad=1
   fi
   if mnt -o ro; then
@@ -169,18 +177,29 @@ run() {
 }
 
 ALL="mkntfs-4k mkntfs-512 mkntfs-64k ghost-4k tight low mft-high"
-for v in ${@:-$ALL}; do
+variant() {
+  local v=$1
   case $v in
     mkntfs-4k) run $v 1G "mkntfs -F -f -q \"\$IMG\"" 50 ;;
     mkntfs-512) run $v 600M "mkntfs -F -f -q -c 512 \"\$IMG\"" 40 ;;
     mkntfs-64k) run $v 1500M "mkntfs -F -f -q -c 65536 \"\$IMG\"" 30 ;;
-    ghost-4k) run $v 1G "cp \"\$IMG\" \"$WIN\" && \"$FSTEST\" \"$WINP\" format ntfs Ghost && cp \"$WIN\" \"\$IMG\"" 50 ;;
+    ghost-4k) run $v 1G "\"$FSTEST\" \"\$IMG\" format ntfs Ghost" 50 ;;
     tight) run $v 800M "mkntfs -F -f -q \"\$IMG\"" 0 ;;
     low) FILL_PCT=45 run $v 1G "mkntfs -F -f -q \"\$IMG\"" 0 ;;
     mft-high) SHAPE=mft-high run $v 600M "mkntfs -F -f -q \"\$IMG\"" 0 ;;
   esac
+  [ "$fails" = 0 ]
+}
+pids=()
+for v in ${@:-$ALL}; do
+  ( trap - EXIT; variant "$v" ) > "$WORK/$v.log" 2>&1 < /dev/null &
+  pids+=("$v:$!")
 done
-rm -f "$WIN"
+failed=0
+for p in "${pids[@]}"; do
+  wait "${p#*:}" || failed=$((failed + 1))
+  grep -v "not a block device\|forced anyway\|was not specified\|cannot use compression\|To boot from a device\|will not be able" "$WORK/${p%%:*}.log"
+done
 echo
-[ "$fails" = 0 ] && echo "all variants passed" || echo "$fails variant(s) FAILED"
-exit $fails
+[ "$failed" = 0 ] && echo "all variants passed" || echo "$failed variant(s) FAILED"
+exit $failed
