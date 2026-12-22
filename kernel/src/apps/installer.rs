@@ -166,6 +166,8 @@ pub struct Installer {
     keep_items: Vec<crate::winremove::Item>,
     keep_volume: Option<String>,
     recovery_bytes: u64,
+    /// Another drive with (maybe) Windows: start files, boot entries and recovery stay for it.
+    other_windows: Option<String>,
     /// How far the page is scrolled (long lists of disks or folders).
     scroll: i32,
     /// The focus moved by keyboard: scroll to it.
@@ -210,6 +212,7 @@ impl Installer {
             keep_items: Vec::new(),
             keep_volume: None,
             recovery_bytes: 0,
+            other_windows: None,
             scroll: 0,
             follow: false,
             error: None,
@@ -438,7 +441,9 @@ impl Installer {
     fn start_keep_scan(&mut self) {
         let Some(opt) = self.disk_sel.and_then(|s| self.disk_options.get(s)).cloned() else { return };
         let Some(vid) = opt.volume.clone() else { return };
-        self.recovery_bytes = crate::winremove::recovery_partitions(opt.disk_id).iter().map(|r| r.2).sum();
+        self.other_windows = crate::winremove::other_windows(&vid);
+        // (a recovery partition isn't offered for deletion when it may be that other Windows')
+        self.recovery_bytes = if self.other_windows.is_some() { 0 } else { crate::winremove::recovery_partitions(opt.disk_id).iter().map(|r| r.2).sum() };
         if self.keep_scan.as_ref().is_some_and(|s| s.lock().volume == vid) {
             return;
         }
@@ -855,6 +860,9 @@ impl Installer {
             let label = format!("Also delete Windows' recovery partition ({}); {name} gets the space if it's next to it", crate::fs::human_size(self.recovery_bytes));
             self.check_row(cv, th, x, y, &label, 3);
         }
+        if let Some(o) = &self.other_windows {
+            *y += font::draw_wrapped(cv, x, *y, &format!("{o} has (or may have) Windows too: the start files, boot menu entry and recovery partition stay for it."), th.warn, Style::Body, w) + 8;
+        }
         let kept: u64 = self.keep_items.iter().filter(|i| i.keep).map(|i| i.bytes).sum();
         font::draw_fit(cv, x, *y + 4, &format!("Keeping {} of your files.", crate::fs::human_size(kept)), th.faint, Style::Body, w);
         *y += 24;
@@ -1139,7 +1147,7 @@ impl App for Installer {
                     ("Drivers", format!("{enabled} of {} enabled", self.drivers_on.len())),
                     ("Watchdog", if settings::on("wd_enabled") { settings::value_label(settings::def("wd_sensitivity").unwrap(), settings::get("wd_sensitivity")) } else { "off".to_string() }),
                     ("Boot menu", match (self.checks[1], self.checks[2] && !self.other_os.is_empty()) {
-                        _ if self.replacing() => "Only GH.OS.T starts (Windows' entry is deleted)".to_string(),
+                        _ if self.replacing() && self.other_windows.is_none() => "Only GH.OS.T starts (Windows' entry is deleted)".to_string(),
                         (true, true) => format!("Only GH.OS.T starts ({} stays on the disk)", self.other_os.join(", ")),
                         (true, false) => "GH.OS.T starts by default".to_string(),
                         _ => "Added to the firmware boot menu".to_string(),

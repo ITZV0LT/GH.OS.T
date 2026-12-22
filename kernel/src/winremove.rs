@@ -107,7 +107,7 @@ pub fn other_windows(id: &str) -> Option<String> {
             (v.bitlocker.is_some() && !v.removable && storage::unlock::unlocked_disk(&v.id).is_none())
                 || (v.fs_type == Some("NTFS") && volumes::with_fs(&v.id, false, |fs| Ok(has_windows(fs))).unwrap_or(false))
         })
-        .map(|v| v.display_name())
+        .map(|v| format!("{} on {}", v.display_name(), v.disk_model.trim()))
 }
 
 /// Everything of the user's, with sizes (`progress`: records looked at, of all). `into_home`:

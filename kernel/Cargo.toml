@@ -48,3 +48,9 @@ opt-level = 3
 panic = "abort"
 lto = true
 codegen-units = 1
+
+# tools\build.ps1 -Fast: for trying changes in a VM (compiles in parallel, no whole-program pass)
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16

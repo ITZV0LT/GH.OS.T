@@ -1,11 +1,12 @@
 # Builds GH.OS.T, lays out build\esp, and creates/updates the bootable disk image build\ghost-boot.img.
-#   powershell -ExecutionPolicy Bypass -File tools\build.ps1 [-Debug] [-NewImage]
+#   powershell -ExecutionPolicy Bypass -File tools\build.ps1 [-Fast] [-Debug] [-NewImage]
+# -Fast compiles much sooner and runs a little slower: for VM tests, never for a release.
 # The image keeps its \GHOST folder (your saved files and settings) across rebuilds; only
 # \EFI\BOOT\BOOTX64.EFI is replaced. -NewImage starts from a blank image.
-param([switch]$Debug, [switch]$NewImage)
+param([switch]$Fast, [switch]$Debug, [switch]$NewImage)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$buildProfile = if ($Debug) { 'debug' } else { 'release' }
+$buildProfile = if ($Debug) { 'debug' } elseif ($Fast) { 'fast' } else { 'release' }
 
 # Device firmware that ships inside the drivers (downloaded once, hash-checked).
 & (Join-Path $PSScriptRoot 'firmware\fetch.ps1')
@@ -14,7 +15,7 @@ $buildProfile = if ($Debug) { 'debug' } else { 'release' }
 
 Push-Location (Join-Path $root 'kernel')
 try {
-    if ($Debug) { cargo build } else { cargo build --release }
+    if ($Debug) { cargo build } else { cargo build --profile $buildProfile }
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 } finally { Pop-Location }
 
