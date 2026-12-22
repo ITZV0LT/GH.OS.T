@@ -108,6 +108,10 @@ pub trait Fs: Send {
     fn grow(&mut self, _size: u64) -> Option<Result<u64, String>> {
         None
     }
+    /// Name the volume.
+    fn set_label(&mut self, _label: &str) -> Option<Result<(), String>> {
+        None
+    }
     /// (bytes, files, online-only files) under each path, from one pass over the volume.
     fn tree_sizes(&mut self, _paths: &[String], _progress: &mut dyn FnMut(u64, u64)) -> Option<Result<Vec<(u64, u64, u64)>, String>> {
         None
@@ -384,6 +388,9 @@ impl Fs for Ntfs<PartIo> {
     }
     fn grow(&mut self, size: u64) -> Option<Result<u64, String>> {
         Some(Ntfs::grow(self, size))
+    }
+    fn set_label(&mut self, label: &str) -> Option<Result<(), String>> {
+        Some(Ntfs::set_label(self, label))
     }
     fn tree_sizes(&mut self, paths: &[String], progress: &mut dyn FnMut(u64, u64)) -> Option<Result<Vec<(u64, u64, u64)>, String>> {
         Some(Ntfs::tree_sizes(self, paths, progress))

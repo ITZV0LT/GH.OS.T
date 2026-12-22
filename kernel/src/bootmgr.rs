@@ -178,6 +178,60 @@ pub fn ensure(esp: &Esp, policy: Policy) -> Result<Vec<String>, String> {
     Ok(changes)
 }
 
+/// The file a boot entry starts (its device path's FilePath node), if it has one.
+pub fn file_path(opt: &[u8]) -> Option<String> {
+    if opt.len() < 8 {
+        return None;
+    }
+    let dp_len = u16::from_le_bytes([opt[4], opt[5]]) as usize;
+    let mut p = 6;
+    while p + 2 <= opt.len() {
+        let u = u16::from_le_bytes([opt[p], opt[p + 1]]);
+        p += 2;
+        if u == 0 {
+            break;
+        }
+    }
+    let dp = &opt[p.min(opt.len())..(p + dp_len).min(opt.len())];
+    let mut i = 0;
+    while i + 4 <= dp.len() {
+        let (ty, sub, len) = (dp[i], dp[i + 1], u16::from_le_bytes([dp[i + 2], dp[i + 3]]) as usize);
+        if ty == 0x7F || len < 4 || i + len > dp.len() {
+            break;
+        }
+        if ty == 4 && sub == 4 {
+            let units: Vec<u16> = dp[i + 4..i + len].chunks(2).filter(|c| c.len() == 2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
+            return Some(char::decode_utf16(units).map(|r| r.unwrap_or('?')).collect());
+        }
+        i += len;
+    }
+    None
+}
+
+/// Delete Windows' boot entries (those starting a file under \EFI\Microsoft\) and take them out
+/// of the boot order. Returns what was removed.
+pub fn remove_windows() -> Result<Vec<String>, String> {
+    let mut removed = Vec::new();
+    let mut gone: Vec<u16> = Vec::new();
+    for (n, desc, _, _) in entries() {
+        let Some(opt) = entry(n) else { continue };
+        let Some(path) = file_path(&opt) else { continue };
+        if !path.to_ascii_lowercase().replace('/', "\\").contains("\\efi\\microsoft\\") {
+            continue;
+        }
+        runtime::delete_variable(&var_name(n), &VariableVendor::GLOBAL_VARIABLE).map_err(|e| format!("the firmware wouldn't delete \"{desc}\" ({:?})", e.status()))?;
+        removed.push(format!("\"{desc}\" (Boot{n:04X}) deleted"));
+        gone.push(n);
+    }
+    let old = order();
+    let new: Vec<u16> = old.iter().copied().filter(|n| !gone.contains(n)).collect();
+    if new != old {
+        let bytes: Vec<u8> = new.iter().flat_map(|n| n.to_le_bytes()).collect();
+        runtime::set_variable(uefi::cstr16!("BootOrder"), &VariableVendor::GLOBAL_VARIABLE, ATTRS, &bytes).map_err(|e| format!("the firmware refused the boot order ({:?})", e.status()))?;
+    }
+    Ok(removed)
+}
+
 /// Every boot entry, in the boot order or not: (number, description, starts a system from a
 /// disk, in the boot order). Boot order entries come first, in their order.
 pub fn entries() -> Vec<(u16, String, bool, bool)> {

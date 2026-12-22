@@ -3,6 +3,7 @@
 pub mod archive;
 pub mod browser;
 pub mod devmgr;
+pub mod winremove;
 pub mod diskmgr;
 pub mod editor;
 pub mod explorer;
@@ -51,6 +52,8 @@ pub enum AppId {
     /// Copy and move progress.
     Transfers,
     RecycleBin,
+    /// Remove Windows from a drive (Disk Manager opens it).
+    RemoveWindows,
 }
 
 pub const ALL_APPS: &[AppId] = &[
@@ -91,6 +94,7 @@ impl AppId {
             AppId::DeviceManager => "devmgr",
             AppId::Transfers => "transfers",
             AppId::RecycleBin => "recycle",
+            AppId::RemoveWindows => "winremove",
         }
     }
     pub fn from_key(k: &str) -> Option<AppId> {
@@ -115,6 +119,7 @@ impl AppId {
             AppId::DeviceManager => "Device Manager",
             AppId::Transfers => "Transfers",
             AppId::RecycleBin => "Recycle Bin",
+            AppId::RemoveWindows => "Remove Windows",
         }
     }
     pub fn icon(self) -> Icon {
@@ -136,6 +141,7 @@ impl AppId {
             AppId::DeviceManager => Icon::Chip,
             AppId::Transfers => Icon::Forward,
             AppId::RecycleBin => Icon::Trash,
+            AppId::RemoveWindows => Icon::Disk,
         }
     }
     pub fn keywords(self) -> &'static str {
@@ -157,6 +163,7 @@ impl AppId {
             AppId::DeviceManager => "device manager hardware ids pci usb vendor drivers serial number devmgmt system information",
             AppId::Transfers => "copy move transfer progress",
             AppId::RecycleBin => "recycle bin trash deleted restore undelete",
+            AppId::RemoveWindows => "remove delete uninstall windows cleanse",
         }
     }
 }
@@ -186,6 +193,7 @@ pub fn create(id: AppId, arg: Option<String>, sys: &mut Sys) -> Box<dyn App> {
         AppId::DeviceManager => Box::new(devmgr::DeviceManager::new()),
         AppId::Transfers => Box::new(transfers::TransfersApp::new()),
         AppId::RecycleBin => Box::new(recycle::RecycleBin::new()),
+        AppId::RemoveWindows => Box::new(winremove::RemoveWindows::new(arg)),
     }
 }
 

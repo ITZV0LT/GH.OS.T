@@ -1,6 +1,7 @@
 //! "Install GH.OS.T": the offline setup wizard.
 //! Fully keyboard-driven (Tab / arrows / Space / Enter) because touchpads may not work yet.
 
+use super::winremove as win;
 use super::{Action, App, AppId, Level, Mouse, Sys};
 use crate::drivers::State;
 use crate::gfx::font::{self, Style};
@@ -18,15 +19,17 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-const PAGES: &[&str] = &["Welcome", "Date & time", "Account", "Look & feel", "Drivers & security", "Disk", "Summary", "Install"];
+const PAGES: &[&str] = &["Welcome", "Date & time", "Account", "Look & feel", "Drivers & security", "Disk", "Your files", "Summary", "Install"];
 const P_WELCOME: usize = 0;
 const P_REGION: usize = 1;
 const P_ACCOUNT: usize = 2;
 const P_LOOK: usize = 3;
 const P_DRIVERS: usize = 4;
 const P_DISK: usize = 5;
-const P_SUMMARY: usize = 6;
-const P_INSTALL: usize = 7;
+/// What to keep from Windows (only when replacing it).
+const P_KEEP: usize = 6;
+const P_SUMMARY: usize = 7;
+const P_INSTALL: usize = 8;
 
 const T_BACK: u32 = 1;
 const T_NEXT: u32 = 2;
@@ -74,6 +77,8 @@ enum FieldKind {
     Driver(usize),
     Disk(usize),
     Check(usize),
+    /// An item on the "Your files" page.
+    Keep(usize),
 }
 
 #[derive(Clone)]
@@ -149,12 +154,22 @@ pub struct Installer {
     drivers_on: Vec<bool>,
     disk_options: Vec<DiskOption>,
     disk_sel: Option<usize>,
-    /// 0 = confirm erase, 1 = make default, 2 = only GH.OS.T in the boot order
-    checks: [bool; 3],
+    /// 0 = confirm erase, 1 = make default, 2 = only GH.OS.T in the boot order, 3 = delete
+    /// Windows' recovery partition
+    checks: [bool; 4],
     /// Shrinking installation: bytes GH.OS.T gets.
     give: u64,
     /// Another system's boot loader was found (the "only GH.OS.T" choice is offered).
     other_os: Vec<String>,
+    /// Replacing Windows: what's on its drive (and what's kept), Windows' recovery partitions.
+    keep_scan: Option<Arc<Mutex<win::Scan>>>,
+    keep_items: Vec<crate::winremove::Item>,
+    keep_volume: Option<String>,
+    recovery_bytes: u64,
+    /// How far the page is scrolled (long lists of disks or folders).
+    scroll: i32,
+    /// The focus moved by keyboard: scroll to it.
+    follow: bool,
     error: Option<String>,
     /// The installation running as a background task (crate::task): its progress.
     job: Option<Arc<Mutex<Progress>>>,
@@ -188,9 +203,15 @@ impl Installer {
             drivers_on: sys.drivers.entries.iter().map(|e| e.state != State::Disabled).collect(),
             disk_options: Vec::new(),
             disk_sel: None,
-            checks: [false, true, true],
+            checks: [false, true, true, true],
             give: 0,
             other_os: Vec::new(),
+            keep_scan: None,
+            keep_items: Vec::new(),
+            keep_volume: None,
+            recovery_bytes: 0,
+            scroll: 0,
+            follow: false,
             error: None,
             job: None,
             logged_step: usize::MAX,
@@ -210,6 +231,12 @@ impl Installer {
             .map(|v| v.disk_id)
             .collect();
         boot_disks.extend(crate::hwreport::installer_stick_disk());
+        let all_vols = volumes::volumes();
+        let esps: Vec<volumes::Volume> = all_vols
+            .iter()
+            .filter(|v| v.part.type_name == "EFI System" && v.fs_type.is_some_and(|f| f.starts_with("FAT")) && v.part.uuid.contains('-') && !boot_disks.contains(&v.disk_id))
+            .cloned()
+            .collect();
         let mut opts = Vec::new();
         for (d, vols) in volumes::disks() {
             if boot_disks.contains(&d.id) || d.bytes < install::MIN_BYTES {
@@ -290,6 +317,30 @@ impl Installer {
                     blocked,
                     shrink: Some(so),
                 });
+                // replace Windows: it goes, the user's files stay on its drive (GH.OS.T's now)
+                let windows = volumes::io(v).and_then(|io| crate::fs::diskfs::Driver::open(|| io.clone(), true).ok()).is_some_and(|mut dr| crate::winremove::has_windows(dr.fs()));
+                if windows {
+                    // GH.OS.T starts from this disk's EFI system partition (Windows' own)
+                    let esp = esps.iter().find(|e| e.disk_id == v.disk_id).or(esps.first());
+                    let blocked = if !v.part.uuid.contains('-') {
+                        Some("This disk uses the older MBR partition table; GH.OS.T replaces Windows only on GPT disks (or install into a folder).".to_string())
+                    } else if esp.is_none() {
+                        Some("This PC has no EFI system partition on a GPT disk for GH.OS.T to start from.".to_string())
+                    } else {
+                        v.write_refusal.clone()
+                    };
+                    opts.push(DiskOption {
+                        disk_id: d.id,
+                        target: Target::Replace,
+                        title: format!("Replace Windows on {vname} ({})", crate::fs::human_size(size)),
+                        detail: blocked.clone().unwrap_or_else(|| "Windows is deleted. You pick which of your files to keep: they move into GH.OS.T's home.".to_string()),
+                        erase: false,
+                        volume: Some(v.id.clone()),
+                        esp: esp.map(|e| e.id.clone()),
+                        blocked,
+                        shrink: None,
+                    });
+                }
             }
             opts.push(DiskOption {
                 disk_id: d.id,
@@ -305,12 +356,8 @@ impl Installer {
         }
         // Folder installations: GH.OS.T into \GHOST on a partition that stays as it is, booting
         // from the PC's EFI system partition (an internal GPT disk's, not the drive we run from).
-        let vols = volumes::volumes();
-        let esp = vols
-            .iter()
-            .filter(|v| v.part.type_name == "EFI System" && v.fs_type.is_some_and(|f| f.starts_with("FAT")) && v.part.uuid.contains('-') && !boot_disks.contains(&v.disk_id))
-            .min_by_key(|v| (v.removable, v.disk_id))
-            .cloned();
+        let vols = all_vols;
+        let esp = esps.iter().min_by_key(|v| (v.removable, v.disk_id)).cloned();
         for v in vols.iter().filter(|v| !v.part.system && !boot_disks.contains(&v.disk_id) && v.locked.is_empty() && v.encryption().is_none()) {
             let Some(fs) = v.fs_type else { continue };
             if !v.can_write && v.write_refusal.is_none() {
@@ -363,20 +410,53 @@ impl Installer {
             P_DISK if self.disk_sel.and_then(|s| self.disk_options.get(s)).is_some_and(|o| o.blocked.is_some()) => {
                 self.disk_sel.and_then(|s| self.disk_options.get(s)).and_then(|o| o.blocked.clone())
             }
+            P_KEEP if self.keep_volume.is_none() => Some("Wait until GH.OS.T has looked at what's on the drive.".into()),
             P_SUMMARY if self.disk_sel.is_some_and(|s| self.disk_options[s].erase) && !self.checks[0] => {
                 Some("Tick the box to confirm that the disk will be erased.".into())
             }
+            P_SUMMARY if self.replacing() && !self.checks[0] => Some("Tick the box to confirm that Windows will be deleted.".into()),
             _ => None,
         };
         self.error.is_none()
     }
 
+    /// The chosen option replaces Windows.
+    fn replacing(&self) -> bool {
+        self.disk_sel.and_then(|s| self.disk_options.get(s)).is_some_and(|o| matches!(o.target, Target::Replace))
+    }
+
+    /// The page before this one ("Your files" only when replacing Windows).
+    fn prev_page(&self) -> usize {
+        match self.page {
+            P_INSTALL => P_SUMMARY,
+            P_SUMMARY if !self.replacing() => P_DISK,
+            p => p.saturating_sub(1),
+        }
+    }
+
+    /// Start looking at what's on the Windows drive (once per drive).
+    fn start_keep_scan(&mut self) {
+        let Some(opt) = self.disk_sel.and_then(|s| self.disk_options.get(s)).cloned() else { return };
+        let Some(vid) = opt.volume.clone() else { return };
+        self.recovery_bytes = crate::winremove::recovery_partitions(opt.disk_id).iter().map(|r| r.2).sum();
+        if self.keep_scan.as_ref().is_some_and(|s| s.lock().volume == vid) {
+            return;
+        }
+        self.keep_items.clear();
+        self.keep_volume = None;
+        self.keep_scan = Some(win::start_scan(&vid, true));
+    }
+
     fn go(&mut self, page: usize) {
         self.page = page;
         self.focus = 0;
+        self.scroll = 0;
         self.error = None;
         if page == P_DISK {
             self.scan_disks();
+        }
+        if page == P_KEEP {
+            self.start_keep_scan();
         }
         if page == P_REGION && self.windows_found.is_none() {
             // Windows keeps local time in the hardware clock; Linux and macOS keep UTC. Start
@@ -399,6 +479,10 @@ impl Installer {
         if self.page == P_REGION && self.time_edited {
             self.apply_time();
         }
+        if self.page == P_DISK && !self.replacing() {
+            self.go(P_SUMMARY);
+            return;
+        }
         self.go(self.page + 1);
     }
 
@@ -406,7 +490,7 @@ impl Installer {
         let Some(opt) = self.disk_sel.and_then(|s| self.disk_options.get(s)).cloned() else { return };
         // Unmount anything we're about to change (a folder installation: just its partition
         // and the EFI system partition; other installations: the whole disk).
-        let folder = matches!(opt.target, Target::Folder);
+        let folder = matches!(opt.target, Target::Folder | Target::Replace);
         for v in volumes::volumes().into_iter().filter(|v| v.mount.is_some()) {
             let touched = if folder { Some(&v.id) == opt.volume.as_ref() || Some(&v.id) == opt.esp.as_ref() } else { v.disk_id == opt.disk_id };
             if touched {
@@ -440,6 +524,8 @@ impl Installer {
             esp_volume: opt.esp.clone(),
             give: self.give,
             only_ghost: self.checks[2],
+            keep: if matches!(opt.target, Target::Replace) { self.keep_items.clone() } else { Vec::new() },
+            drop_recovery: self.checks[3] && self.recovery_bytes > 0,
         };
         crate::klog!("install: starting on disk{}", opt.disk_id);
         // the steps write gigabytes' worth of disk structures: a background task, so the
@@ -496,6 +582,7 @@ impl Installer {
             }
             FieldKind::Disk(k) => {
                 if self.disk_sel != Some(k) {
+                    self.checks[0] = false;
                     if let Some(so) = self.disk_options.get(k).and_then(|o| o.shrink.as_ref()) {
                         self.give = so.default_give();
                     }
@@ -503,6 +590,12 @@ impl Installer {
                 self.disk_sel = Some(k);
             }
             FieldKind::Check(k) => self.checks[k] = !self.checks[k],
+            FieldKind::Keep(k) => {
+                if let Some(i) = self.keep_items.get_mut(k) {
+                    i.keep = !i.keep;
+                    self.checks[0] = false; // what it confirms just changed
+                }
+            }
             FieldKind::Text(_) => {}
         }
     }
@@ -732,6 +825,41 @@ impl Installer {
         self.give = g.clamp(install::MIN_BYTES, so.max_give);
     }
 
+    /// "What to keep from Windows": each of the user's folders with its size and where it goes,
+    /// ticked to keep; Windows' recovery partition; what's deleted.
+    fn draw_keep(&mut self, cv: &mut Canvas, th: &Theme, x: i32, y: &mut i32, w: i32) {
+        let name = self.disk_sel.and_then(|s| self.disk_options.get(s)).map(|o| o.title.trim_start_matches("Replace Windows on ").to_string()).unwrap_or_default();
+        if self.keep_volume.is_none() {
+            let p = self.keep_scan.as_ref().map(|s| s.lock().progress).unwrap_or((0, 0));
+            win::draw_scanning(cv, th, x, *y, w, &name, p);
+            return;
+        }
+        let h = font::draw_wrapped(cv, x, *y, "Ticked folders move into your GH.OS.T home (on the same drive, so it takes no time and no extra space). Everything else is deleted for good: the Windows folder, programs, their settings, the page file, anything not ticked.", th.dim, Style::Body, w);
+        *y += h + 14;
+        if self.keep_items.is_empty() {
+            font::draw(cv, x, *y, "No files of your own were found on this drive.", th.faint, Style::Body);
+            *y += 34;
+        }
+        let items = self.keep_items.clone();
+        for (k, it) in items.iter().enumerate() {
+            let idx = self.fields.len();
+            let row = Rect::new(x, *y, w, win::item_height(it) - 2);
+            self.fields.push((row, FieldKind::Keep(k)));
+            self.hits.add(row, T_FIELD + idx as u32);
+            win::draw_item(cv, th, row, it);
+            self.focus_ring(cv, th, row, idx);
+            *y += win::item_height(it);
+        }
+        *y += 8;
+        if self.recovery_bytes > 0 {
+            let label = format!("Also delete Windows' recovery partition ({}); {name} gets the space if it's next to it", crate::fs::human_size(self.recovery_bytes));
+            self.check_row(cv, th, x, y, &label, 3);
+        }
+        let kept: u64 = self.keep_items.iter().filter(|i| i.keep).map(|i| i.bytes).sum();
+        font::draw_fit(cv, x, *y + 4, &format!("Keeping {} of your files.", crate::fs::human_size(kept)), th.faint, Style::Body, w);
+        *y += 24;
+    }
+
     fn check_row(&mut self, cv: &mut Canvas, th: &Theme, x: i32, y: &mut i32, label: &str, which: usize) {
         let idx = self.fields.len();
         let r = Rect::new(x, *y, font::width(label, Style::Body) + 46, 32);
@@ -757,6 +885,24 @@ impl App for Installer {
     }
 
     fn tick(&mut self, sys: &mut Sys) -> bool {
+        if self.keep_volume.is_none() {
+            if let Some(scan) = &self.keep_scan {
+                let mut s = scan.lock();
+                if let Some(r) = s.result.take() {
+                    match r {
+                        Ok(items) => {
+                            self.keep_items = items;
+                            self.keep_volume = Some(s.volume.clone());
+                        }
+                        Err(e) => self.error = Some(format!("GH.OS.T couldn't look at the drive: {e}")),
+                    }
+                }
+                drop(s);
+                if self.page == P_KEEP {
+                    return true;
+                }
+            }
+        }
         let Some(job) = &self.job else { return false };
         if self.finished || self.failed.is_some() {
             return false;
@@ -797,8 +943,14 @@ impl App for Installer {
         icons::draw(cv, Icon::Ghost, Rect::new(rail.x + 28, rail.y + 28, 40, 40), th.accent);
         font::draw(cv, rail.x + 80, rail.y + 30, "GH.OS.T", th.text, Style::Title);
         font::draw(cv, rail.x + 80, rail.y + 54, "Setup", th.dim, Style::Body);
+        let replacing = self.replacing();
+        let mut row = 0;
         for (i, p) in PAGES.iter().enumerate() {
-            let y = rail.y + 110 + i as i32 * 46;
+            if i == P_KEEP && !replacing {
+                continue;
+            }
+            let y = rail.y + 110 + row * 46;
+            row += 1;
             let done = i < self.page;
             let cur = i == self.page;
             let (cx, cy) = ((rail.x + 40) as f32, (y + 14) as f32);
@@ -831,12 +983,16 @@ impl App for Installer {
             P_LOOK => "Look & feel",
             P_DRIVERS => "Drivers & security",
             P_DISK => "Where should GH.OS.T go?",
+            P_KEEP => "What to keep from Windows",
             P_SUMMARY => "Ready to install",
             _ => if self.finished { "All done" } else if self.failed.is_some() { "Installation stopped" } else { "Installing" },
         };
         font::draw_fit(cv, x, y, title, th.text, Style::Huge, r.right() - x - 24);
         y += 58;
-        let old = cv.set_clip(Rect::new(x - 8, y - 4, r.right() - x, r.bottom() - 90 - y).intersect(&cv.clip()));
+        let view = Rect::new(x - 8, y - 4, r.right() - x, r.bottom() - 90 - y);
+        let old = cv.set_clip(view.intersect(&cv.clip()));
+        let top = y;
+        y -= self.scroll;
         match self.page {
             P_WELCOME => {
                 for line in [
@@ -946,14 +1102,15 @@ impl App for Installer {
                         Target::Folder => Icon::Folder,
                         _ => Icon::Disk,
                     };
-                    icons::draw(cv, icon, Rect::new(row.x + 50, row.y + 22, 26, 26), if o.blocked.is_some() { th.faint } else if o.erase { th.warn } else { th.accent });
+                    let destructive = o.erase || matches!(o.target, Target::Replace);
+                    icons::draw(cv, icon, Rect::new(row.x + 50, row.y + 22, 26, 26), if o.blocked.is_some() { th.faint } else if destructive { th.warn } else { th.accent });
                     font::draw_fit(cv, row.x + 90, row.y + 13, &o.title, if o.blocked.is_some() { th.dim } else { th.text }, Style::Bold, row.w - 110);
                     let detail = match (&o.shrink, &o.blocked) {
                         (Some(so), None) if sel => format!("{} keeps {} ({} of files); GH.OS.T gets {}. Files on {} stay.", so.name, crate::fs::human_size(so.size - self.give.min(so.max_give)), crate::fs::human_size(so.used), crate::fs::human_size(self.give.min(so.max_give)), so.name),
                         (Some(so), None) => format!("{} keeps its files ({}); GH.OS.T can get up to {}.", so.name, crate::fs::human_size(so.used), crate::fs::human_size(so.max_give)),
                         _ => o.detail.clone(),
                     };
-                    font::draw_fit(cv, row.x + 90, row.y + 38, &detail, if o.erase || o.blocked.is_some() { th.warn } else { th.dim }, Style::Body, row.w - 110);
+                    font::draw_fit(cv, row.x + 90, row.y + 38, &detail, if destructive || o.blocked.is_some() { th.warn } else { th.dim }, Style::Body, row.w - 110);
                     y += 80;
                     if let (true, Some(so), None) = (sel, &o.shrink, &o.blocked) {
                         y = self.draw_give(cv, th, x + 40, y - 6, w - 40, so) + 8;
@@ -967,6 +1124,7 @@ impl App for Installer {
                 }
                 font::draw_wrapped(cv, x, y + 4, "'Alongside' uses unallocated space; 'into a folder' leaves the drive's partitions and files as they are.", th.faint, Style::Body, w);
             }
+            P_KEEP => self.draw_keep(cv, th, x, &mut y, w),
             P_SUMMARY => {
                 let opt = self.disk_sel.and_then(|s| self.disk_options.get(s)).cloned();
                 let enabled = self.drivers_on.iter().filter(|b| **b).count();
@@ -981,17 +1139,34 @@ impl App for Installer {
                     ("Drivers", format!("{enabled} of {} enabled", self.drivers_on.len())),
                     ("Watchdog", if settings::on("wd_enabled") { settings::value_label(settings::def("wd_sensitivity").unwrap(), settings::get("wd_sensitivity")) } else { "off".to_string() }),
                     ("Boot menu", match (self.checks[1], self.checks[2] && !self.other_os.is_empty()) {
+                        _ if self.replacing() => "Only GH.OS.T starts (Windows' entry is deleted)".to_string(),
                         (true, true) => format!("Only GH.OS.T starts ({} stays on the disk)", self.other_os.join(", ")),
                         (true, false) => "GH.OS.T starts by default".to_string(),
                         _ => "Added to the firmware boot menu".to_string(),
                     }),
                 ];
+                let mut rows = Vec::from(rows);
+                if self.replacing() {
+                    let kept: Vec<&crate::winremove::Item> = self.keep_items.iter().filter(|i| i.keep).collect();
+                    let bytes: u64 = kept.iter().map(|i| i.bytes).sum();
+                    rows.insert(1, ("Keeping", if kept.is_empty() { "nothing from Windows".to_string() } else { format!("{} in {} item(s) from Windows", crate::fs::human_size(bytes), kept.len()) }));
+                }
                 for (a, b) in rows {
                     font::draw(cv, x, y, a, th.dim, Style::Body);
                     font::draw_fit(cv, x + 180, y, &b, th.text, Style::Body, w - 180);
                     y += 30;
                 }
                 y += 16;
+                if let Some(o) = opt.as_ref().filter(|o| matches!(o.target, Target::Replace)) {
+                    let warn = Rect::new(x, y, w, 72);
+                    cv.round_rect(warn, th.radius.min(8), blend(th.surface2, th.bad, 40), 255);
+                    icons::draw(cv, Icon::Shield, Rect::new(warn.x + 14, warn.y + 23, 26, 26), th.bad);
+                    let name = o.title.trim_start_matches("Replace Windows on ").to_string();
+                    let text = format!("Windows is deleted from {name}, with every file you didn't tick{}. This can't be undone: back up anything important first.", if self.checks[3] && self.recovery_bytes > 0 { " and the recovery partition" } else { "" });
+                    font::draw_wrapped(cv, warn.x + 52, warn.y + 14, &text, th.text, Style::Body, warn.w - 72);
+                    y += 86;
+                    self.check_row(cv, th, x, &mut y, "I understand that Windows and the files I didn't keep will be deleted", 0);
+                }
                 if let Some(o) = &opt {
                     if let Some(so) = &o.shrink {
                         let note = Rect::new(x, y, w, 52);
@@ -1054,6 +1229,27 @@ impl App for Installer {
             }
         }
         cv.set_clip(old);
+        // what a page doesn't fit is scrolled to (y ends below the lists on those pages)
+        if matches!(self.page, P_DISK | P_KEEP | P_SUMMARY) {
+            let content = y + self.scroll - top + 50;
+            let max = (content - view.h).max(0);
+            if core::mem::take(&mut self.follow) {
+                if let Some((f, _)) = self.fields.get(self.focus) {
+                    if f.y < view.y {
+                        self.scroll -= view.y - f.y + 8;
+                    } else if f.bottom() > view.bottom() {
+                        self.scroll += f.bottom() - view.bottom() + 8;
+                    }
+                }
+            }
+            self.scroll = self.scroll.clamp(0, max);
+            widgets::scrollbar(cv, th, view, self.scroll, content);
+            // rows under the title or the footer can't be clicked
+            self.hits.add(Rect::new(rail.right(), r.y, r.right() - rail.right(), view.y - r.y), 0);
+            self.hits.add(Rect::new(rail.right(), view.bottom(), r.right() - rail.right(), r.bottom() - view.bottom()), 0);
+        } else {
+            self.scroll = 0;
+        }
 
         // ---- footer
         let fy = r.bottom() - 70;
@@ -1094,6 +1290,10 @@ impl App for Installer {
                 }
                 Some(T_GIVE_BAR | T_GIVE_UP | T_GIVE_DOWN) => {
                     self.bump_give(-lines.signum());
+                    true
+                }
+                _ if matches!(self.page, P_DISK | P_KEEP | P_SUMMARY) => {
+                    self.scroll -= lines * 40;
                     true
                 }
                 _ => false,
@@ -1160,7 +1360,7 @@ impl App for Installer {
                         true
                     }
                     Some(T_BACK) => {
-                        let p = if self.page == P_INSTALL { P_SUMMARY } else { self.page.saturating_sub(1) };
+                        let p = self.prev_page();
                         self.job = None;
                         self.failed = None;
                         self.go(p);
@@ -1190,6 +1390,7 @@ impl App for Installer {
     fn key(&mut self, k: KeyEvent, sys: &mut Sys) -> bool {
         let n = self.fields.len().max(1);
         let focused = self.fields.get(self.focus).map(|f| f.1);
+        self.follow = true;
         match k.key {
             Key::Tab if k.mods.shift => self.focus = (self.focus + n - 1) % n,
             Key::Tab | Key::Down => self.focus = (self.focus + 1) % n,
@@ -1198,7 +1399,7 @@ impl App for Installer {
             Key::Right => self.act(self.focus, 1),
             Key::Char(' ') if !matches!(focused, Some(FieldKind::Text(_))) => self.act(self.focus, 1),
             Key::Escape if self.page > 0 && self.page < P_INSTALL => {
-                let p = self.page - 1;
+                let p = self.prev_page();
                 self.go(p);
             }
             Key::Enter => {

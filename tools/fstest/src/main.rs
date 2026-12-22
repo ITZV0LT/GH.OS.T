@@ -6,7 +6,7 @@
 //!   fstest <image> format <exfat|ext4|hfsplus|hfsx|ntfs> [label]
 //!   fstest <image> check | repair
 //!   fstest <image> shrink-info | shrink <bytes> | grow <bytes>
-//!   fstest <image> tree-sizes <path>... | remove-trees <path>... [--keep <path>...]
+//!   fstest <image> tree-sizes <path>... | remove-trees <path>... [--keep <path>...] | label <name>
 //!   fstest <stream> unlzfse|unlzvn <out> [size]
 //!   fstest <decmpfs header> decmpfs <resource fork|-> <out> [offset length]
 //!
@@ -1269,7 +1269,7 @@ fn main() {
             }
         }
         "remove-trees" => {
-            // fstest <image> remove-trees <path>... [--keep <path>...]
+            // fstest <image> remove-trees <path>... [--keep <path>...] | label <name>
             let mut fs = ntfs::Ntfs::open(img(image), now).unwrap_or_else(|e| die(&e));
             if !fs.set_read_only(false) {
                 die(fs.write_refusal().unwrap_or("read-only"));
@@ -1286,6 +1286,14 @@ fn main() {
                 })
                 .unwrap_or_else(|e| die(&e));
             println!("removed {files} files, freed {bytes} bytes in {} ms", started.elapsed().as_millis());
+        }
+        "label" => {
+            // fstest <image> label <name>
+            let mut fs = ntfs::Ntfs::open(img(image), now).unwrap_or_else(|e| die(&e));
+            if !fs.set_read_only(false) {
+                die(fs.write_refusal().unwrap_or("read-only"));
+            }
+            fs.set_label(arg(3)).unwrap_or_else(|e| die(&e));
         }
         "grow" => {
             // fstest <image> grow <bytes>: the image file must already be that big

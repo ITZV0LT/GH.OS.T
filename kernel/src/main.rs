@@ -52,6 +52,7 @@ mod watchdog;
 mod web;
 mod tor;
 mod wifi;
+mod winremove;
 
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
@@ -304,7 +305,10 @@ fn main() -> Status {
         desktop.sys.notify("ACPI was skipped", &note, apps::Level::Warning);
     }
     if persistent && settings::on("notif_storage") {
-        desktop.sys.notify("Saving to your USB stick", "Your home folder and settings are stored in \\GHOST on the boot drive.", apps::Level::Success);
+        // (an installed GH.OS.T saves to the PC's own drive; that needs no announcement)
+        if storage::volumes::install_value("data").is_none() {
+            desktop.sys.notify("Saving to your USB stick", "Your home folder and settings are stored in \\GHOST on the boot drive.", apps::Level::Success);
+        }
     }
     if mode == bootmedia::Mode::Live {
         desktop.sys.notify("Live session", "Nothing is saved. Open 'Install GH.OS.T' on the desktop to install.", apps::Level::Info);

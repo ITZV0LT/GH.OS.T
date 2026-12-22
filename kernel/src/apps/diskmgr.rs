@@ -375,6 +375,10 @@ impl App for DiskManager {
                                             items.push(MenuItem::new("Check for problems", Action::CheckVolume { id: id.clone(), fix: false }));
                                             items.push(MenuItem::sep());
                                         }
+                                        if v.fs_type == Some("NTFS") && volumes::with_fs(&id, false, |fs| Ok(crate::winremove::has_windows(fs))).unwrap_or(false) {
+                                            items.push(MenuItem::new("Remove Windows...", Action::Open(AppId::RemoveWindows, Some(id.clone()))));
+                                            items.push(MenuItem::sep());
+                                        }
                                         items.extend(fs_menu("Format as", Op::Format { id: id.clone() }, why));
                                         if why.is_none() && v.part.type_name != "Whole disk" {
                                             items.push(MenuItem::sep());

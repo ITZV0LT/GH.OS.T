@@ -221,6 +221,8 @@ run_remove() {
   if ! ntfsfix -n "$IMG" > "$WORK/$name.fix" 2>&1 || grep -qi "bad\|error\|corrupt" "$WORK/$name.fix"; then
     echo "  FAIL: ntfsfix -n"; sed 's/^/    /' "$WORK/$name.fix" | tail -6; bad=1
   fi
+  "$FSTEST" "$IMG" label "GHOSTDATA" || bad=1
+  [ "$(ntfslabel "$IMG" 2> /dev/null)" = GHOSTDATA ] || { echo "  FAIL: Linux reads another name: $(ntfslabel "$IMG")"; bad=1; }
   check_vol "$WORK/$name.check" "" || bad=1
   if mnt -o ro,streams_interface=xattr; then
     manifest "$MNT" "${KEEP[@]}" > "$WORK/$name.after"

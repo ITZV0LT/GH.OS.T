@@ -3580,7 +3580,8 @@ impl<D: ByteIo> Ntfs<D> {
                                 }
                             }
                         }
-                        AT_DATA if a.name().is_empty() && a.start_vcn() == 0 => {
+                        // (start_vcn means nothing for data kept in the record itself)
+                        AT_DATA if a.name().is_empty() && (!a.nonres() || a.start_vcn() == 0) => {
                             sv.size[owner] = if a.nonres() { a.data_size() } else { a.value().len() as u64 };
                         }
                         AT_STANDARD_INFORMATION if !a.nonres() && a.value().len() >= 0x24 => {
@@ -4034,6 +4035,33 @@ impl<D: ByteIo> Ntfs<D> {
             self.raw_write_block(&runs, ib, unit, *vcn, entries, *end)?;
         }
         self.write_record(rec)
+    }
+
+    /// Name the volume (up to 32 characters).
+    pub fn set_label(&mut self, label: &str) -> Result<(), String> {
+        let units: Vec<u16> = label.encode_utf16().collect();
+        if units.len() > 32 {
+            return Err("a drive's name can have 32 characters at most".into());
+        }
+        self.begin()?;
+        let r = (|| {
+            let mut vol = self.record(3)?;
+            let value: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            match vol.find(AT_VOLUME_NAME, &[]) {
+                Some(i) => vol.attrs[i] = vol.attrs[i].with_value(&value),
+                None => {
+                    let id = vol.next_id();
+                    vol.insert(Attr::resident(AT_VOLUME_NAME, &[], &value, id, false));
+                }
+            }
+            if !self.fits(&vol) {
+                return Err("no room for the name".into());
+            }
+            self.write_record(&vol)
+        })();
+        self.finish(r)?;
+        self.label = label.to_string();
+        Ok(())
     }
 
     /// Grow the volume to `new_size` bytes (its partition must already be that big): $Bitmap

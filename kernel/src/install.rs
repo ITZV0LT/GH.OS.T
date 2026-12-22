@@ -90,9 +90,9 @@ fn write(disk: &Disk, off: u64, data: &[u8]) -> Result<(), String> {
 // ------------------------------------------------------------------ GPT
 
 pub(crate) struct Geometry {
-    ss: u64,
-    sectors: u64,
-    align: u64,
+    pub(crate) ss: u64,
+    pub(crate) sectors: u64,
+    pub(crate) align: u64,
 }
 
 pub(crate) fn geometry(disk: &Disk) -> Geometry {
@@ -160,7 +160,7 @@ pub(crate) fn set_entry(entries: &mut [u8], slot: usize, type_guid: &str, uuid: 
 }
 
 /// The existing GPT (entries + usable range), if the disk has one.
-fn read_gpt(disk: &Disk, g: &Geometry) -> Option<(Vec<u8>, u64, u64, [u8; 16])> {
+pub(crate) fn read_gpt(disk: &Disk, g: &Geometry) -> Option<(Vec<u8>, u64, u64, [u8; 16])> {
     let h = read(disk, g.ss, g.ss as usize).ok()?;
     if &h[..8] != b"EFI PART" || le32(&h, 80) != 128 || le32(&h, 84) != 128 {
         return None;
@@ -310,6 +310,10 @@ pub enum Target {
     /// Shrink a partition (Plan::volume) by Plan::give bytes and install alongside in the
     /// space that frees.
     Shrink,
+    /// Into \GHOST on the Windows partition (Plan::volume), which becomes GH.OS.T's data
+    /// drive: the files the user keeps (Plan::keep) move into the home, the rest of Windows
+    /// goes, and so do its start files, boot menu entries and recovery partition.
+    Replace,
 }
 
 #[derive(Clone)]
@@ -332,6 +336,10 @@ pub struct Plan {
     pub give: u64,
     /// Take other systems' loaders out of the boot order (with make_default).
     pub only_ghost: bool,
+    /// Replace: what's on the Windows drive, and which of it is kept.
+    pub keep: Vec<crate::winremove::Item>,
+    /// Replace: delete Windows' recovery partition (the Windows partition grows into it).
+    pub drop_recovery: bool,
 }
 
 impl Plan {
@@ -352,6 +360,8 @@ pub struct Job {
     freed_at: Option<u64>,
     esp: Option<(u64, u64, [u8; 16], u32)>,
     data: Option<(u64, u64, [u8; 16])>,
+    /// Replace: kept paths that couldn't be moved into the home (they stay where they are).
+    stuck: Vec<String>,
     pub log: Vec<String>,
 }
 
@@ -378,6 +388,20 @@ pub const STEPS_FOLDER: &[&str] = &[
 ];
 const FOLDER_BOOT_MENU_STEP: usize = 3;
 
+/// The steps of an installation that replaces Windows.
+pub const STEPS_REPLACE: &[&str] = &[
+    "Checking the drives",
+    "Copying GH.OS.T to the EFI system partition",
+    "Moving the files you keep",
+    "Writing your settings and account",
+    "Deleting Windows",
+    "Removing Windows' start files",
+    "Deleting the recovery partition",
+    "Adding GH.OS.T to the boot menu",
+    "Finishing",
+];
+const REPLACE_BOOT_MENU_STEP: usize = 7;
+
 /// The steps of an installation next to a partition it shrinks first: three of its own, then
 /// those of STEPS from "Creating partitions" on.
 pub const STEPS_SHRINK: &[&str] = &[
@@ -400,6 +424,7 @@ pub fn steps(t: &Target) -> &'static [&'static str] {
     match t {
         Target::Folder => STEPS_FOLDER,
         Target::Shrink => STEPS_SHRINK,
+        Target::Replace => STEPS_REPLACE,
         _ => STEPS,
     }
 }
@@ -408,6 +433,7 @@ pub fn steps(t: &Target) -> &'static [&'static str] {
 pub fn boot_menu_step(t: &Target) -> usize {
     match t {
         Target::Folder => FOLDER_BOOT_MENU_STEP,
+        Target::Replace => REPLACE_BOOT_MENU_STEP,
         Target::Shrink => BOOT_MENU_STEP + SHRINK_EXTRA,
         _ => BOOT_MENU_STEP,
     }
@@ -436,7 +462,7 @@ fn mkdirs(fs: &mut FatFs<PartIo>, path: &str) -> Result<(), String> {
 
 impl Job {
     pub fn new(plan: Plan) -> Self {
-        Job { plan, step: 0, freed_at: None, esp: None, data: None, log: Vec::new() }
+        Job { plan, step: 0, freed_at: None, esp: None, data: None, stuck: Vec::new(), log: Vec::new() }
     }
 
     pub fn step(&self) -> usize {
@@ -452,6 +478,9 @@ impl Job {
     pub fn run_step(&mut self, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
         if let Target::Folder = self.plan.target {
             return self.run_folder_step();
+        }
+        if let Target::Replace = self.plan.target {
+            return self.run_replace_step(progress);
         }
         let shrink = matches!(self.plan.target, Target::Shrink);
         if shrink && self.step <= SHRINK_EXTRA {
@@ -701,6 +730,134 @@ impl Job {
         Ok(())
     }
 
+    /// One step of an installation that replaces Windows (see Target::Replace).
+    fn run_replace_step(&mut self, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+        use crate::storage::volumes::{self, Volume};
+        use crate::winremove;
+        let started = crate::time::uptime_ms();
+        let find = |id: &Option<String>, what: &str| -> Result<Volume, String> {
+            let id = id.as_ref().ok_or_else(|| format!("no {what} chosen"))?;
+            volumes::volumes().into_iter().find(|v| &v.id == id).ok_or_else(|| format!("the {what} disappeared"))
+        };
+        let io = |v: &Volume| -> Result<PartIo, String> {
+            let disk = storage::disk(v.disk_id).ok_or("a disk disappeared")?;
+            let ss = v.part.sector_size as u64;
+            Ok(PartIo { disk, start: v.part.start_lba * ss, len: v.part.sectors * ss })
+        };
+        let target = find(&self.plan.volume, "Windows partition")?;
+        let esp = find(&self.plan.esp_volume, "EFI system partition")?;
+        let open_target = |tio: PartIo| -> Result<Driver, String> {
+            let mut d = Driver::open(|| tio.clone(), false)?;
+            d.set_read_only(false);
+            if let Some(why) = d.write_refusal() {
+                return Err(format!("GH.OS.T can't write to {}: {why}", target.display_name()));
+            }
+            Ok(d)
+        };
+        // records looked at -> a percentage, and the desktop keeps going while it reads
+        let mut pct = |d: u64, t: u64| {
+            progress(d * 100 / t.max(1), 100);
+            crate::task::maybe_yield();
+        };
+        let r = match self.step {
+            0 => (|| {
+                if crate::bootmedia::payload().is_none() {
+                    return Err("the GH.OS.T system image is not available in memory".to_string());
+                }
+                let mut d = open_target(io(&target)?)?;
+                if !winremove::has_windows(d.fs()) {
+                    return Err(format!("Windows isn't on {} any more", target.display_name()));
+                }
+                FatFs::open(io(&esp)?, false, clock).map_err(|e| format!("the EFI system partition can't be opened: {e}"))?;
+                if !esp.part.uuid.contains('-') {
+                    return Err("the EFI system partition isn't on a GPT disk, so GH.OS.T can't add itself to the boot menu".into());
+                }
+                self.esp = Some((esp.part.start_lba, esp.part.start_lba + esp.part.sectors - 1, guid_bytes(&esp.part.uuid), esp.part.index as u32));
+                let kept: u64 = self.plan.keep.iter().filter(|i| i.keep).map(|i| i.bytes).sum();
+                crate::klog!("install: replacing Windows on {}; keeping {} in {} items", target.display_name(), crate::fs::human_size(kept), self.plan.keep.iter().filter(|i| i.keep).count());
+                Ok(())
+            })(),
+            1 => (|| {
+                let mut fs = FatFs::open(io(&esp)?, false, clock)?;
+                let bin = crate::bootmedia::payload().ok_or("system image missing")?;
+                mkdirs(&mut fs, "/EFI/GHOST")?;
+                fs.write("/EFI/GHOST/ghost.efi", bin).map_err(|e| format!("couldn't copy GH.OS.T onto the EFI system partition ({e}); it needs {} MB free", bin.len() / 1_000_000 + 1))?;
+                mkdirs(&mut fs, "/GHOST")?;
+                fs.write("/GHOST/boot.id", format!("{:016x}", rng()).as_bytes())?;
+                let cfg = format!("# GH.OS.T installation (replaced Windows)\nversion={}\ndata={}\nuser={}\nboot={}\n", env!("CARGO_PKG_VERSION"), target.part.uuid, self.plan.user, self.plan.boot_policy().name());
+                fs.write("/GHOST/install.cfg", cfg.as_bytes())?;
+                Ok(())
+            })(),
+            2 => (|| {
+                let mut d = open_target(io(&target)?)?;
+                self.stuck = winremove::move_kept(d.fs(), &self.plan.keep);
+                for s in &self.stuck {
+                    crate::klog!("install: couldn't move {s}; it stays where it is");
+                }
+                if !self.stuck.is_empty() {
+                    self.log.push(format!("{} kept item(s) couldn't be moved into your home and stay where they were on the drive.", self.stuck.len()));
+                }
+                storage::disk(target.disk_id).ok_or("the disk disappeared")?.lock().flush()
+            })(),
+            3 => (|| {
+                let mut d = open_target(io(&target)?)?;
+                self.write_home(d.fs())
+            })(),
+            4 => (|| {
+                let mut d = open_target(io(&target)?)?;
+                let keep = winremove::keep_paths(&self.plan.keep, &self.stuck);
+                let tops = winremove::what_goes(d.fs(), &keep)?;
+                crate::klog!("install: deleting {} items at the top: {}", tops.len(), tops.join(", "));
+                let (files, bytes) = d.fs().remove_trees(&tops, &keep, &mut pct).ok_or("this drive's filesystem can't do that")??;
+                crate::klog!("install: deleted {files} files of Windows, {} freed", crate::fs::human_size(bytes));
+                // the drive is GH.OS.T's now, and named like its data drives
+                if let Some(Err(e)) = d.fs().set_label("GHOSTDATA") {
+                    crate::klog!("install: the drive keeps its old name: {e}");
+                }
+                storage::disk(target.disk_id).ok_or("the disk disappeared")?.lock().flush()
+            })(),
+            5 => (|| {
+                if let Some(o) = winremove::other_windows(&target.id) {
+                    self.log.push(format!("{o} has (or may have) Windows too, so Windows' start files and recovery partition were left alone."));
+                    return Ok(());
+                }
+                for l in winremove::remove_start_files(esp.disk_id, &mut self.log) {
+                    crate::klog!("install: {l}");
+                }
+                Ok(())
+            })(),
+            6 => (|| {
+                if !self.plan.drop_recovery || winremove::other_windows(&target.id).is_some() {
+                    return Ok(());
+                }
+                let (log, grown) = winremove::drop_recovery(target.disk_id, &target.part.uuid, true)?;
+                for l in &log {
+                    crate::klog!("install: {l}");
+                }
+                grown.map_or(Ok(()), |size| winremove::grow_volume(&target, size))
+            })(),
+            REPLACE_BOOT_MENU_STEP => {
+                let (first, last, uuid, slot) = self.esp.ok_or("no system partition")?;
+                match add_boot_entry(slot, first, last - first + 1, &uuid, self.plan.boot_policy()) {
+                    Ok(changes) => changes.iter().for_each(|c| crate::klog!("install: boot menu: {c}")),
+                    Err(e) => self.log.push(format!("Boot menu entry not created: {e}")),
+                }
+                Ok(())
+            }
+            _ => (|| {
+                for v in [&target, &esp] {
+                    storage::disk(v.disk_id).ok_or("a disk disappeared")?.lock().flush()?;
+                }
+                storage::volumes::mark_dirty();
+                Ok(())
+            })(),
+        };
+        crate::klog!("install: step {} ({}) -> {} in {} ms", self.step, STEPS_REPLACE[self.step.min(STEPS_REPLACE.len() - 1)], if r.is_ok() { "ok" } else { "FAILED" }, crate::time::uptime_ms() - started);
+        r?;
+        self.step += 1;
+        Ok(())
+    }
+
     /// \GHOST\config (settings, drivers, account, Wi-Fi) and \GHOST\home on a filesystem.
     fn write_home(&self, fs: &mut dyn Fs) -> Result<(), String> {
         for d in ["/GHOST/config", "/GHOST/home/Desktop", "/GHOST/home/Documents", "/GHOST/home/Downloads", "/GHOST/home/Pictures", "/GHOST/home/Music"] {
@@ -752,7 +909,7 @@ impl Job {
                 self.esp = Some((esp.0, esp.1, esp_uuid, 1));
                 self.data = Some((data_first, data_last, data_uuid));
             }
-            Target::Folder => return Err("a folder installation doesn't make partitions".into()),
+            Target::Folder | Target::Replace => return Err("this installation doesn't make partitions".into()),
             Target::FreeSpace | Target::Shrink => {
                 let region = match self.freed_at {
                     Some(at) => free_regions(self.plan.disk_id).into_iter().find(|&(s, e, _)| s <= at.next_multiple_of(g.align) && at <= e),
