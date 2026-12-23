@@ -21,3 +21,5 @@ mt7601u.bin                         4511b1d840e22aea2bf5fdca419c91c0d94cbfb291b9
 LICENCE.ralink-a-mediatek-company-firmware -                                                          LICENSES/LICENCE.ralink-a-mediatek-company-firmware
 rt2870.bin                          251b8918391eac6415d60dca239e415aad0177e885376f2a17782e64fcbbe317  rt2870.bin
 LICENCE.ralink-firmware.txt         -                                                                 LICENSES/LICENCE.ralink-firmware.txt
+htc_9271-1.4.0.fw                   78f7d592a95b419a02fde7440f30c606fc31a871cf0ce150ced40d4857173eb0  ath9k_htc/htc_9271-1.4.0.fw
+LICENCE.open-ath9k-htc-firmware     -                                                                 LICENSES/LICENCE.open-ath9k-htc-firmware

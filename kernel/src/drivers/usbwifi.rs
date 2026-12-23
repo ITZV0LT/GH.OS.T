@@ -53,7 +53,7 @@ impl Chip {
     pub fn supported(self) -> bool {
         matches!(
             self,
-            Chip::Rtl8188eu | Chip::Rtl8821cu | Chip::Rtl8822bu | Chip::Rtl8821au | Chip::Rtl8812au | Chip::Rtl8192eu | Chip::Rtl8192cu | Chip::Mt7601u | Chip::Rt2800
+            Chip::Rtl8188eu | Chip::Rtl8821cu | Chip::Rtl8822bu | Chip::Rtl8821au | Chip::Rtl8812au | Chip::Rtl8192eu | Chip::Rtl8192cu | Chip::Mt7601u | Chip::Rt2800 | Chip::Ar9271
         )
     }
 }
@@ -511,6 +511,20 @@ const KNOWN: &[(u16, u16, &str, Chip)] = &[
     (0x0586, 0x3416, "ZyXEL (RT2870)", Chip::Rt2800),
     (0x0586, 0x341A, "ZyXEL (RT2870)", Chip::Rt2800),
     (0x0586, 0x343E, "ZyXEL (RT3070)", Chip::Rt2800),
+    // AR9271 (OpenBSD athn)
+    (0x0CF3, 0x9271, "TP-Link TL-WN722N v1 / TL-WN721N / ALFA AWUS036NHA", Chip::Ar9271),
+    (0x0CF3, 0x1006, "Atheros AR9271", Chip::Ar9271),
+    (0x0CF3, 0xB003, "Ubiquiti WiFiStation", Chip::Ar9271),
+    (0x13D3, 0x3327, "AzureWave (AR9271)", Chip::Ar9271),
+    (0x13D3, 0x3328, "AzureWave (AR9271)", Chip::Ar9271),
+    (0x13D3, 0x3346, "AzureWave (AR9271)", Chip::Ar9271),
+    (0x13D3, 0x3348, "AzureWave (AR9271)", Chip::Ar9271),
+    (0x13D3, 0x3349, "AzureWave (AR9271)", Chip::Ar9271),
+    (0x13D3, 0x3350, "AzureWave (AR9271)", Chip::Ar9271),
+    (0x07D1, 0x3A10, "D-Link DWA-126", Chip::Ar9271),
+    (0x04CA, 0x4605, "Lite-On (AR9271)", Chip::Ar9271),
+    (0x0846, 0x9030, "Netgear WNA1100", Chip::Ar9271),
+    (0x040D, 0x3801, "VIA (AR9271)", Chip::Ar9271),
     // MediaTek (not supported yet)
     (0x2357, 0x0105, "TP-Link Archer T1U", Chip::Mt7610u),
     (0x0E8D, 0x7610, "MediaTek MT7610U", Chip::Mt7610u),
@@ -518,9 +532,6 @@ const KNOWN: &[(u16, u16, &str, Chip)] = &[
     (0x0E8D, 0x7612, "MediaTek MT7612U", Chip::Mt7612u),
     (0x0E8D, 0x7632, "MediaTek MT7612U", Chip::Mt7612u),
     (0x0E8D, 0x7961, "MediaTek MT7921AU", Chip::Mt7921au),
-    // Atheros (not supported yet)
-    (0x0CF3, 0x9271, "TP-Link TL-WN722N v1 / TL-WN721N", Chip::Ar9271),
-    (0x0CF3, 0x1006, "Atheros AR9271", Chip::Ar9271),
 ];
 
 /// The name and chip of a known dongle.
@@ -556,6 +567,7 @@ impl Dongle {
             Chip::Rtl8192eu | Chip::Rtl8192cu => super::rtl8192::USB_ID,
             Chip::Mt7601u => super::mt7601u::USB_ID,
             Chip::Rt2800 => super::rt2800::USB_ID,
+            Chip::Ar9271 => super::ar9271::USB_ID,
             _ => super::rtw88::USB_ID,
         }
     }
@@ -583,6 +595,7 @@ pub fn start(link: UsbLink) {
         Chip::Rtl8192eu | Chip::Rtl8192cu => super::rtl8192::start_usb(link, name, chip == Chip::Rtl8192eu),
         Chip::Mt7601u => super::mt7601u::start_usb(link, name),
         Chip::Rt2800 => super::rt2800::start_usb(link, name),
+        Chip::Ar9271 => super::ar9271::start_usb(link, name),
         _ => Err(format!("{} isn't supported yet", chip.label())),
     };
     if let Err(e) = r {

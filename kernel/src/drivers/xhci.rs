@@ -1831,6 +1831,16 @@ impl UsbLink {
         self.ins.len()
     }
 
+    /// Where the OUT endpoint with this number is in the list `send` uses.
+    pub fn out_at(&self, number: u8) -> Option<usize> {
+        self.outs.iter().position(|p| p.addr & 0xF == number)
+    }
+
+    /// Where the IN endpoint with this number is in the list `recv_on` uses, if it can receive.
+    pub fn in_at(&self, number: u8) -> Option<usize> {
+        self.ins.iter().take(LINK_INS).position(|p| p.addr & 0xF == number)
+    }
+
     /// The bus speed it runs at, for the log.
     pub fn speed_name(&self) -> &'static str {
         match self.speed {
