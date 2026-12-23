@@ -377,10 +377,8 @@ impl Card {
         self.bandwidth_20();
         self.bbp_table(&[(69, 0x12), (91, 0x07), (195, 0x23), (196, 0x17), (195, 0x24), (196, 0x06), (195, 0x81), (196, 0x12), (195, 0x83), (196, 0x17)]);
         self.rf_write(5, 8, 0);
-        for value in [0x1_0001, 0x1_0000] {
-            if let Err(e) = self.calibrate(CAL_BANDWIDTH, value) {
-                crate::klog!("{USB_ID}: calibrating for 20 MHz: {e}");
-            }
+        if let Err(e) = self.calibrate(CAL_BANDWIDTH, 0x1_0001) {
+            crate::klog!("{USB_ID}: calibrating for 20 MHz: {e}");
         }
         // initial gain
         self.bbp_table(&[(66, 0x14), (195, 0x87), (196, 0x18)]);
