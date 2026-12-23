@@ -26,7 +26,7 @@ foreach ($name in 'easylist', 'easyprivacy') {
     $fresh = (Test-Path $out) -and ((Get-Date) - (Get-Item $out).LastWriteTime).TotalDays -lt 4
     if ($fresh -and -not $Force) { continue }
     $tmp = Join-Path $dest "$name.txt.part"
-    & curl.exe -sSfL -A 'ghost-build/1.0 curl' -o $tmp "https://easylist.to/easylist/$name.txt"
+    & curl.exe -sSfL -o $tmp "https://easylist.to/easylist/$name.txt"
     if ($LASTEXITCODE -eq 0 -and (Get-Item $tmp).Length -gt 100000 -and (Get-Content $tmp -TotalCount 1) -match '^\[Adblock') {
         Deflate ([IO.File]::ReadAllBytes($tmp)) $out
         Remove-Item $tmp

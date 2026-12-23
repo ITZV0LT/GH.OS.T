@@ -174,7 +174,7 @@ struct Fetch {
 impl Fetch {
     fn new(c: &mut Client, circ: u16, host: &str, port: u16, path: &str, roots: &rustls::RootCertStore) -> Fetch {
         let id = c.begin(circ, host, port).expect("begin");
-        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: ghost-tor-test\r\nConnection: close\r\n\r\n");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8.0\r\nConnection: close\r\n\r\n");
         if port != 443 {
             return Fetch { id, tls: None, out: req.into_bytes(), got: Vec::new(), done: None };
         }

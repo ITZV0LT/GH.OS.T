@@ -15,8 +15,9 @@ foreach ($line in Get-Content (Join-Path $PSScriptRoot 'firmware.txt')) {
     $out = Join-Path $dest $name
     if ((Test-Path $out) -and ($sha -eq '-' -or (Hash $out) -eq $sha)) { continue }
     Write-Host "firmware: downloading $name"
-    # curl.exe (built into Windows 10+): git.kernel.org shows browser-like clients a bot check page
-    & curl.exe -sSfL -A 'ghost-build/1.0 curl' -o "$out.part" "$base/$src"
+    # curl.exe (built into Windows 10+), with its own user agent: git.kernel.org shows browser-like
+    # clients a bot check page
+    & curl.exe -sSfL -o "$out.part" "$base/$src"
     if ($LASTEXITCODE -ne 0) { throw "firmware: download of $name failed" }
     if ($sha -ne '-' -and (Hash "$out.part") -ne $sha) {
         Remove-Item "$out.part"
