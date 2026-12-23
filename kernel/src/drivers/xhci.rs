@@ -1,9 +1,9 @@
 //! USB through xHCI host controllers: flash drives, card readers and external disks (USB mass
 //! storage, bulk-only transport with SCSI commands), keyboards and mice (HID), which stop
 //! getting the firmware's help once GH.OS.T owns the controller, and wired networking over USB:
-//! phone tethering and USB Ethernet adapters (CDC-ECM, CDC-NCM and Microsoft RNDIS). Realtek
-//! RTL8188EU Wi-Fi dongles are found here and handed to their chip driver (drivers/rtl8188e.rs)
-//! through a `UsbLink`.
+//! phone tethering and USB Ethernet adapters (CDC-ECM, CDC-NCM and Microsoft RNDIS). Wi-Fi
+//! dongles are found here too, and handed to their chip's driver (drivers/usbwifi.rs knows
+//! which) through a `UsbLink`.
 //!
 //! Written from the xHCI 1.2, USB 2.0/3.2, USB Mass Storage Bulk-Only 1.0, HID 1.11, USB CDC
 //! ECM 1.2 / NCM 1.0 and Microsoft RNDIS 1.0 specifications. Everything is polled: one command ring, one event ring and one transfer ring
@@ -1810,6 +1810,15 @@ impl UsbLink {
 
     pub fn out_endpoints(&self) -> usize {
         self.bulk_out.len()
+    }
+
+    /// The bus speed it runs at, for the log.
+    pub fn speed_name(&self) -> &'static str {
+        match self.speed {
+            4.. => "USB 3",
+            3 => "USB 2",
+            _ => "USB 1",
+        }
     }
 
     /// A vendor control request that reads `len` bytes.

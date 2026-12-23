@@ -23,9 +23,15 @@
 //!
 //! Everything is polled; interrupts stay masked. Each step logs to the boot log, so a test on
 //! real hardware shows how far bring-up got. The USB dongles are untested on real hardware.
+//!
+//! The older RTL8821AU and RTL8812AU dongles work differently enough to have their own driver,
+//! in xxa.rs.
 
+mod tables8812a;
+mod tables8821a;
 mod tables8821c;
 mod tables8822b;
+pub mod xxa;
 
 use super::pci::Device;
 use super::xhci::UsbLink;
@@ -1886,7 +1892,7 @@ impl Card {
         let rate = if fixed { if g2 { DESC_RATE1M } else { DESC_RATE6M } } else { DESC_RATE24M };
         let mut desc = [0u32; 10];
         desc[0] = (f.len() as u32 & 0xFFFF) | ((TX_PKT_DESC as u32) << 16) | ((bmc as u32) << 24) | (1 << 26) | (1 << 31);
-        desc[1] = (QSEL_MGMT << 8) | ((if g2 { 8 } else { 7 }) << 16);
+        desc[1] = (QSEL_MGMT << 8) | (retry_rates(fixed, g2) << 16);
         desc[3] = (1 << 8) | if fixed { 1 << 10 } else { 0 };
         desc[4] = rate;
         desc[8] = 1 << 15;
@@ -1895,6 +1901,15 @@ impl Card {
             self.tx_fail += 1;
         }
         ok
+    }
+}
+
+/// The set of rates the chip may step down to on retries (rtw88's rate ids): 802.11b, g or both.
+fn retry_rates(fixed: bool, g2: bool) -> u32 {
+    match (g2, fixed) {
+        (true, true) => 8,
+        (true, false) => 6,
+        (false, _) => 7,
     }
 }
 
@@ -2374,17 +2389,13 @@ impl Driver for Rtw88 {
 /// the USB controller's lock and takes several seconds: every register access is a USB request.
 pub fn start_usb(link: UsbLink, name: &str, b8822: bool) -> Result<(), String> {
     let chip: &'static ChipInfo = if b8822 { &C8822B } else { &C8821C };
-    let speed = match link.speed {
-        4.. => "USB 3",
-        3 => "USB 2",
-        _ => "USB 1",
-    };
     crate::klog!(
-        "{USB_ID}: {name} ({:04x}:{:04x}, {}), {} bulk OUT endpoint(s), {speed}, firmware {} bytes",
+        "{USB_ID}: {name} ({:04x}:{:04x}, {}), {} bulk OUT endpoint(s), {}, firmware {} bytes",
         link.vid,
         link.pid,
         chip.name,
         link.out_endpoints(),
+        link.speed_name(),
         chip.fw.len()
     );
     let t = crate::time::uptime_ms();

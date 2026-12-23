@@ -21,6 +21,7 @@ pub mod ps2;
 pub mod rtc;
 pub mod rtl8168;
 pub mod rtl8188e;
+pub mod rtlusb;
 pub mod rtsx;
 pub mod rtw88;
 pub mod sd;

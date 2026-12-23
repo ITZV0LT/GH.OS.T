@@ -11,3 +11,5 @@ rtl8188efw.bin                      ca778610db58042c395141918b319c76df10a83dbd0a
 rtl8188eufw.bin                     2ff74315287529dec2e50eb57d6e0c97d2116f28ae166773ccdf93b6360000c4  rtlwifi/rtl8188eufw.bin
 LICENCE.rtlwifi_firmware.txt        -                                                                 LICENSES/LICENCE.rtlwifi_firmware.txt
 rtw8822b_fw.bin                     a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418  rtw88/rtw8822b_fw.bin
+rtw8821a_fw.bin                     4693ece655044d96f81bd3f3e8db14dc352b493219c4fd0a75788a6fbd9eac3c  rtw88/rtw8821a_fw.bin
+rtw8812a_fw.bin                     abdcca4e8bf76ebfba23d433de310ffefebd0ff9d01990639d4cd9602b32b71a  rtw88/rtw8812a_fw.bin

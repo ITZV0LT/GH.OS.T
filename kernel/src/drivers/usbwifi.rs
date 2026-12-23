@@ -3,8 +3,8 @@
 //!
 //! Dongles are recognized by their USB IDs: they all use vendor protocols, so nothing in their
 //! descriptors says what they are. Chips GH.OS.T has no driver for yet are still listed, so the
-//! boot log can say what was plugged in ("TP-Link Archer T2U Nano: RTL8821AU, not supported
-//! yet") instead of an anonymous ID.
+//! boot log can say what was plugged in ("TP-Link TL-WN823N: RTL8192EU, not supported yet")
+//! instead of an anonymous ID.
 
 use super::xhci::UsbLink;
 use alloc::format;
@@ -49,7 +49,7 @@ impl Chip {
 
     /// Whether a GH.OS.T driver runs this chip.
     pub fn supported(self) -> bool {
-        matches!(self, Chip::Rtl8188eu | Chip::Rtl8821cu | Chip::Rtl8822bu)
+        matches!(self, Chip::Rtl8188eu | Chip::Rtl8821cu | Chip::Rtl8822bu | Chip::Rtl8821au | Chip::Rtl8812au)
     }
 }
 
@@ -108,12 +108,14 @@ const KNOWN: &[(u16, u16, &str, Chip)] = &[
     (0x2C4E, 0x010A, "Mercusys MA30N", Chip::Rtl8822bu),
     (0x0411, 0x03D1, "Buffalo WI-U2-866DM", Chip::Rtl8822bu),
     (0x0411, 0x03D0, "Buffalo WI-U3-866DHP", Chip::Rtl8822bu),
-    // RTL8811AU / RTL8821AU (not supported yet)
+    // RTL8811AU / RTL8821AU (Linux rtw88)
     (0x2357, 0x011E, "TP-Link Archer T2U Nano", Chip::Rtl8821au),
     (0x2357, 0x011F, "TP-Link Archer T2U", Chip::Rtl8821au),
     (0x2357, 0x0120, "TP-Link Archer T2U Plus", Chip::Rtl8821au),
     (0x0BDA, 0x0811, "Realtek RTL8811AU", Chip::Rtl8821au),
+    (0x0BDA, 0x0820, "Realtek RTL8821AU", Chip::Rtl8821au),
     (0x0BDA, 0x0821, "Realtek RTL8821AU", Chip::Rtl8821au),
+    (0x0BDA, 0x0823, "Realtek RTL8821AU", Chip::Rtl8821au),
     (0x0BDA, 0x8822, "Realtek RTL8821AU", Chip::Rtl8821au),
     (0x0BDA, 0xA811, "Realtek RTL8811AU", Chip::Rtl8821au),
     (0x0846, 0x9052, "Netgear A6100", Chip::Rtl8821au),
@@ -121,7 +123,19 @@ const KNOWN: &[(u16, u16, &str, Chip)] = &[
     (0x2001, 0x3318, "D-Link (RTL8821AU)", Chip::Rtl8821au),
     (0x7392, 0xA811, "Edimax (RTL8811AU)", Chip::Rtl8821au),
     (0x7392, 0xA812, "Edimax (RTL8821AU)", Chip::Rtl8821au),
-    // RTL8812AU (not supported yet)
+    (0x7392, 0xA813, "Edimax (RTL8821AU)", Chip::Rtl8821au),
+    (0x7392, 0xB611, "Edimax (RTL8821AU)", Chip::Rtl8821au),
+    (0x0411, 0x0242, "Buffalo (RTL8821AU)", Chip::Rtl8821au),
+    (0x0411, 0x029B, "Buffalo (RTL8821AU)", Chip::Rtl8821au),
+    (0x04BB, 0x0953, "I-O DATA (RTL8821AU)", Chip::Rtl8821au),
+    (0x056E, 0x4007, "Elecom (RTL8821AU)", Chip::Rtl8821au),
+    (0x056E, 0x400E, "Elecom (RTL8821AU)", Chip::Rtl8821au),
+    (0x056E, 0x400F, "Elecom (RTL8821AU)", Chip::Rtl8821au),
+    (0x0E66, 0x0023, "Hawking (RTL8821AU)", Chip::Rtl8821au),
+    (0x2019, 0xAB32, "Planex (RTL8821AU)", Chip::Rtl8821au),
+    (0x20F4, 0x804B, "TRENDnet (RTL8821AU)", Chip::Rtl8821au),
+    (0x3823, 0x6249, "Obihai (RTL8821AU)", Chip::Rtl8821au),
+    // RTL8812AU (Linux rtw88)
     (0x2357, 0x0101, "TP-Link Archer T4U", Chip::Rtl8812au),
     (0x2357, 0x0103, "TP-Link Archer T4UH", Chip::Rtl8812au),
     (0x2357, 0x010D, "TP-Link Archer T4U v2", Chip::Rtl8812au),
@@ -140,6 +154,22 @@ const KNOWN: &[(u16, u16, &str, Chip)] = &[
     (0x2001, 0x3316, "D-Link (RTL8812AU)", Chip::Rtl8812au),
     (0x7392, 0xA822, "Edimax EW-7822UAC", Chip::Rtl8812au),
     (0x13B1, 0x003F, "Linksys WUSB6300", Chip::Rtl8812au),
+    (0x0409, 0x0408, "NEC (RTL8812AU)", Chip::Rtl8812au),
+    (0x0411, 0x025D, "Buffalo (RTL8812AU)", Chip::Rtl8812au),
+    (0x04BB, 0x0952, "I-O DATA (RTL8812AU)", Chip::Rtl8812au),
+    (0x050D, 0x1106, "Belkin (RTL8812AU)", Chip::Rtl8812au),
+    (0x050D, 0x1109, "Belkin (RTL8812AU)", Chip::Rtl8812au),
+    (0x0586, 0x3426, "ZyXEL (RTL8812AU)", Chip::Rtl8812au),
+    (0x0789, 0x016E, "Logitec (RTL8812AU)", Chip::Rtl8812au),
+    (0x07B8, 0x8812, "AboCom (RTL8812AU)", Chip::Rtl8812au),
+    (0x0DF6, 0x0074, "Sitecom (RTL8812AU)", Chip::Rtl8812au),
+    (0x0E66, 0x0022, "Hawking (RTL8812AU)", Chip::Rtl8812au),
+    (0x1058, 0x0632, "Western Digital (RTL8812AU)", Chip::Rtl8812au),
+    (0x148F, 0x9097, "Amped Wireless (RTL8812AU)", Chip::Rtl8812au),
+    (0x1740, 0x0100, "EnGenius (RTL8812AU)", Chip::Rtl8812au),
+    (0x2019, 0xAB30, "Planex (RTL8812AU)", Chip::Rtl8812au),
+    (0x20F4, 0x805B, "TRENDnet (RTL8812AU)", Chip::Rtl8812au),
+    (0x2604, 0x0012, "Tenda (RTL8812AU)", Chip::Rtl8812au),
     // RTL8814AU (not supported yet)
     (0x2357, 0x0106, "TP-Link Archer T9UH", Chip::Rtl8814au),
     (0x0BDA, 0x8813, "Realtek RTL8814AU", Chip::Rtl8814au),
@@ -207,6 +237,7 @@ impl Dongle {
     pub fn driver(&self) -> &'static str {
         match self.chip {
             Chip::Rtl8188eu => super::rtl8188e::USB_ID,
+            Chip::Rtl8821au | Chip::Rtl8812au => super::rtw88::xxa::USB_ID,
             _ => super::rtw88::USB_ID,
         }
     }
@@ -230,6 +261,7 @@ pub fn start(link: UsbLink) {
     let r = match chip {
         Chip::Rtl8188eu => super::rtl8188e::start_usb(link, name),
         Chip::Rtl8821cu | Chip::Rtl8822bu => super::rtw88::start_usb(link, name, chip == Chip::Rtl8822bu),
+        Chip::Rtl8821au | Chip::Rtl8812au => super::rtw88::xxa::start_usb(link, name, chip == Chip::Rtl8812au),
         _ => Err(format!("{} isn't supported yet", chip.label())),
     };
     if let Err(e) = r {
