@@ -17,3 +17,5 @@ rtl8192eu_nic.bin                   b15bc955fba2fc3abc093affe62c9f7284a0b84d4f13
 rtw8822b_fw.bin                     a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418  rtw88/rtw8822b_fw.bin
 rtw8821a_fw.bin                     4693ece655044d96f81bd3f3e8db14dc352b493219c4fd0a75788a6fbd9eac3c  rtw88/rtw8821a_fw.bin
 rtw8812a_fw.bin                     abdcca4e8bf76ebfba23d433de310ffefebd0ff9d01990639d4cd9602b32b71a  rtw88/rtw8812a_fw.bin
+mt7601u.bin                         4511b1d840e22aea2bf5fdca419c91c0d94cbfb291b9ac4f8be6d9100d1a7046  mediatek/mt7601u.bin
+LICENCE.ralink-a-mediatek-company-firmware -                                                          LICENSES/LICENCE.ralink-a-mediatek-company-firmware

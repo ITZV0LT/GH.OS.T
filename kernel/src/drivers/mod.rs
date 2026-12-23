@@ -15,6 +15,8 @@ pub mod hda;
 pub mod hid;
 pub mod i2c_hid;
 pub mod iwlwifi;
+pub mod mt7601u;
+pub mod mtusb;
 pub mod nvme;
 pub mod pci;
 pub mod ps2;

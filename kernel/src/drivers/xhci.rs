@@ -864,16 +864,18 @@ impl Hc {
                 DevKind::Hub { ports: hub_ports, ss, speed }
             }
             Class::Wifi => {
-                let i = chosen.eps.iter().find(|e| e.attr & 3 == 2 && e.addr & 0x80 != 0).ok_or("no bulk IN endpoint")?;
-                let outs: Vec<&Ep> = chosen.eps.iter().filter(|e| e.attr & 3 == 2 && e.addr & 0x80 == 0).collect();
-                let Some(first) = outs.first() else { return Err("no bulk OUT endpoint".into()) };
+                let pipes = |typ: u8, dir: u8| chosen.eps.iter().filter(move |e| e.attr & 3 == typ && e.addr & 0x80 == dir).map(|e| Pipe { dci: e.dci(), addr: e.addr, mps: e.mps.max(1) as usize });
+                let bulk_outs = pipes(2, 0).count();
+                if pipes(2, 0x80).count() == 0 || bulk_outs == 0 {
+                    return Err("no bulk endpoints".into());
+                }
                 let link = UsbLink {
                     hc: hc_index,
                     slot,
                     generation,
-                    bulk_in: (i.dci(), i.addr),
-                    bulk_out: outs.iter().map(|e| (e.dci(), e.addr)).collect(),
-                    mps: first.mps.max(64) as usize,
+                    ins: pipes(2, 0x80).chain(pipes(3, 0x80)).collect(),
+                    outs: pipes(2, 0).chain(pipes(3, 0)).collect(),
+                    bulk_outs,
                     vid,
                     pid,
                     speed,
@@ -1750,8 +1752,19 @@ impl crate::net::Nic for UsbNic {
 }
 
 // ---------------------------------------------------------------- vendor functions (Wi-Fi dongles)
-/// Receive area at the start of the slot's bounce buffer (frames to send go at NET_TX).
+/// Receive areas at the start of the slot's bounce buffer, one for each of the first two IN
+/// endpoints (what is sent goes at NET_TX).
 const LINK_RX: usize = 16384;
+const LINK_INS: usize = NET_TX / LINK_RX;
+
+/// An endpoint of a [`UsbLink`].
+#[derive(Clone, Copy)]
+struct Pipe {
+    /// xHCI's number for it.
+    dci: u8,
+    addr: u8,
+    mps: usize,
+}
 
 /// A USB function with a vendor protocol, driven by a chip driver outside this module:
 /// register access through control requests, frames through bulk endpoints. Every call checks
@@ -1761,11 +1774,11 @@ pub struct UsbLink {
     hc: usize,
     slot: u8,
     generation: u64,
-    /// (xHCI endpoint index, endpoint address)
-    bulk_in: (u8, u8),
-    /// Bulk OUT endpoints in the order the device lists them.
-    bulk_out: Vec<(u8, u8)>,
-    mps: usize,
+    /// IN endpoints: the bulk ones in the order the device lists them, then the interrupt ones.
+    ins: Vec<Pipe>,
+    /// OUT endpoints in the same order; the first `bulk_outs` are bulk endpoints.
+    outs: Vec<Pipe>,
+    bulk_outs: usize,
     pub vid: u16,
     pub pid: u16,
     /// xHCI port speed: 1 full, 2 low, 3 high (USB 2), 4 and up SuperSpeed (USB 3).
@@ -1808,8 +1821,14 @@ impl UsbLink {
         self.generation
     }
 
+    /// How many bulk OUT endpoints it has.
     pub fn out_endpoints(&self) -> usize {
-        self.bulk_out.len()
+        self.bulk_outs
+    }
+
+    /// How many IN endpoints it has (bulk and interrupt).
+    pub fn in_endpoints(&self) -> usize {
+        self.ins.len()
     }
 
     /// The bus speed it runs at, for the log.
@@ -1831,10 +1850,10 @@ impl UsbLink {
         self.with(|hc| hc.control(self.slot, 0x40, req, value, index, data.len() as u16, Some(data)).map(|_| ()))
     }
 
-    /// Send `data` on the `n`th bulk OUT endpoint, waiting until the device took it. A transfer
-    /// that's a whole number of packets is ended with a zero-length packet.
+    /// Send `data` on the `n`th OUT endpoint (bulk ones first), waiting until the device took it.
+    /// A transfer that's a whole number of packets is ended with a zero-length packet.
     pub fn send(&self, n: usize, data: &[u8]) -> bool {
-        let Some(&(dci, addr)) = self.bulk_out.get(n) else { return false };
+        let Some(&Pipe { dci, addr, mps }) = self.outs.get(n) else { return false };
         if data.is_empty() || data.len() > XFER - NET_TX {
             return false;
         }
@@ -1850,7 +1869,7 @@ impl UsbLink {
             if code != CC_SUCCESS && code != CC_SHORT {
                 return Err(format!("bulk transfer failed (code {code})"));
             }
-            if data.len() % self.mps == 0 {
+            if data.len() % mps == 0 {
                 hc.bulk(self.slot, dci, tx, 0, 500)?;
             }
             Ok(())
@@ -1858,27 +1877,39 @@ impl UsbLink {
         .is_ok()
     }
 
-    /// Start receiving on the bulk IN endpoint.
+    /// Start receiving on the first bulk IN endpoint.
     pub fn rx_start(&self) {
+        self.rx_start_on(0);
+    }
+
+    /// Start receiving on the `n`th IN endpoint (bulk ones first; the first two can be used).
+    pub fn rx_start_on(&self, n: usize) {
+        let Some(&Pipe { dci, .. }) = self.ins.get(n).filter(|_| n < LINK_INS) else { return };
         let _ = self.with(|hc| {
-            let buf = hc.mem(self.slot).buf;
-            hc.bulk_queue(self.slot, self.bulk_in.0, buf, LINK_RX as u32);
+            let buf = hc.mem(self.slot).buf + n * LINK_RX;
+            hc.bulk_queue(self.slot, dci, buf, LINK_RX as u32);
             Ok(())
         });
     }
 
-    /// The next finished bulk IN transfer, if any; the following one is queued at once.
+    /// The next finished transfer of the first bulk IN endpoint, if any; the following one is
+    /// queued at once.
     pub fn recv(&self) -> Option<Vec<u8>> {
+        self.recv_on(0)
+    }
+
+    /// The same for the `n`th IN endpoint.
+    pub fn recv_on(&self, n: usize) -> Option<Vec<u8>> {
+        let &Pipe { dci, addr, .. } = self.ins.get(n).filter(|_| n < LINK_INS)?;
         self.with(|hc| {
             while let Some(e) = hc.next_event() {
                 if e.typ == EV_TRANSFER && hc.pending.len() < 256 {
                     hc.pending.push_back(e);
                 }
             }
-            let (dci, addr) = self.bulk_in;
             let Some(pos) = hc.pending.iter().position(|e| e.slot == self.slot && e.ep == dci) else { return Ok(None) };
             let ev = hc.pending.remove(pos).unwrap();
-            let buf = hc.mem(self.slot).buf;
+            let buf = hc.mem(self.slot).buf + n * LINK_RX;
             let got = if ev.code == CC_SUCCESS || ev.code == CC_SHORT { (LINK_RX as u32).saturating_sub(ev.residual) as usize } else { 0 };
             let data = unsafe { core::slice::from_raw_parts(buf as *const u8, got) }.to_vec();
             if ev.code == CC_STALL {

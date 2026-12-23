@@ -53,7 +53,7 @@ impl Chip {
     pub fn supported(self) -> bool {
         matches!(
             self,
-            Chip::Rtl8188eu | Chip::Rtl8821cu | Chip::Rtl8822bu | Chip::Rtl8821au | Chip::Rtl8812au | Chip::Rtl8192eu | Chip::Rtl8192cu
+            Chip::Rtl8188eu | Chip::Rtl8821cu | Chip::Rtl8822bu | Chip::Rtl8821au | Chip::Rtl8812au | Chip::Rtl8192eu | Chip::Rtl8192cu | Chip::Mt7601u
         )
     }
 }
@@ -248,7 +248,7 @@ const KNOWN: &[(u16, u16, &str, Chip)] = &[
     (0x0BDA, 0x818B, "Realtek RTL8192EU", Chip::Rtl8192eu),
     (0x0BDA, 0x818C, "Realtek RTL8192EU", Chip::Rtl8192eu),
     (0x2001, 0x3319, "D-Link DWA-131 E1", Chip::Rtl8192eu),
-    // MediaTek (not supported yet)
+    // MT7601U (OpenBSD mtw)
     (0x148F, 0x7601, "MediaTek MT7601U", Chip::Mt7601u),
     (0x148F, 0x760A, "MediaTek MT7601U", Chip::Mt7601u),
     (0x148F, 0x760B, "MediaTek MT7601U", Chip::Mt7601u),
@@ -256,8 +256,13 @@ const KNOWN: &[(u16, u16, &str, Chip)] = &[
     (0x148F, 0x760D, "MediaTek MT7601U", Chip::Mt7601u),
     (0x0E8D, 0x760A, "MediaTek MT7601U", Chip::Mt7601u),
     (0x0E8D, 0x760B, "MediaTek MT7601U", Chip::Mt7601u),
-    (0x2001, 0x3D04, "D-Link DWA-127 E1", Chip::Mt7601u),
-    (0x7392, 0x7710, "Edimax EW-7711ULC", Chip::Mt7601u),
+    (0x2001, 0x3D04, "D-Link DWA-127 B1", Chip::Mt7601u),
+    (0x7392, 0x7710, "Edimax EW-7711UAn v2", Chip::Mt7601u),
+    (0x0B05, 0x17D3, "ASUS USB-N10 v2", Chip::Mt7601u),
+    (0x13D3, 0x3431, "AzureWave (MT7601U)", Chip::Mt7601u),
+    (0x13D3, 0x3434, "AzureWave (MT7601U)", Chip::Mt7601u),
+    (0x2717, 0x4106, "Xiaomi (MT7601U)", Chip::Mt7601u),
+    // MediaTek (not supported yet)
     (0x2357, 0x0105, "TP-Link Archer T1U", Chip::Mt7610u),
     (0x0E8D, 0x7610, "MediaTek MT7610U", Chip::Mt7610u),
     (0x148F, 0x7610, "MediaTek MT7610U", Chip::Mt7610u),
@@ -307,6 +312,7 @@ impl Dongle {
             Chip::Rtl8188eu => super::rtl8188e::USB_ID,
             Chip::Rtl8821au | Chip::Rtl8812au => super::rtw88::xxa::USB_ID,
             Chip::Rtl8192eu | Chip::Rtl8192cu => super::rtl8192::USB_ID,
+            Chip::Mt7601u => super::mt7601u::USB_ID,
             _ => super::rtw88::USB_ID,
         }
     }
@@ -332,6 +338,7 @@ pub fn start(link: UsbLink) {
         Chip::Rtl8821cu | Chip::Rtl8822bu => super::rtw88::start_usb(link, name, chip == Chip::Rtl8822bu),
         Chip::Rtl8821au | Chip::Rtl8812au => super::rtw88::xxa::start_usb(link, name, chip == Chip::Rtl8812au),
         Chip::Rtl8192eu | Chip::Rtl8192cu => super::rtl8192::start_usb(link, name, chip == Chip::Rtl8192eu),
+        Chip::Mt7601u => super::mt7601u::start_usb(link, name),
         _ => Err(format!("{} isn't supported yet", chip.label())),
     };
     if let Err(e) = r {

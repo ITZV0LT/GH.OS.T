@@ -21,6 +21,10 @@ const FW_BLOCK: usize = 196;
 /// Status in front of each received frame.
 const RX_STATUS: usize = 24;
 
+/// After this many failed requests in a row the device counts as dead, and isn't asked any more
+/// (each request it doesn't answer takes seconds).
+const DEAD: u32 = 5;
+
 const EFUSE_CTRL: u32 = 0x0030;
 const MCUFW_CTRL: u32 = 0x0080;
 
@@ -30,6 +34,8 @@ pub struct RealtekUsb {
     tag: &'static str,
     /// Register accesses that failed (only the first is logged).
     errors: Cell<u32>,
+    /// How many of the last ones failed in a row.
+    failing: Cell<u32>,
 }
 
 /// One received frame.
@@ -44,7 +50,7 @@ pub struct RxFrame<'a> {
 
 impl RealtekUsb {
     pub fn new(link: UsbLink, tag: &'static str) -> RealtekUsb {
-        RealtekUsb { link, tag, errors: Cell::new(0) }
+        RealtekUsb { link, tag, errors: Cell::new(0), failing: Cell::new(0) }
     }
 
     /// Register accesses that failed so far.
@@ -52,29 +58,38 @@ impl RealtekUsb {
         self.errors.get()
     }
 
-    fn error(&self, e: &str) {
-        let n = self.errors.get();
-        if n == 0 {
-            crate::klog!("{}: register access failed: {e}", self.tag);
+    /// Make a request, unless the device is dead.
+    fn request<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Option<T> {
+        if self.failing.get() >= DEAD {
+            return None;
         }
-        self.errors.set(n.saturating_add(1));
+        match f() {
+            Ok(v) => {
+                self.failing.set(0);
+                Some(v)
+            }
+            Err(e) => {
+                let n = self.errors.get();
+                if n == 0 {
+                    crate::klog!("{}: register access failed: {e}", self.tag);
+                }
+                self.errors.set(n.saturating_add(1));
+                self.failing.set(self.failing.get() + 1);
+                None
+            }
+        }
     }
 
     // ------------------------------------------------------------ registers
     /// Read `len` (1, 2 or 4) bytes; all ones if the request fails.
     fn rd(&self, a: u32, len: u16) -> u32 {
-        match self.link.vendor_read(REQ, a as u16, 0, len) {
-            Ok(b) => b.iter().take(len as usize).rev().fold(0, |v, &x| v << 8 | x as u32),
-            Err(e) => {
-                self.error(&e);
-                u32::MAX
-            }
+        match self.request(|| self.link.vendor_read(REQ, a as u16, 0, len)) {
+            Some(b) => b.iter().take(len as usize).rev().fold(0, |v, &x| v << 8 | x as u32),
+            None => u32::MAX,
         }
     }
     fn wr(&self, a: u32, data: &[u8]) {
-        if let Err(e) = self.link.vendor_write(REQ, a as u16, 0, data) {
-            self.error(&e);
-        }
+        self.request(|| self.link.vendor_write(REQ, a as u16, 0, data));
     }
     pub fn r8(&self, a: u32) -> u8 {
         self.rd(a, 1) as u8
