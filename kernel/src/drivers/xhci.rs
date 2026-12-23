@@ -1860,9 +1860,19 @@ impl UsbLink {
         self.with(|hc| hc.control(self.slot, 0x40, req, value, index, data.len() as u16, Some(data)).map(|_| ()))
     }
 
+    /// The same as a class request.
+    pub fn class_write(&self, req: u8, value: u16, index: u16, data: &[u8]) -> Result<(), String> {
+        self.with(|hc| hc.control(self.slot, 0x20, req, value, index, data.len() as u16, Some(data)).map(|_| ()))
+    }
+
     /// Send `data` on the `n`th OUT endpoint (bulk ones first), waiting until the device took it.
     /// A transfer that's a whole number of packets is ended with a zero-length packet.
     pub fn send(&self, n: usize, data: &[u8]) -> bool {
+        self.send_with(n, data, true)
+    }
+
+    /// `send`, but only with `end` is there a zero-length packet after a whole number of packets.
+    pub fn send_with(&self, n: usize, data: &[u8], end: bool) -> bool {
         let Some(&Pipe { dci, addr, mps }) = self.outs.get(n) else { return false };
         if data.is_empty() || data.len() > XFER - NET_TX {
             return false;
@@ -1879,7 +1889,7 @@ impl UsbLink {
             if code != CC_SUCCESS && code != CC_SHORT {
                 return Err(format!("bulk transfer failed (code {code})"));
             }
-            if data.len() % mps == 0 {
+            if end && data.len() % mps == 0 {
                 hc.bulk(self.slot, dci, tx, 0, 500)?;
             }
             Ok(())

@@ -18,6 +18,9 @@ rtw8822b_fw.bin                     a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2bef
 rtw8821a_fw.bin                     4693ece655044d96f81bd3f3e8db14dc352b493219c4fd0a75788a6fbd9eac3c  rtw88/rtw8821a_fw.bin
 rtw8812a_fw.bin                     abdcca4e8bf76ebfba23d433de310ffefebd0ff9d01990639d4cd9602b32b71a  rtw88/rtw8812a_fw.bin
 mt7601u.bin                         4511b1d840e22aea2bf5fdca419c91c0d94cbfb291b9ac4f8be6d9100d1a7046  mediatek/mt7601u.bin
+mt7662u.bin                         527dc38380b698330a6f5300bfd70278c45c0b6c60596e6ef6ac9828a84628fb  mediatek/mt7662u.bin
+mt7662u_rom_patch.bin               3c358bb8feebfa124e809891a9d8efc27c69efa8a3169f3061f625f6b25d2870  mediatek/mt7662u_rom_patch.bin
+LICENCE.mediatek                    -                                                                 LICENSES/LICENCE.mediatek
 LICENCE.ralink-a-mediatek-company-firmware -                                                          LICENSES/LICENCE.ralink-a-mediatek-company-firmware
 rt2870.bin                          251b8918391eac6415d60dca239e415aad0177e885376f2a17782e64fcbbe317  rt2870.bin
 LICENCE.ralink-firmware.txt         -                                                                 LICENSES/LICENCE.ralink-firmware.txt

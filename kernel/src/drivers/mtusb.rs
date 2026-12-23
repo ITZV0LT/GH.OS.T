@@ -26,6 +26,7 @@ const REQ_WRITE_2: u8 = 0x02;
 const REQ_WRITE: u8 = 0x06;
 const REQ_READ: u8 = 0x07;
 const REQ_EEPROM: u8 = 0x09;
+const REQ_WRITE_DMA: u8 = 0x42;
 const REQ_WRITE_CFG: u8 = 0x46;
 const REQ_READ_CFG: u8 = 0x47;
 
@@ -57,7 +58,8 @@ const EFUSE_KICK: u32 = 1 << 30;
 pub struct MediatekUsb {
     pub link: UsbLink,
     tag: &'static str,
-    /// Registers are written with one request each, not two of 16 bits.
+    /// An MT76x2: registers are written with one request each, not two of 16 bits, and a bulk
+    /// transfer that is a whole number of packets isn't ended with an empty one.
     whole: bool,
     /// Register accesses that failed (only the first is logged), and how many of the last ones.
     errors: Cell<u32>,
@@ -140,6 +142,17 @@ impl MediatekUsb {
     pub fn mode(&self, value: u16, data: &[u8]) -> bool {
         self.request(|| self.link.vendor_write(REQ_MODE, value, 0, data)).is_some()
     }
+    /// The same as a class request, for the Bluetooth half of an MT76x2 (which the patch for the
+    /// chip's ROM belongs to).
+    pub fn class_mode(&self, value: u16, data: &[u8]) -> bool {
+        self.request(|| self.link.class_write(REQ_MODE, value, 0, data)).is_some()
+    }
+    pub fn cfg_set(&self, a: u16, bits: u32) {
+        self.cfg_write(a, self.cfg_read(a) | bits);
+    }
+    pub fn cfg_clr(&self, a: u16, bits: u32) {
+        self.cfg_write(a, self.cfg_read(a) & !bits);
+    }
     pub fn set32(&self, a: u32, bits: u32) {
         self.w32(a, self.r32(a) | bits);
     }
@@ -214,6 +227,10 @@ impl MediatekUsb {
         }
         Ok(b)
     }
+    /// Four bytes of an MT76x2's efuse, which the chip reads by itself.
+    pub fn eeprom32(&self, addr: u16) -> [u8; 4] {
+        self.read(REQ_EEPROM, addr as u32).to_le_bytes()
+    }
     /// Two bytes of the EEPROM chip that earlier dongles have instead.
     pub fn eeprom_word(&self, addr: u16) -> [u8; 2] {
         self.request(|| self.link.vendor_read(REQ_EEPROM, 0, addr, 2)).map_or([0xFF; 2], |b| [b[0], b[1]])
@@ -234,7 +251,7 @@ impl MediatekUsb {
             self.seq.set(seq);
             while self.link.recv_on(1).is_some() {} // late answers to earlier commands
         }
-        if !self.link.send(0, &b) {
+        if !self.link.send_with(0, &b, !self.whole) {
             return Err(alloc::format!("command {cmd} wasn't accepted"));
         }
         if !answer {
@@ -256,17 +273,26 @@ impl MediatekUsb {
         Ok(())
     }
 
+    fn dma_write(&self, a: u16, v: u32) {
+        if self.whole {
+            self.request(|| self.link.vendor_write(REQ_WRITE_DMA, v as u16, a, &[]));
+            self.request(|| self.link.vendor_write(REQ_WRITE_DMA, (v >> 16) as u16, a + 2, &[]));
+        } else {
+            self.cfg_write(a, v);
+        }
+    }
+
     /// Write firmware into the microcontroller's memory at `addr`, `piece` bytes at a time.
     pub fn write_firmware(&self, addr: u32, data: &[u8], piece: usize) -> Result<(), String> {
         for (i, part) in data.chunks(piece).enumerate() {
             let len = part.len().next_multiple_of(4);
             let mut b = Vec::with_capacity(len + 8);
-            b.extend_from_slice(&(part.len() as u32 | INFO_MCU).to_le_bytes());
+            b.extend_from_slice(&(part.len() as u32 | INFO_MCU | if self.whole { INFO_COMMAND } else { 0 }).to_le_bytes());
             b.extend_from_slice(part);
             b.resize(len + 8, 0);
-            self.cfg_write(DMA_ADDR, addr + (i * piece) as u32);
-            self.cfg_write(DMA_LEN, (len as u32) << 16);
-            if !self.link.send(0, &b) {
+            self.dma_write(DMA_ADDR, addr + (i * piece) as u32);
+            self.dma_write(DMA_LEN, (len as u32) << 16);
+            if !self.link.send_with(0, &b, !self.whole) {
                 return Err(alloc::format!("firmware piece {i} wasn't accepted"));
             }
             self.w32(FW_INDEX, self.r32(FW_INDEX).wrapping_add(1));
@@ -296,7 +322,7 @@ impl MediatekUsb {
         }
         b.extend_from_slice(&frame[header..]);
         b.resize(len + 8, 0);
-        self.link.send(ep, &b)
+        self.link.send_with(ep, &b, !self.whole)
     }
 
     /// Hand what was received to `f`: each frame with its RXWI in front, and the status word that
