@@ -17,7 +17,7 @@
 //!
 //! Untested on real hardware. Each step logs to the boot log, so a try shows how far it got.
 
-use super::super::rtlusb::{RealtekUsb, RxFrame, expand_efuse};
+use super::super::rtlusb::{RealtekUsb, RxFrame};
 use super::super::xhci::UsbLink;
 use super::{PwrCmd, chan_to_freq, channel_group, freq_to_chan, retry_rates, tables8812a, tables8821a};
 use crate::time::busy_wait_us;
@@ -417,14 +417,13 @@ impl Card {
         self.set16(SYS_FUNC_EN, 1 << 12);
         self.set16(SYS_CLKR, 1 << 5 | 1 << 1);
         self.w32_mask(LDO_EFUSE_CTRL, 0x300, 0);
-        let raw = self.efuse_raw(0, 512)?;
+        let map = self.efuse_map(512, 512, true)?;
         // the RTL8812AU also notes how many antennas it was built with (twice)
-        let ants = if self.chip.dual { self.efuse_raw(1018, 2)? } else { Vec::new() };
+        let ants = if self.chip.dual { [self.efuse_byte(1019)?, self.efuse_byte(1018)?] } else { [0; 2] };
         self.w8(EFUSE_ACCESS, 0);
-        let map = expand_efuse(&raw, 512).ok_or("efuse map is corrupt")?;
 
         if self.chip.dual {
-            let streams = ants.iter().rev().flat_map(|b| [b >> 5, (b >> 1) & 7]).find(|v| *v != 0).unwrap_or(0);
+            let streams = ants.iter().flat_map(|b| [b >> 5, (b >> 1) & 7]).find(|v| *v != 0).unwrap_or(0);
             self.paths = if streams == 1 { 1 } else { 2 };
             self.cut += 1;
         }
@@ -1534,7 +1533,7 @@ impl Card {
     fn rx_poll(&mut self) {
         let freq = chan_to_freq(self.channel);
         let mut got = Vec::new();
-        self.receive(|r| {
+        self.receive(8, |r| {
             let firmware = r.status[2] & (1 << 28) != 0;
             if !firmware && r.data.len() > 4 {
                 got.push((r.data[..r.data.len() - 4].to_vec(), self.signal(&r), freq));

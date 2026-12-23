@@ -3,7 +3,7 @@
 //!
 //! Dongles are recognized by their USB IDs: they all use vendor protocols, so nothing in their
 //! descriptors says what they are. Chips GH.OS.T has no driver for yet are still listed, so the
-//! boot log can say what was plugged in ("TP-Link TL-WN823N: RTL8192EU, not supported yet")
+//! boot log can say what was plugged in ("TP-Link Archer T9UH: RTL8814AU, not supported yet")
 //! instead of an anonymous ID.
 
 use super::xhci::UsbLink;
@@ -20,6 +20,7 @@ pub enum Chip {
     Rtl8812au,
     Rtl8814au,
     Rtl8192eu,
+    Rtl8192cu,
     Mt7601u,
     Mt7610u,
     Mt7612u,
@@ -38,6 +39,7 @@ impl Chip {
             Chip::Rtl8812au => "Realtek RTL8812AU",
             Chip::Rtl8814au => "Realtek RTL8814AU",
             Chip::Rtl8192eu => "Realtek RTL8192EU",
+            Chip::Rtl8192cu => "Realtek RTL8188CU/8192CU",
             Chip::Mt7601u => "MediaTek MT7601U",
             Chip::Mt7610u => "MediaTek MT7610U",
             Chip::Mt7612u => "MediaTek MT7612U",
@@ -49,7 +51,10 @@ impl Chip {
 
     /// Whether a GH.OS.T driver runs this chip.
     pub fn supported(self) -> bool {
-        matches!(self, Chip::Rtl8188eu | Chip::Rtl8821cu | Chip::Rtl8822bu | Chip::Rtl8821au | Chip::Rtl8812au)
+        matches!(
+            self,
+            Chip::Rtl8188eu | Chip::Rtl8821cu | Chip::Rtl8822bu | Chip::Rtl8821au | Chip::Rtl8812au | Chip::Rtl8192eu | Chip::Rtl8192cu
+        )
     }
 }
 
@@ -173,7 +178,70 @@ const KNOWN: &[(u16, u16, &str, Chip)] = &[
     // RTL8814AU (not supported yet)
     (0x2357, 0x0106, "TP-Link Archer T9UH", Chip::Rtl8814au),
     (0x0BDA, 0x8813, "Realtek RTL8814AU", Chip::Rtl8814au),
-    // RTL8192EU (not supported yet)
+    // RTL8188CU / RTL8192CU (FreeBSD rtwn)
+    (0x0BDA, 0x8176, "Realtek RTL8188CU", Chip::Rtl8192cu),
+    (0x0BDA, 0x8170, "Realtek RTL8188CU", Chip::Rtl8192cu),
+    (0x0BDA, 0x8177, "Realtek RTL8188CU", Chip::Rtl8192cu),
+    (0x0BDA, 0x817A, "Realtek RTL8188CU", Chip::Rtl8192cu),
+    (0x0BDA, 0x817B, "Realtek RTL8188CU", Chip::Rtl8192cu),
+    (0x0BDA, 0x817C, "Realtek RTL8188CU", Chip::Rtl8192cu),
+    (0x0BDA, 0x817D, "Realtek RTL8188CU", Chip::Rtl8192cu),
+    (0x0BDA, 0x817E, "Realtek RTL8188CU", Chip::Rtl8192cu),
+    (0x0BDA, 0x018A, "Realtek RTL8188CU", Chip::Rtl8192cu),
+    (0x0BDA, 0x818A, "Realtek RTL8188CU", Chip::Rtl8192cu),
+    (0x0BDA, 0x8191, "Realtek RTL8188CU", Chip::Rtl8192cu),
+    (0x0BDA, 0x8754, "Realtek RTL8188CU", Chip::Rtl8192cu),
+    (0x0BDA, 0x817F, "Realtek RTL8188RU", Chip::Rtl8192cu),
+    (0x0BDA, 0x317F, "Realtek RTL8188RU", Chip::Rtl8192cu),
+    (0x0BDA, 0x8178, "Realtek RTL8192CU", Chip::Rtl8192cu),
+    (0x2357, 0x0100, "TP-Link TL-WN8200ND", Chip::Rtl8192cu),
+    (0x7392, 0x7811, "Edimax EW-7811Un", Chip::Rtl8192cu),
+    (0x7392, 0x7822, "Edimax EW-7822UMn", Chip::Rtl8192cu),
+    (0x0B05, 0x17AB, "ASUS USB-N13 B1", Chip::Rtl8192cu),
+    (0x0B05, 0x17BA, "ASUS USB-N10 Nano", Chip::Rtl8192cu),
+    (0x0846, 0x9041, "Netgear WNA1000M", Chip::Rtl8192cu),
+    (0x0846, 0x9021, "Netgear WNA3100M", Chip::Rtl8192cu),
+    (0x9846, 0x9041, "Netgear (RTL8188CU)", Chip::Rtl8192cu),
+    (0x2001, 0x330D, "D-Link DWA-131 B1", Chip::Rtl8192cu),
+    (0x2001, 0x3307, "D-Link (RTL8192CU)", Chip::Rtl8192cu),
+    (0x2001, 0x3308, "D-Link (RTL8188CU)", Chip::Rtl8192cu),
+    (0x2001, 0x3309, "D-Link (RTL8192CU)", Chip::Rtl8192cu),
+    (0x2001, 0x330A, "D-Link (RTL8192CU)", Chip::Rtl8192cu),
+    (0x050D, 0x1004, "Belkin F9L1004 v1", Chip::Rtl8192cu),
+    (0x050D, 0x1102, "Belkin (RTL8188CU)", Chip::Rtl8192cu),
+    (0x050D, 0x2102, "Belkin (RTL8192CU)", Chip::Rtl8192cu),
+    (0x050D, 0x2103, "Belkin (RTL8192CU)", Chip::Rtl8192cu),
+    (0x20F4, 0x648B, "TRENDnet TEW-648UBM", Chip::Rtl8192cu),
+    (0x20F4, 0x624D, "TRENDnet (RTL8192CU)", Chip::Rtl8192cu),
+    (0x0586, 0x341F, "ZyXEL (RTL8192CU)", Chip::Rtl8192cu),
+    (0x07B8, 0x8188, "AboCom (RTL8188CU)", Chip::Rtl8192cu),
+    (0x07B8, 0x8189, "AboCom (RTL8188CU)", Chip::Rtl8192cu),
+    (0x07B8, 0x8178, "AboCom (RTL8192CU)", Chip::Rtl8192cu),
+    (0x13D3, 0x3357, "AzureWave (RTL8188CU)", Chip::Rtl8192cu),
+    (0x13D3, 0x3358, "AzureWave (RTL8188CU)", Chip::Rtl8192cu),
+    (0x13D3, 0x3359, "AzureWave (RTL8188CU)", Chip::Rtl8192cu),
+    (0x04F2, 0xAFF7, "Chicony (RTL8188CU)", Chip::Rtl8192cu),
+    (0x04F2, 0xAFF8, "Chicony (RTL8188CU)", Chip::Rtl8192cu),
+    (0x04F2, 0xAFF9, "Chicony (RTL8188CU)", Chip::Rtl8192cu),
+    (0x04F2, 0xAFFA, "Chicony (RTL8188CU)", Chip::Rtl8192cu),
+    (0x04F2, 0xAFFB, "Chicony (RTL8188CU)", Chip::Rtl8192cu),
+    (0x07AA, 0x0056, "Corega (RTL8192CU)", Chip::Rtl8192cu),
+    (0x4855, 0x0090, "Feixun (RTL8188CU)", Chip::Rtl8192cu),
+    (0x4855, 0x0091, "Feixun (RTL8192CU)", Chip::Rtl8192cu),
+    (0x06F8, 0xE033, "Hercules HWNUP-150", Chip::Rtl8192cu),
+    (0x0E66, 0x0019, "Hawking (RTL8192CU)", Chip::Rtl8192cu),
+    (0x103C, 0x1629, "HP (RTL8188CU)", Chip::Rtl8192cu),
+    (0x0EB0, 0x9071, "Novatech (RTL8188CU)", Chip::Rtl8192cu),
+    (0x2019, 0xAB2A, "Planex (RTL8188CU)", Chip::Rtl8192cu),
+    (0x2019, 0xED17, "Planex (RTL8188CU)", Chip::Rtl8192cu),
+    (0x2019, 0x4902, "Planex (RTL8188CU)", Chip::Rtl8192cu),
+    (0x2019, 0xAB2E, "Planex (RTL8188CU)", Chip::Rtl8192cu),
+    (0x2019, 0x1201, "Planex (RTL8188CU)", Chip::Rtl8192cu),
+    (0x2019, 0xAB2B, "Planex (RTL8192CU)", Chip::Rtl8192cu),
+    (0x0DF6, 0x0052, "Sitecom (RTL8192CU)", Chip::Rtl8192cu),
+    (0x0DF6, 0x005C, "Sitecom (RTL8188CU)", Chip::Rtl8192cu),
+    (0x0DF6, 0x0061, "Sitecom (RTL8192CU)", Chip::Rtl8192cu),
+    // RTL8192EU (FreeBSD rtwn)
     (0x2357, 0x0107, "TP-Link TL-WN821N v5", Chip::Rtl8192eu),
     (0x2357, 0x0108, "TP-Link TL-WN822N v4", Chip::Rtl8192eu),
     (0x2357, 0x0109, "TP-Link TL-WN823N v2/v3", Chip::Rtl8192eu),
@@ -238,6 +306,7 @@ impl Dongle {
         match self.chip {
             Chip::Rtl8188eu => super::rtl8188e::USB_ID,
             Chip::Rtl8821au | Chip::Rtl8812au => super::rtw88::xxa::USB_ID,
+            Chip::Rtl8192eu | Chip::Rtl8192cu => super::rtl8192::USB_ID,
             _ => super::rtw88::USB_ID,
         }
     }
@@ -262,6 +331,7 @@ pub fn start(link: UsbLink) {
         Chip::Rtl8188eu => super::rtl8188e::start_usb(link, name),
         Chip::Rtl8821cu | Chip::Rtl8822bu => super::rtw88::start_usb(link, name, chip == Chip::Rtl8822bu),
         Chip::Rtl8821au | Chip::Rtl8812au => super::rtw88::xxa::start_usb(link, name, chip == Chip::Rtl8812au),
+        Chip::Rtl8192eu | Chip::Rtl8192cu => super::rtl8192::start_usb(link, name, chip == Chip::Rtl8192eu),
         _ => Err(format!("{} isn't supported yet", chip.label())),
     };
     if let Err(e) = r {

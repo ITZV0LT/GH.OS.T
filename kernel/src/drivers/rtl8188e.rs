@@ -1606,38 +1606,40 @@ impl Card {
             let p = &d[shift..shift + info];
             let rate = w3 & 0x3F;
             let cck = w3 & 0x40 == 0 && rate <= 3;
-            signal = if cck { self.rssi_cck(p[5]) } else { (((p[4] >> 1) & 0x7F) as i32 - 110).clamp(-120, 0) as i8 };
+            let dbm = if cck { rssi_cck(p[5], self.cck_hipwr) } else { ((p[4] >> 1) & 0x7F) as i32 - 110 };
+            signal = dbm.clamp(-120, 0) as i8;
         }
         if self.frames.len() < 256 {
             // the hardware appends the FCS
             self.frames.push_back((d[start..start + pkt_len - 4].to_vec(), signal, chan_to_freq(self.channel)));
         }
     }
+}
 
-    /// r88e_get_rssi_cck: signal from the CCK AGC report.
-    fn rssi_cck(&self, agc: u8) -> i8 {
-        let lna = (agc & 0xE0) >> 5;
-        let vga = (agc & 0x1F) as i32;
-        let mut rssi = 6 - 2 * vga;
-        match lna {
-            7 => rssi = if vga > 27 { -100 + 6 } else { rssi - 100 + 54 },
-            6 => rssi += -48 + 4,
-            5 => rssi += -42 + 14,
-            4 => rssi += -36 + 14,
-            3 => rssi += -24 + 14,
-            2 => rssi += -6 + 10 - if self.cck_hipwr { 6 } else { 0 },
-            1 => rssi += 8,
-            _ => rssi += 14,
-        }
-        rssi.clamp(-120, 0) as i8
+/// r88e_get_rssi_cck: signal (dBm) from the CCK AGC report.
+pub(super) fn rssi_cck(agc: u8, hipwr: bool) -> i32 {
+    let lna = (agc & 0xE0) >> 5;
+    let vga = (agc & 0x1F) as i32;
+    let rssi = 6 - 2 * vga;
+    match lna {
+        7 if vga > 27 => -100 + 6,
+        7 => rssi - 100 + 54,
+        6 => rssi - 48 + 4,
+        5 => rssi - 42 + 14,
+        4 => rssi - 36 + 14,
+        3 => rssi - 24 + 14,
+        2 => rssi - 6 + if hipwr { 4 } else { 10 },
+        1 => rssi + 8,
+        _ => rssi + 14,
     }
 }
 
-fn chan_to_freq(ch: u8) -> u16 {
+pub(super) fn chan_to_freq(ch: u8) -> u16 {
     if ch == 14 { 2484 } else { 2407 + ch as u16 * 5 }
 }
 
-fn freq_to_chan(f: u16) -> u8 {
+/// The 2.4 GHz channel of a frequency; 0 if it isn't one.
+pub(super) fn freq_to_chan(f: u16) -> u8 {
     match f {
         2484 => 14,
         2412..=2472 => ((f - 2407) / 5) as u8,

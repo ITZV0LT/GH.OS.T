@@ -1,5 +1,5 @@
-//! What Realtek's USB Wi-Fi chips have in common, for the drivers of the RTL8821AU, RTL8812AU
-//! and RTL8192EU:
+//! What Realtek's USB Wi-Fi chips have in common, for the drivers of the RTL8821AU, RTL8812AU,
+//! RTL8188CU, RTL8192CU and RTL8192EU:
 //! * every register access is a vendor control request (0x05, the address in wValue);
 //! * the 8051 firmware is written through a 4 KiB window at 0x1000, one page at a time;
 //! * the efuse holds the factory calibration as a log of 8-byte blocks;
@@ -161,35 +161,59 @@ impl RealtekUsb {
     }
 
     // ------------------------------------------------------------ efuse
-    /// Read `n` bytes of the efuse's raw contents from `addr` on.
-    pub fn efuse_raw(&self, addr: u16, n: u16) -> Result<Vec<u8>, String> {
-        let mut ctl = self.r32(EFUSE_CTRL);
-        let mut out = Vec::with_capacity(n as usize);
-        for a in addr..addr + n {
-            ctl &= !(0xFF | 0x3FF << 8 | 1 << 31);
-            self.w32(EFUSE_CTRL, ctl | (a as u32 & 0x3FF) << 8);
-            let mut tries = 0;
-            loop {
-                ctl = self.r32(EFUSE_CTRL);
-                if ctl & (1 << 31) != 0 {
-                    break;
-                }
-                tries += 1;
-                if tries > 2000 {
-                    return Err("efuse read timed out".into());
-                }
-                busy_wait_us(10);
+    /// A byte of the efuse's raw contents.
+    pub fn efuse_byte(&self, addr: u16) -> Result<u8, String> {
+        let ctl = self.r32(EFUSE_CTRL) & !(0xFF | 0x3FF << 8 | 1 << 31);
+        self.w32(EFUSE_CTRL, ctl | (addr as u32 & 0x3FF) << 8);
+        for _ in 0..2000 {
+            let v = self.r32(EFUSE_CTRL);
+            if v & 1 << 31 != 0 {
+                return Ok(v as u8);
             }
-            out.push(ctl as u8);
+            busy_wait_us(10);
         }
-        Ok(out)
+        Err("efuse read timed out".into())
+    }
+
+    /// The efuse's contents as the map of `map_len` bytes drivers use. What the chip stores (in
+    /// up to `size` bytes) is a log of blocks: a header with the block's number and which of its
+    /// four words follow, then those words; later ones win. The header is one byte, or two where
+    /// `extended` chips have blocks past the 15th. Bytes nobody programmed read 0xFF.
+    pub fn efuse_map(&self, size: u16, map_len: usize, extended: bool) -> Result<Vec<u8>, String> {
+        let mut map = vec![0xFFu8; map_len];
+        let mut pos = 0;
+        let mut next = || {
+            pos += 1;
+            if pos > size { Ok(0xFF) } else { self.efuse_byte(pos - 1) }
+        };
+        loop {
+            let h1 = next()?;
+            if h1 == 0xFF {
+                return Ok(map);
+            }
+            let (block, skip) = if extended && h1 & 0x1F == 0x0F {
+                let h2 = next()?;
+                if h2 == 0xFF {
+                    return Ok(map);
+                }
+                ((h2 as usize & 0xF0) >> 1 | h1 as usize >> 5, h2 & 0xF)
+            } else {
+                (h1 as usize >> 4, h1 & 0xF)
+            };
+            for word in (0..4).filter(|w| skip & 1 << w == 0) {
+                let at = block * 8 + word * 2;
+                let w = map.get_mut(at..at + 2).ok_or("the efuse's contents are corrupt")?;
+                (w[0], w[1]) = (next()?, next()?);
+            }
+        }
     }
 
     // ------------------------------------------------------------ frames
-    /// Send a frame behind its TX descriptor on the `ep`th bulk OUT endpoint. The descriptor's
-    /// checksum (the XOR of its first 16 half-words) goes into the low half of its word 7.
-    pub fn send_frame(&self, ep: usize, desc: &[u32; 10], frame: &[u8]) -> bool {
-        let mut buf = Vec::with_capacity(40 + frame.len());
+    /// Send a frame behind its TX descriptor (8 or 10 words) on the `ep`th bulk OUT endpoint. The
+    /// descriptor's checksum (the XOR of its first 16 half-words) goes into the low half of its
+    /// word 7.
+    pub fn send_frame(&self, ep: usize, desc: &[u32], frame: &[u8]) -> bool {
+        let mut buf = Vec::with_capacity(desc.len() * 4 + frame.len());
         for w in desc {
             buf.extend_from_slice(&w.to_le_bytes());
         }
@@ -200,9 +224,9 @@ impl RealtekUsb {
         self.link.send(ep, &buf)
     }
 
-    /// Hand every frame of the finished bulk IN transfers to `f`. Damaged ones (bad FCS or ICV)
-    /// are dropped here.
-    pub fn receive(&self, mut f: impl FnMut(RxFrame)) {
+    /// Hand every frame of the finished bulk IN transfers to `f`; in a transfer, each starts at a
+    /// multiple of `align` bytes. Damaged ones (bad FCS or ICV) are dropped here.
+    pub fn receive(&self, align: usize, mut f: impl FnMut(RxFrame)) {
         for _ in 0..8 {
             let Some(buf) = self.link.recv() else { return };
             let mut pos = 0;
@@ -222,38 +246,8 @@ impl RealtekUsb {
                     let phy = if w0 & (1 << 26) != 0 { &d[RX_STATUS..RX_STATUS + info] } else { &[][..] };
                     f(RxFrame { status, phy, data: &d[start..start + len] });
                 }
-                pos += (start + len).next_multiple_of(8);
+                pos += (start + len).next_multiple_of(align);
             }
         }
     }
-}
-
-/// Expand the efuse's raw contents (a log of blocks: a one- or two-byte header with the block's
-/// number and which of its four words follow, then those words; later ones win) into the map
-/// drivers use. Bytes nobody programmed read 0xFF.
-pub fn expand_efuse(raw: &[u8], log_len: usize) -> Option<Vec<u8>> {
-    let mut map = vec![0xFFu8; log_len];
-    let mut i = 0;
-    while i + 1 < raw.len() {
-        let (h1, h2) = (raw[i], raw[i + 1]);
-        if h1 == 0xFF || (h1 & 0x1F == 0x0F && h2 == 0xFF) {
-            break;
-        }
-        let (block, skip) = if h1 & 0x1F == 0x0F {
-            i += 2;
-            ((h2 as usize & 0xF0) >> 1 | h1 as usize >> 5, h2 & 0xF)
-        } else {
-            i += 1;
-            (h1 as usize >> 4, h1 & 0xF)
-        };
-        for word in 0..4 {
-            if skip & (1 << word) != 0 {
-                continue;
-            }
-            let at = block * 8 + word * 2;
-            map.get_mut(at..at + 2)?.copy_from_slice(raw.get(i..i + 2)?);
-            i += 2;
-        }
-    }
-    Some(map)
 }
