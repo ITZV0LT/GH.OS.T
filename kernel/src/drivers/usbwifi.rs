@@ -3,7 +3,7 @@
 //!
 //! Dongles are recognized by their USB IDs: they all use vendor protocols, so nothing in their
 //! descriptors says what they are. Chips GH.OS.T has no driver for yet are still listed, so the
-//! boot log can say what was plugged in ("TP-Link Archer T9UH: RTL8814AU, not supported yet")
+//! boot log can say what was plugged in ("TP-Link Archer T1U: MT7610U, not supported yet")
 //! instead of an anonymous ID.
 
 use super::xhci::UsbLink;
@@ -53,7 +53,7 @@ impl Chip {
     pub fn supported(self) -> bool {
         matches!(
             self,
-            Chip::Rtl8188eu | Chip::Rtl8821cu | Chip::Rtl8822bu | Chip::Rtl8821au | Chip::Rtl8812au | Chip::Rtl8192eu | Chip::Rtl8192cu | Chip::Mt7601u | Chip::Mt7612u | Chip::Rt2800 | Chip::Ar9271
+            Chip::Rtl8188eu | Chip::Rtl8821cu | Chip::Rtl8822bu | Chip::Rtl8821au | Chip::Rtl8812au | Chip::Rtl8814au | Chip::Rtl8192eu | Chip::Rtl8192cu | Chip::Mt7601u | Chip::Mt7612u | Chip::Rt2800 | Chip::Ar9271
         )
     }
 }
@@ -175,9 +175,21 @@ const KNOWN: &[(u16, u16, &str, Chip)] = &[
     (0x2019, 0xAB30, "Planex (RTL8812AU)", Chip::Rtl8812au),
     (0x20F4, 0x805B, "TRENDnet (RTL8812AU)", Chip::Rtl8812au),
     (0x2604, 0x0012, "Tenda (RTL8812AU)", Chip::Rtl8812au),
-    // RTL8814AU (not supported yet)
+    // RTL8814AU (Linux rtw88)
     (0x2357, 0x0106, "TP-Link Archer T9UH", Chip::Rtl8814au),
     (0x0BDA, 0x8813, "Realtek RTL8814AU", Chip::Rtl8814au),
+    (0x0B05, 0x1817, "ASUS USB-AC68", Chip::Rtl8814au),
+    (0x0B05, 0x1852, "ASUS USB-AC68", Chip::Rtl8814au),
+    (0x0B05, 0x1853, "ASUS USB-AC68", Chip::Rtl8814au),
+    (0x0846, 0x9054, "Netgear A7000", Chip::Rtl8814au),
+    (0x2001, 0x331A, "D-Link DWA-192", Chip::Rtl8814au),
+    (0x20F4, 0x809A, "TRENDnet TEW-809UB", Chip::Rtl8814au),
+    (0x20F4, 0x809B, "TRENDnet TEW-809UB", Chip::Rtl8814au),
+    (0x7392, 0xA834, "Edimax EW-7833UAC", Chip::Rtl8814au),
+    (0x7392, 0xA833, "Edimax EW-7833UAC", Chip::Rtl8814au),
+    (0x056E, 0x400B, "Elecom Wi-Fi 5 dongle", Chip::Rtl8814au),
+    (0x056E, 0x400D, "Elecom Wi-Fi 5 dongle", Chip::Rtl8814au),
+    (0x0E66, 0x0026, "Hawking Wi-Fi 5 dongle", Chip::Rtl8814au),
     // RTL8188CU / RTL8192CU (FreeBSD rtwn)
     (0x0BDA, 0x8176, "Realtek RTL8188CU", Chip::Rtl8192cu),
     (0x0BDA, 0x8170, "Realtek RTL8188CU", Chip::Rtl8192cu),
@@ -606,7 +618,9 @@ pub fn start(link: UsbLink) {
     *DONGLE.lock() = Some(Dongle { name: name.into(), vid: link.vid, pid: link.pid, chip, error: None, id: link.id() });
     let r = match chip {
         Chip::Rtl8188eu => super::rtl8188e::start_usb(link, name),
-        Chip::Rtl8821cu | Chip::Rtl8822bu => super::rtw88::start_usb(link, name, chip == Chip::Rtl8822bu),
+        Chip::Rtl8821cu => super::rtw88::start_usb(link, name, super::rtw88::UsbChip::Rtl8821cu),
+        Chip::Rtl8822bu => super::rtw88::start_usb(link, name, super::rtw88::UsbChip::Rtl8822bu),
+        Chip::Rtl8814au => super::rtw88::start_usb(link, name, super::rtw88::UsbChip::Rtl8814au),
         Chip::Rtl8821au | Chip::Rtl8812au => super::rtw88::xxa::start_usb(link, name, chip == Chip::Rtl8812au),
         Chip::Rtl8192eu | Chip::Rtl8192cu => super::rtl8192::start_usb(link, name, chip == Chip::Rtl8192eu),
         Chip::Mt7601u => super::mt7601u::start_usb(link, name),

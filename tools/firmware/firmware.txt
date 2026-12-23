@@ -17,6 +17,7 @@ rtl8192eu_nic.bin                   b15bc955fba2fc3abc093affe62c9f7284a0b84d4f13
 rtw8822b_fw.bin                     a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418  rtw88/rtw8822b_fw.bin
 rtw8821a_fw.bin                     4693ece655044d96f81bd3f3e8db14dc352b493219c4fd0a75788a6fbd9eac3c  rtw88/rtw8821a_fw.bin
 rtw8812a_fw.bin                     abdcca4e8bf76ebfba23d433de310ffefebd0ff9d01990639d4cd9602b32b71a  rtw88/rtw8812a_fw.bin
+rtw8814a_fw.bin                     aa6bf9d62b2d2d8a37254fd6d917ba2839888cdedc21850d4481874cb1d3d7cb  rtw88/rtw8814a_fw.bin
 mt7601u.bin                         4511b1d840e22aea2bf5fdca419c91c0d94cbfb291b9ac4f8be6d9100d1a7046  mediatek/mt7601u.bin
 mt7662u.bin                         527dc38380b698330a6f5300bfd70278c45c0b6c60596e6ef6ac9828a84628fb  mediatek/mt7662u.bin
 mt7662u_rom_patch.bin               3c358bb8feebfa124e809891a9d8efc27c69efa8a3169f3061f625f6b25d2870  mediatek/mt7662u_rom_patch.bin

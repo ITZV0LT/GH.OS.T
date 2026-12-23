@@ -161,6 +161,13 @@ CHIPS = {
                    ('AGC_DIFF_LB', 'rtw8812a_agc_diff_lb'), ('AGC_DIFF_HB', 'rtw8812a_agc_diff_hb'),
                    ('RF_A', 'rtw8812a_rf_a'), ('RF_B', 'rtw8812a_rf_b')],
     },
+    '8814a': {
+        'chip_c': 'rtw8814a_table.c', 'table_c': 'rtw8814a_table.c', 'usb_only': True, 'years': '2025',
+        'on': 'card_enable_flow_8814a', 'off': 'card_disable_flow_8814a',
+        'tables': [('MAC', 'rtw8814a_mac'), ('BB', 'rtw8814a_bb'), ('AGC', 'rtw8814a_agc'),
+                   ('RF_A', 'rtw8814a_rf_a'), ('RF_B', 'rtw8814a_rf_b'), ('RF_C', 'rtw8814a_rf_c'),
+                   ('RF_D', 'rtw8814a_rf_d')],
+    },
 }
 
 
