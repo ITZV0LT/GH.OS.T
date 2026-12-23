@@ -1,4 +1,6 @@
-//! Tor link protocol (v4/v5) and a single 3-hop circuit with layered relay crypto and streams.
+//! Tor link protocol (v4/v5), 3-hop circuits with layered relay crypto, and their streams.
+//! Nothing here waits except [`Chan::open`]: cells are handled as they arrive, so any number of
+//! circuits and streams share one connection to the entry relay.
 
 use crate::Link;
 use alloc::boxed::Box;
@@ -18,7 +20,6 @@ pub const PAYLOAD: usize = 509;
 pub const RELAY_DATA_MAX: usize = 498;
 
 // cell commands
-const PADDING: u8 = 0;
 const RELAY: u8 = 3;
 const DESTROY: u8 = 4;
 const NETINFO: u8 = 8;
@@ -34,6 +35,7 @@ const R_DATA: u8 = 2;
 const R_END: u8 = 3;
 const R_CONNECTED: u8 = 4;
 const R_SENDME: u8 = 5;
+const R_TRUNCATED: u8 = 9;
 const R_EXTEND2: u8 = 14;
 const R_EXTENDED2: u8 = 15;
 
@@ -71,9 +73,7 @@ struct Ntor {
 }
 
 impl Ntor {
-    fn new(rand: &mut dyn FnMut(&mut [u8]), target: &HopTarget) -> Ntor {
-        let mut seed = [0u8; 32];
-        rand(&mut seed);
+    fn new(seed: [u8; 32], target: &HopTarget) -> Ntor {
         let x = x25519_dalek::StaticSecret::from(seed);
         let big_x = x25519_dalek::PublicKey::from(&x).to_bytes();
         Ntor { x, big_x, id: target.rsa_id, b: target.ntor_key }
@@ -135,53 +135,180 @@ impl Ntor {
     }
 }
 
-#[derive(Default)]
+/// Data cells one circuit may have on the way before the other side must acknowledge some
+/// (and how many each acknowledgement covers); the same for one stream.
+const CIRC_WINDOW: i32 = 1000;
+const CIRC_STEP: i32 = 100;
+const STREAM_WINDOW: i32 = 500;
+const STREAM_STEP: i32 = 50;
+/// A stream whose reader is this far behind gets no more acknowledgements until it catches up.
+const READER_BEHIND: usize = 512 * 1024;
+/// Bytes that may wait in the link before streams stop writing.
+const LINK_BACKLOG: usize = 32 * 1024;
+
 pub struct StreamState {
-    pub buf: VecDeque<u8>,
+    buf: VecDeque<u8>,
     pub connected: bool,
     pub ended: Option<u8>,
-    recv_since_sendme: u32,
+    unacked: i32,
+    window: i32,
 }
 
-pub struct Circuit {
+impl StreamState {
+    /// Connected, open, and everything that arrived was read.
+    pub fn idle(&self) -> bool {
+        self.connected && self.ended.is_none() && self.buf.is_empty()
+    }
+}
+
+/// The connection to the entry relay. Every circuit runs over it, so only the first page
+/// pays for its handshakes.
+pub struct Chan {
     link: Box<dyn Link>,
-    circ_id: u32,
-    hops: Vec<Hop>,
-    pub streams: BTreeMap<u16, StreamState>,
-    next_stream: u16,
-    circ_recv: u32,
+    /// Bytes received that don't make a whole cell yet.
+    inbuf: Vec<u8>,
+    pos: usize,
+    out: Vec<u8>,
     pub dead: Option<String>,
 }
 
-fn read_exact(link: &mut dyn Link, buf: &mut [u8]) -> Result<(), String> {
-    let mut got = 0;
-    while got < buf.len() {
-        let n = link.recv(&mut buf[got..])?;
-        if n == 0 {
-            return Err("the relay closed the connection".into());
+type Cell = (u32, u8, Vec<u8>);
+
+impl Chan {
+    /// The link handshake on a fresh TLS connection to `first` (waits for the relay).
+    pub fn open(link: Box<dyn Link>, first: &HopTarget, now: u64) -> Result<Chan, String> {
+        let mut ch = Chan { link, inbuf: Vec::new(), pos: 0, out: Vec::new(), dead: None };
+        // VERSIONS uses 2-byte circuit IDs
+        ch.link.send(&[0, 0, VERSIONS, 0, 4, 0, 4, 0, 5])?;
+        while ch.inbuf.len() < 5 || ch.inbuf.len() < 5 + u16::from_be_bytes([ch.inbuf[3], ch.inbuf[4]]) as usize {
+            ch.fill(true)?;
         }
-        got += n;
+        if ch.inbuf[2] != VERSIONS {
+            return Err("the relay didn't answer VERSIONS".into());
+        }
+        let len = 5 + u16::from_be_bytes([ch.inbuf[3], ch.inbuf[4]]) as usize;
+        if !ch.inbuf[5..len].chunks(2).any(|v| v == [0, 4] || v == [0, 5]) {
+            return Err("the relay doesn't speak link protocol 4 or 5".into());
+        }
+        ch.pos = len;
+        let tls_hash = ch.link.peer_cert_sha256().ok_or("no TLS certificate from the relay")?;
+        // CERTS, AUTH_CHALLENGE, NETINFO
+        let mut got_certs = false;
+        loop {
+            let Some((_, cmd, p)) = ch.next(true)? else { continue };
+            match cmd {
+                CERTS => {
+                    check_certs(&p, &tls_hash, first.ed_id.as_ref(), (now / 3600) as u32)?;
+                    got_certs = true;
+                }
+                NETINFO => break,
+                _ => {}
+            }
+        }
+        if !got_certs {
+            return Err("the relay didn't authenticate".into());
+        }
+        let mut ni = Vec::new();
+        ni.extend_from_slice(&(now as u32).to_be_bytes());
+        ni.extend_from_slice(&[4, 4]);
+        ni.extend_from_slice(&first.ip);
+        ni.push(0);
+        ch.link.send(&fixed_cell(0, NETINFO, &ni))?;
+        Ok(ch)
     }
-    Ok(())
+
+    /// Take in what has arrived (`wait`: until something has). False: nothing yet.
+    fn fill(&mut self, wait: bool) -> Result<bool, String> {
+        if self.pos > 0 {
+            self.inbuf.drain(..self.pos);
+            self.pos = 0;
+        }
+        let old = self.inbuf.len();
+        self.inbuf.resize(old + 16 * 1024, 0);
+        let r = self.link.recv(&mut self.inbuf[old..], wait);
+        self.inbuf.truncate(old + r.as_ref().ok().copied().flatten().unwrap_or(0));
+        match r? {
+            Some(0) => Err("the relay closed the connection".into()),
+            Some(_) => Ok(true),
+            None => Ok(false),
+        }
+    }
+
+    /// A whole cell from the buffer (link protocol 4+: 4-byte circuit IDs).
+    fn buffered(&mut self) -> Option<Cell> {
+        let b = &self.inbuf[self.pos..];
+        if b.len() < 5 {
+            return None;
+        }
+        let circ = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        let cmd = b[4];
+        let (at, len) = if cmd == VERSIONS || cmd >= 128 {
+            if b.len() < 7 {
+                return None;
+            }
+            (7, u16::from_be_bytes([b[5], b[6]]) as usize)
+        } else {
+            (5, PAYLOAD)
+        };
+        let p = b.get(at..at + len)?.to_vec();
+        self.pos += at + len;
+        Some((circ, cmd, p))
+    }
+
+    fn next(&mut self, wait: bool) -> Result<Option<Cell>, String> {
+        loop {
+            if let Some(c) = self.buffered() {
+                return Ok(Some(c));
+            }
+            if !self.fill(wait)? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// The next cell that has arrived, if any.
+    pub fn poll(&mut self) -> Option<Cell> {
+        if self.dead.is_some() {
+            return None;
+        }
+        match self.next(false) {
+            Ok(c) => c,
+            Err(e) => {
+                self.dead = Some(e);
+                None
+            }
+        }
+    }
+
+    /// Send the cells queued since the last flush, together.
+    pub fn flush(&mut self) {
+        if !self.out.is_empty() && self.dead.is_none() {
+            if let Err(e) = self.link.send(&self.out) {
+                self.dead = Some(e);
+            }
+        }
+        self.out.clear();
+    }
+
+    fn full(&self) -> bool {
+        self.out.len() + self.link.backlog() >= LINK_BACKLOG
+    }
 }
 
-/// Read one cell (link protocol v4+: 4-byte circuit IDs). Returns (circ id, command, payload).
-fn read_cell(link: &mut dyn Link) -> Result<(u32, u8, Vec<u8>), String> {
-    let mut h = [0u8; 5];
-    read_exact(link, &mut h)?;
-    let circ = u32::from_be_bytes([h[0], h[1], h[2], h[3]]);
-    let cmd = h[4];
-    if cmd == VERSIONS || cmd >= 128 {
-        let mut l = [0u8; 2];
-        read_exact(link, &mut l)?;
-        let mut p = vec![0u8; u16::from_be_bytes(l) as usize];
-        read_exact(link, &mut p)?;
-        Ok((circ, cmd, p))
-    } else {
-        let mut p = vec![0u8; PAYLOAD];
-        read_exact(link, &mut p)?;
-        Ok((circ, cmd, p))
-    }
+/// One path through the network, over a [`Chan`]. It's built step by step as answers arrive
+/// ([`Circuit::on_cell`]).
+pub struct Circuit {
+    pub id: u32,
+    hops: Vec<Hop>,
+    /// The key exchange under way with the next hop.
+    hs: Option<Ntor>,
+    /// Hops still to add, with the random seed for each one's key exchange.
+    path: VecDeque<(HopTarget, [u8; 32])>,
+    pub streams: BTreeMap<u16, StreamState>,
+    next_stream: u16,
+    received: u32,
+    window: i32,
+    pub dead: Option<String>,
 }
 
 fn fixed_cell(circ: u32, cmd: u8, payload: &[u8]) -> Vec<u8> {
@@ -265,75 +392,50 @@ fn check_certs(payload: &[u8], tls_cert_sha256: &[u8; 32], expect_ed: Option<&[u
 }
 
 impl Circuit {
-    /// Do the link handshake on a fresh TLS connection to `first` and create the circuit's
-    /// first hop.
-    pub fn create(mut link: Box<dyn Link>, first: &HopTarget, now: u64, rand: &mut dyn FnMut(&mut [u8])) -> Result<Circuit, String> {
-        // VERSIONS uses 2-byte circuit IDs
-        link.send(&[0, 0, VERSIONS, 0, 4, 0, 4, 0, 5])?;
-        let mut h = [0u8; 5];
-        read_exact(link.as_mut(), &mut h)?;
-        if h[2] != VERSIONS {
-            return Err("the relay didn't answer VERSIONS".into());
-        }
-        let mut vers = vec![0u8; u16::from_be_bytes([h[3], h[4]]) as usize];
-        read_exact(link.as_mut(), &mut vers)?;
-        if !vers.chunks(2).any(|v| v == [0, 4] || v == [0, 5]) {
-            return Err("the relay doesn't speak link protocol 4 or 5".into());
-        }
-        let tls_hash = link.peer_cert_sha256().ok_or("no TLS certificate from the relay")?;
-        // CERTS, AUTH_CHALLENGE, NETINFO
-        let mut got_certs = false;
-        loop {
-            let (_, cmd, p) = read_cell(link.as_mut())?;
-            match cmd {
-                CERTS => {
-                    check_certs(&p, &tls_hash, first.ed_id.as_ref(), (now / 3600) as u32)?;
-                    got_certs = true;
-                }
-                NETINFO => break,
-                _ => {}
-            }
-        }
-        if !got_certs {
-            return Err("the relay didn't authenticate".into());
-        }
-        let mut ni = Vec::new();
-        ni.extend_from_slice(&(now as u32).to_be_bytes());
-        ni.extend_from_slice(&[4, 4]);
-        ni.extend_from_slice(&first.ip);
-        ni.push(0);
-        link.send(&fixed_cell(0, NETINFO, &ni))?;
-        // CREATE2 (circuit IDs we pick have the high bit set)
+    /// Start building a circuit through `path` (entry relay first) over `ch`.
+    pub fn launch(ch: &mut Chan, path: &[HopTarget], rand: &mut dyn FnMut(&mut [u8])) -> Circuit {
+        let mut hops: VecDeque<(HopTarget, [u8; 32])> = path
+            .iter()
+            .map(|t| {
+                let mut seed = [0u8; 32];
+                rand(&mut seed);
+                (t.clone(), seed)
+            })
+            .collect();
+        let (first, seed) = hops.pop_front().expect("a path has relays");
+        // circuit IDs we pick have the high bit set
         let mut cid = [0u8; 4];
         rand(&mut cid);
-        let circ_id = u32::from_be_bytes(cid) | 0x8000_0000;
-        let nt = Ntor::new(rand, first);
+        let id = u32::from_be_bytes(cid) | 0x8000_0000;
+        let nt = Ntor::new(seed, &first);
         let mut c2 = vec![0, 2, 0, 84];
         c2.extend_from_slice(&nt.onionskin());
-        link.send(&fixed_cell(circ_id, CREATE2, &c2))?;
-        let hop = loop {
-            let (c, cmd, p) = read_cell(link.as_mut())?;
-            if c != circ_id {
-                continue;
-            }
-            match cmd {
-                CREATED2 => {
-                    let len = u16::from_be_bytes([p[0], p[1]]) as usize;
-                    break nt.finish(&p[2..2 + len.min(p.len() - 2)])?;
-                }
-                DESTROY => return Err(alloc::format!("the guard refused the circuit (reason {})", p[0])),
-                _ => {}
-            }
-        };
-        Ok(Circuit { link, circ_id, hops: vec![hop], streams: BTreeMap::new(), next_stream: 1, circ_recv: 0, dead: None })
+        ch.out.extend_from_slice(&fixed_cell(id, CREATE2, &c2));
+        ch.flush();
+        Circuit { id, hops: Vec::new(), hs: Some(nt), path: hops, streams: BTreeMap::new(), next_stream: 1, received: 0, window: CIRC_WINDOW, dead: None }
     }
 
-    /// Extend the circuit by one hop.
-    pub fn extend(&mut self, to: &HopTarget, rand: &mut dyn FnMut(&mut [u8])) -> Result<(), String> {
-        let nt = Ntor::new(rand, to);
+    /// Every hop is in place.
+    pub fn ready(&self) -> bool {
+        self.dead.is_none() && self.hs.is_none() && self.path.is_empty()
+    }
+
+    fn hop_done(&mut self, ch: &mut Chan, reply: &[u8]) -> Result<(), String> {
+        let nt = self.hs.take().ok_or("unexpected handshake reply")?;
+        let len = u16::from_be_bytes([reply[0], reply[1]]) as usize;
+        let hop = nt.finish(reply.get(2..2 + len).ok_or("short handshake reply")?)?;
+        self.hops.push(hop);
+        if let Some((to, seed)) = self.path.pop_front() {
+            self.extend(ch, &to, seed);
+        }
+        Ok(())
+    }
+
+    /// Ask the last hop to extend the circuit to `to`.
+    fn extend(&mut self, ch: &mut Chan, to: &HopTarget, seed: [u8; 32]) {
+        let nt = Ntor::new(seed, to);
         let mut body = Vec::new();
-        let n_spec = if to.ed_id.is_some() { 3 } else { 2 };
-        body.push(n_spec);
+        body.push(if to.ed_id.is_some() { 3 } else { 2 });
         body.extend_from_slice(&[0, 6]);
         body.extend_from_slice(&to.ip);
         body.extend_from_slice(&to.port.to_be_bytes());
@@ -345,27 +447,11 @@ impl Circuit {
         }
         body.extend_from_slice(&[0, 2, 0, 84]);
         body.extend_from_slice(&nt.onionskin());
-        self.send_relay(R_EXTEND2, 0, &body, true)?;
-        loop {
-            let (cmd, _, data) = self.recv_relay()?;
-            match cmd {
-                R_EXTENDED2 => {
-                    let len = u16::from_be_bytes([data[0], data[1]]) as usize;
-                    let hop = nt.finish(&data[2..2 + len.min(data.len() - 2)])?;
-                    self.hops.push(hop);
-                    return Ok(());
-                }
-                R_END | 0xFF => return Err("the relay couldn't extend the circuit".into()),
-                _ => {}
-            }
-        }
+        self.hs = Some(nt);
+        self.send_relay(ch, R_EXTEND2, 0, &body, true);
     }
 
-    pub fn hops(&self) -> usize {
-        self.hops.len()
-    }
-
-    fn send_relay(&mut self, cmd: u8, stream: u16, data: &[u8], early: bool) -> Result<(), String> {
+    fn send_relay(&mut self, ch: &mut Chan, cmd: u8, stream: u16, data: &[u8], early: bool) {
         let mut p = vec![0u8; PAYLOAD];
         p[0] = cmd;
         p[3..5].copy_from_slice(&stream.to_be_bytes());
@@ -379,139 +465,166 @@ impl Circuit {
         for h in self.hops.iter_mut().rev() {
             h.kf.apply_keystream(&mut p);
         }
-        let cell = fixed_cell(self.circ_id, if early { RELAY_EARLY } else { RELAY }, &p);
-        self.link.send(&cell)
+        ch.out.extend_from_slice(&fixed_cell(self.id, if early { RELAY_EARLY } else { RELAY }, &p));
     }
 
-    /// Receive the next relay cell for this circuit: (relay command, stream id, data).
-    fn recv_relay(&mut self) -> Result<(u8, u16, Vec<u8>), String> {
-        loop {
-            let (c, cmd, mut p) = read_cell(self.link.as_mut())?;
-            if c != self.circ_id {
-                continue;
-            }
-            match cmd {
-                RELAY | RELAY_EARLY => {}
-                DESTROY => {
-                    let why = alloc::format!("the circuit was closed by the network (reason {})", p[0]);
-                    self.dead = Some(why.clone());
-                    return Err(why);
-                }
-                PADDING => continue,
-                _ => continue,
-            }
-            for i in 0..self.hops.len() {
-                self.hops[i].kb.apply_keystream(&mut p);
-                if p[1] == 0 && p[2] == 0 {
-                    let mut check = p.clone();
-                    check[5..9].fill(0);
-                    let mut db = self.hops[i].db.clone();
-                    db.update(&check);
-                    let full = db.clone().finalize();
-                    if full[..4] == p[5..9] {
-                        self.hops[i].db = db;
-                        let stream = u16::from_be_bytes([p[3], p[4]]);
-                        let len = (u16::from_be_bytes([p[9], p[10]]) as usize).min(RELAY_DATA_MAX);
-                        let data = p[11..11 + len].to_vec();
-                        if p[0] == R_DATA {
-                            self.count_data(stream, &full)?;
-                        }
-                        return Ok((p[0], stream, data));
-                    }
-                }
-            }
-            return Err("a relay cell failed to decrypt".into());
+    /// Handle one cell that arrived for this circuit. What it needs to answer is queued on `ch`.
+    pub fn on_cell(&mut self, ch: &mut Chan, cmd: u8, p: Vec<u8>) {
+        if self.dead.is_some() {
+            return;
+        }
+        if let Err(e) = self.handle(ch, cmd, p) {
+            self.kill(ch, e);
         }
     }
 
-    /// Flow control: authenticated circuit SENDMEs every 100 data cells, stream SENDMEs every 50.
-    fn count_data(&mut self, stream: u16, digest: &[u8]) -> Result<(), String> {
-        self.circ_recv += 1;
-        if self.circ_recv % 100 == 0 {
-            let mut body = vec![1u8, 0, 20];
-            body.extend_from_slice(&digest[..20]);
-            self.send_relay(R_SENDME, 0, &body, false)?;
+    fn handle(&mut self, ch: &mut Chan, cell: u8, mut p: Vec<u8>) -> Result<(), String> {
+        match cell {
+            CREATED2 if self.hops.is_empty() => return self.hop_done(ch, &p),
+            RELAY | RELAY_EARLY if !self.hops.is_empty() => {}
+            DESTROY => return Err(alloc::format!("the circuit was closed by the network (reason {})", p[0])),
+            _ => return Ok(()),
         }
-        let send_stream = match self.streams.get_mut(&stream) {
-            Some(s) => {
-                s.recv_since_sendme += 1;
-                if s.recv_since_sendme >= 50 {
-                    s.recv_since_sendme = 0;
-                    true
-                } else {
-                    false
+        let mut found = None;
+        for h in self.hops.iter_mut() {
+            h.kb.apply_keystream(&mut p);
+            if p[1] == 0 && p[2] == 0 {
+                let sent: [u8; 4] = [p[5], p[6], p[7], p[8]];
+                p[5..9].fill(0);
+                let mut db = h.db.clone();
+                db.update(&p);
+                let full = db.clone().finalize();
+                if full[..4] == sent {
+                    h.db = db;
+                    found = Some(full);
+                    break;
                 }
+                p[5..9].copy_from_slice(&sent);
             }
-            None => false,
-        };
-        if send_stream {
-            self.send_relay(R_SENDME, stream, &[], false)?;
         }
-        Ok(())
-    }
-
-    /// Handle one incoming relay cell (dispatch to streams).
-    pub fn pump(&mut self) -> Result<(), String> {
-        let (cmd, stream, data) = self.recv_relay()?;
-        let Some(s) = self.streams.get_mut(&stream) else { return Ok(()) };
+        let digest = found.ok_or("a relay cell failed to decrypt")?;
+        let (cmd, stream) = (p[0], u16::from_be_bytes([p[3], p[4]]));
+        let len = (u16::from_be_bytes([p[9], p[10]]) as usize).min(RELAY_DATA_MAX);
+        let data = &p[11..11 + len];
         match cmd {
-            R_CONNECTED => s.connected = true,
-            R_DATA => s.buf.extend(data.iter()),
-            R_END => s.ended = Some(*data.first().unwrap_or(&6)),
-            _ => {}
+            R_EXTENDED2 => return self.hop_done(ch, data),
+            R_TRUNCATED => return Err("the relay couldn't extend the circuit".into()),
+            R_SENDME if stream == 0 => self.window += CIRC_STEP,
+            R_DATA => {
+                // authenticated circuit acknowledgement every 100 data cells
+                self.received += 1;
+                if self.received % CIRC_STEP as u32 == 0 {
+                    let mut body = vec![1u8, 0, 20];
+                    body.extend_from_slice(&digest[..20]);
+                    self.send_relay(ch, R_SENDME, 0, &body, false);
+                }
+                if let Some(s) = self.streams.get_mut(&stream) {
+                    s.connected = true;
+                    s.buf.extend(data.iter());
+                    s.unacked += 1;
+                }
+                self.acknowledge(ch, stream);
+            }
+            _ => {
+                let Some(s) = self.streams.get_mut(&stream) else { return Ok(()) };
+                match cmd {
+                    R_CONNECTED => s.connected = true,
+                    R_END => s.ended = Some(*data.first().unwrap_or(&6)),
+                    R_SENDME => s.window += STREAM_STEP,
+                    _ => {}
+                }
+            }
         }
         Ok(())
     }
 
-    /// Open a stream to host:port (the exit resolves the name). Returns the stream id.
-    pub fn begin(&mut self, host: &str, port: u16) -> Result<u16, String> {
+    /// Stream acknowledgement: every 50 data cells, unless its reader is far behind.
+    fn acknowledge(&mut self, ch: &mut Chan, stream: u16) {
+        while let Some(s) = self.streams.get_mut(&stream) {
+            if s.unacked < STREAM_STEP || s.buf.len() > READER_BEHIND || s.ended.is_some() {
+                break;
+            }
+            s.unacked -= STREAM_STEP;
+            self.send_relay(ch, R_SENDME, stream, &[], false);
+        }
+    }
+
+    /// Ask the exit to connect to host:port (it resolves the name). Data may be written right
+    /// away: it travels behind the request, saving a round trip through the circuit.
+    pub fn begin(&mut self, ch: &mut Chan, host: &str, port: u16) -> u16 {
+        while self.streams.contains_key(&self.next_stream) || self.next_stream == 0 {
+            self.next_stream = self.next_stream.wrapping_add(1);
+        }
         let id = self.next_stream;
-        self.next_stream = self.next_stream.wrapping_add(1).max(1);
-        self.streams.insert(id, StreamState::default());
+        self.next_stream = self.next_stream.wrapping_add(1);
+        self.streams.insert(id, StreamState { buf: VecDeque::new(), connected: false, ended: None, unacked: 0, window: STREAM_WINDOW });
         let mut body = alloc::format!("{host}:{port}").into_bytes();
         body.push(0);
-        self.send_relay(R_BEGIN, id, &body, false)?;
-        loop {
-            self.pump()?;
-            let s = &self.streams[&id];
-            if s.connected {
-                return Ok(id);
-            }
-            if let Some(reason) = s.ended {
-                self.streams.remove(&id);
-                return Err(end_reason(reason));
-            }
-        }
+        body.extend_from_slice(&[0; 4]);
+        self.send_relay(ch, R_BEGIN, id, &body, false);
+        ch.flush();
+        id
     }
 
-    pub fn write(&mut self, stream: u16, data: &[u8]) -> Result<(), String> {
+    /// Send as much of `data` as the windows allow; returns how much was taken (0: try later).
+    pub fn write(&mut self, ch: &mut Chan, stream: u16, data: &[u8]) -> Result<usize, String> {
+        let mut sent = 0;
         for chunk in data.chunks(RELAY_DATA_MAX) {
-            self.send_relay(R_DATA, stream, chunk, false)?;
-        }
-        Ok(())
-    }
-
-    /// Read stream data; 0 = the stream ended.
-    pub fn read(&mut self, stream: u16, buf: &mut [u8]) -> Result<usize, String> {
-        loop {
             let s = self.streams.get_mut(&stream).ok_or("unknown stream")?;
-            if !s.buf.is_empty() {
-                let n = buf.len().min(s.buf.len());
-                for b in buf.iter_mut().take(n) {
-                    *b = s.buf.pop_front().unwrap();
-                }
-                return Ok(n);
+            if let Some(r) = s.ended {
+                return Err(end_reason(r));
             }
-            if s.ended.is_some() {
-                return Ok(0);
+            if s.window <= 0 || self.window <= 0 || ch.full() {
+                break;
             }
-            self.pump()?;
+            s.window -= 1;
+            self.window -= 1;
+            // the network acknowledges with the digest of every 100th cell; we trust the
+            // circuit's own integrity check here instead of comparing them
+            self.send_relay(ch, R_DATA, stream, chunk, false);
+            sent += chunk.len();
+        }
+        ch.flush();
+        Ok(sent)
+    }
+
+    /// Data that has arrived for a stream: None = nothing yet, 0 = the stream ended.
+    pub fn read(&mut self, ch: &mut Chan, stream: u16, buf: &mut [u8]) -> Result<Option<usize>, String> {
+        let s = self.streams.get_mut(&stream).ok_or("unknown stream")?;
+        if s.buf.is_empty() {
+            return match s.ended {
+                // 6 = finished normally
+                Some(r) if !s.connected && r != 6 => Err(end_reason(r)),
+                Some(_) => Ok(Some(0)),
+                None => Ok(None),
+            };
+        }
+        let n = buf.len().min(s.buf.len());
+        let (a, b) = s.buf.as_slices();
+        let k = n.min(a.len());
+        buf[..k].copy_from_slice(&a[..k]);
+        buf[k..n].copy_from_slice(&b[..n - k]);
+        s.buf.drain(..n);
+        self.acknowledge(ch, stream);
+        ch.flush();
+        Ok(Some(n))
+    }
+
+    pub fn close(&mut self, ch: &mut Chan, stream: u16) {
+        if let Some(s) = self.streams.remove(&stream) {
+            if s.ended.is_none() && self.dead.is_none() {
+                self.send_relay(ch, R_END, stream, &[6], false);
+                ch.flush();
+            }
         }
     }
 
-    pub fn close(&mut self, stream: u16) {
-        if self.streams.remove(&stream).is_some() && self.dead.is_none() {
-            let _ = self.send_relay(R_END, stream, &[6], false);
+    /// Tear the circuit down.
+    pub fn kill(&mut self, ch: &mut Chan, why: String) {
+        if self.dead.is_none() {
+            self.dead = Some(why);
+            ch.out.extend_from_slice(&fixed_cell(self.id, DESTROY, &[9]));
+            ch.flush();
         }
     }
 }

@@ -2,6 +2,7 @@
 //! of properties the layout engine understands.
 
 use super::html::{Dom, NodeId};
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -15,7 +16,39 @@ struct Compound {
     attrs: Vec<(String, Option<String>)>,
     /// Contains a pseudo-class we never match (:hover, :focus, ...).
     never: bool,
-    first_child: bool,
+    /// :root (the html element).
+    root: bool,
+    /// Position among the element's siblings, as (a, b) of a·n+b, counted from the start / end.
+    nth: Option<(i32, i32)>,
+    nth_last: Option<(i32, i32)>,
+    /// :not(...): none of these may match. :is(...) / :where(...): one of each list must.
+    nots: Vec<Compound>,
+    anys: Vec<Vec<Compound>>,
+}
+
+/// "odd", "even", "3", "2n+1", "-n+3" as (a, b).
+fn parse_nth(s: &str) -> Option<(i32, i32)> {
+    let s: String = s.to_ascii_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    match s.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    match s.split_once('n') {
+        Some((a, b)) => Some((
+            match a {
+                "" | "+" => 1,
+                "-" => -1,
+                a => a.parse().ok()?,
+            },
+            if b.is_empty() { 0 } else { b.trim_start_matches('+').parse().ok()? },
+        )),
+        None => Some((0, s.parse().ok()?)),
+    }
+}
+
+fn nth_matches((a, b): (i32, i32), pos: i32) -> bool {
+    if a == 0 { pos == b } else { (pos - b) % a == 0 && (pos - b) / a >= 0 }
 }
 
 #[derive(Clone, Debug)]
@@ -76,16 +109,45 @@ fn parse_compound(s: &str) -> Option<Compound> {
                 }
                 let name = ident(&mut i).to_ascii_lowercase();
                 if b.get(i) == Some(&b'(') {
-                    let e = s[i..].find(')').map(|e| e + i + 1).unwrap_or(b.len());
+                    // (up to the matching bracket)
+                    let (mut e, mut depth) = (i, 0);
+                    while e < b.len() {
+                        match b[e] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        e += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    let inner = s[i + 1..e].trim_end_matches(')').trim();
                     i = e;
-                    if name != "not" && name != "is" && name != "where" {
-                        c.never = true;
+                    let simple = !inner.contains([' ', '>', '+', '~', '(']);
+                    let list = || inner.split(',').filter_map(|p| parse_compound(p.trim())).collect::<Vec<_>>();
+                    match name.as_str() {
+                        "not" if simple => c.nots.extend(list()),
+                        "is" | "where" if simple => c.anys.push(list()),
+                        "not" => {}
+                        "nth-child" => match parse_nth(inner) {
+                            Some(n) => c.nth = Some(n),
+                            None => c.never = true,
+                        },
+                        "nth-last-child" => match parse_nth(inner) {
+                            Some(n) => c.nth_last = Some(n),
+                            None => c.never = true,
+                        },
+                        _ => c.never = true,
                     }
                     continue;
                 }
                 match name.as_str() {
-                    "link" | "root" | "any-link" => {}
-                    "first-child" => c.first_child = true,
+                    "link" | "any-link" | "enabled" | "defined" => {}
+                    "root" => c.root = true,
+                    "first-child" => c.nth = Some((0, 1)),
+                    "last-child" => c.nth_last = Some((0, 1)),
+                    "only-child" => (c.nth, c.nth_last) = (Some((0, 1)), Some((0, 1))),
                     _ => c.never = true,
                 }
             }
@@ -187,15 +249,19 @@ fn matches_compound(dom: &Dom, n: NodeId, c: &Compound) -> bool {
             _ => {}
         }
     }
-    if c.first_child {
-        let p = dom.nodes[n].parent;
-        if let Some(p) = p {
-            if dom.nodes[p].children.iter().copied().find(|&x| dom.is_element(x)) != Some(n) {
-                return false;
-            }
+    if c.root && dom.tag(n) != "html" {
+        return false;
+    }
+    if c.nth.is_some() || c.nth_last.is_some() {
+        let Some(p) = dom.nodes[n].parent else { return false };
+        let kids = &dom.nodes[p].children;
+        let at = kids.partition_point(|&x| x < n);
+        let count = |k: &[NodeId]| k.iter().filter(|&&x| dom.is_element(x)).count() as i32 + 1;
+        if c.nth.is_some_and(|f| !nth_matches(f, count(&kids[..at]))) || c.nth_last.is_some_and(|f| !nth_matches(f, count(&kids[(at + 1).min(kids.len())..]))) {
+            return false;
         }
     }
-    true
+    !c.nots.iter().any(|x| matches_compound(dom, n, x)) && c.anys.iter().all(|l| l.iter().any(|x| matches_compound(dom, n, x)))
 }
 
 fn matches(dom: &Dom, n: NodeId, sel: &Selector) -> bool {
@@ -211,13 +277,10 @@ fn matches(dom: &Dom, n: NodeId, sel: &Selector) -> bool {
             '>' => dom.nodes[n].parent.is_some_and(|p| rec(dom, p, &parts[1..])),
             '+' | '~' => {
                 let Some(p) = dom.nodes[n].parent else { return false };
-                let sibs: Vec<NodeId> = dom.nodes[p].children.iter().copied().filter(|&x| dom.is_element(x)).collect();
-                let pos = sibs.iter().position(|&x| x == n).unwrap_or(0);
-                if *comb == '+' {
-                    pos > 0 && rec(dom, sibs[pos - 1], &parts[1..])
-                } else {
-                    sibs[..pos].iter().any(|&s| rec(dom, s, &parts[1..]))
-                }
+                // (nodes are numbered in document order, so earlier siblings have lower ids)
+                let kids = &dom.nodes[p].children;
+                let mut before = kids[..kids.partition_point(|&x| x < n)].iter().rev().copied().filter(|&x| dom.is_element(x));
+                if *comb == '+' { before.next().is_some_and(|s| rec(dom, s, &parts[1..])) } else { before.any(|s| rec(dom, s, &parts[1..])) }
             }
             _ => {
                 let mut p = dom.nodes[n].parent;
@@ -254,9 +317,10 @@ pub fn parse_decls(s: &str) -> Vec<(String, String, bool)> {
     let mut v = Vec::new();
     for d in s.split(';') {
         if let Some((k, val)) = d.split_once(':') {
+            // (values are matched without regard to case; none of the ones we use have any)
             let k = k.trim().to_ascii_lowercase();
-            let mut val = val.trim().to_string();
-            let important = val.to_ascii_lowercase().ends_with("!important");
+            let mut val = val.trim().to_ascii_lowercase();
+            let important = val.ends_with("!important");
             if important {
                 val.truncate(val.len() - 10);
                 val = val.trim().to_string();
@@ -350,6 +414,9 @@ impl Sheet {
                 continue;
             }
             let decls = parse_decls(body);
+            if self.rules.len() % 64 == 0 {
+                crate::task::maybe_yield();
+            }
             let order = order_base + self.rules.len() as u32;
             self.rules.push(Rule { selectors, decls, order });
         }
@@ -638,7 +705,7 @@ big{font-size:1.17em}
 sub,sup{font-size:0.83em}
 a{color:#0b57d0;text-decoration:underline}
 hr{display:block;border-top:1px solid #c8c8c8;margin:0.5em 0}
-table{display:table}
+table{display:table;text-align:left}
 tr{display:table-row}
 td,th{display:table-cell;padding:2px 4px}
 caption{display:block;text-align:center}
@@ -649,20 +716,95 @@ center{text-align:center}
 mark{background-color:#ffff00}
 ";
 
-/// Computed styles for every node.
-pub fn compute(dom: &Dom, sheets: &[Sheet], vw: i32) -> Vec<Style> {
-    // gather candidate rules per element in a single pass
-    let mut styles: Vec<Style> = Vec::with_capacity(dom.nodes.len());
-    let mut flat: Vec<(&Selector, &Rule)> = Vec::new();
-    for s in sheets {
-        for r in &s.rules {
+/// Rules by what their rightmost part asks for, so an element only looks at the few that could
+/// match it instead of all of them.
+struct Index<'a> {
+    flat: Vec<(&'a Selector, &'a Rule)>,
+    ids: BTreeMap<&'a str, Vec<u32>>,
+    classes: BTreeMap<&'a str, Vec<u32>>,
+    tags: BTreeMap<&'a str, Vec<u32>>,
+    any: Vec<u32>,
+}
+
+impl<'a> Index<'a> {
+    fn new(sheets: &'a [Sheet]) -> Index<'a> {
+        let mut x = Index { flat: Vec::new(), ids: BTreeMap::new(), classes: BTreeMap::new(), tags: BTreeMap::new(), any: Vec::new() };
+        for r in sheets.iter().flat_map(|s| &s.rules) {
             for sel in &r.selectors {
-                flat.push((sel, r));
+                if sel.parts.iter().any(|p| p.0.never) {
+                    continue;
+                }
+                let k = x.flat.len() as u32;
+                x.flat.push((sel, r));
+                let right = &sel.parts[0].0;
+                let list = if let Some(id) = &right.id {
+                    x.ids.entry(id).or_default()
+                } else if let Some(c) = right.classes.first() {
+                    x.classes.entry(c).or_default()
+                } else if let Some(t) = &right.tag {
+                    x.tags.entry(t).or_default()
+                } else {
+                    &mut x.any
+                };
+                list.push(k);
+            }
+        }
+        x
+    }
+}
+
+/// Custom properties (--name) set for the whole page: on :root, html or body. (Ones set further
+/// down count too, unless the page sets the same name at the top.)
+fn variables<'a>(dom: &Dom, sheets: &'a [Sheet]) -> BTreeMap<&'a str, &'a str> {
+    let top = [dom.find("html"), dom.find("body")];
+    let mut vars: BTreeMap<&str, (bool, u32, &str)> = BTreeMap::new();
+    for r in sheets.iter().flat_map(|s| &s.rules) {
+        if !r.decls.iter().any(|d| d.0.starts_with("--")) {
+            continue;
+        }
+        let spec = r.selectors.iter().filter(|s| top.iter().flatten().any(|&n| matches(dom, n, s))).map(|s| s.spec).max();
+        for (k, v, _) in r.decls.iter().filter(|d| d.0.starts_with("--")) {
+            let new = (spec.is_some(), spec.unwrap_or(0), v.as_str());
+            match vars.get_mut(k.as_str()) {
+                Some(old) if spec.is_some() && (new.0, new.1) >= (old.0, old.1) => *old = new,
+                Some(_) => {}
+                None => {
+                    vars.insert(k, new);
+                }
             }
         }
     }
-    // index by rightmost key for speed
+    vars.into_iter().map(|(k, v)| (k, v.2)).collect()
+}
+
+/// `v` with every var(--name, fallback) replaced; None if one has no value.
+fn with_variables(v: &str, vars: &BTreeMap<&str, &str>, depth: u32) -> Option<String> {
+    let Some(at) = v.find("var(") else { return Some(v.into()) };
+    if depth > 12 || v.len() > 4096 {
+        return None;
+    }
+    let mut open = 0;
+    let end = v[at..].char_indices().find_map(|(i, c)| {
+        open += (c == '(') as i32 - (c == ')') as i32;
+        (c == ')' && open == 0).then_some(at + i)
+    })?;
+    let (name, fallback) = match v[at + 4..end].split_once(',') {
+        Some((n, f)) => (n.trim(), Some(f.trim())),
+        None => (v[at + 4..end].trim(), None),
+    };
+    let value = vars.get(name).copied().filter(|x| !x.is_empty()).or(fallback)?;
+    with_variables(&alloc::format!("{}{}{}", &v[..at], value, &v[end + 1..]), vars, depth + 1)
+}
+
+/// Computed styles for every node.
+pub fn compute(dom: &Dom, sheets: &[Sheet], vw: i32) -> Vec<Style> {
+    let mut styles: Vec<Style> = Vec::with_capacity(dom.nodes.len());
+    let index = Index::new(sheets);
+    let vars = variables(dom, sheets);
     for n in 0..dom.nodes.len() {
+        if n % 64 == 0 {
+            crate::task::maybe_yield();
+        }
         let parent_style = dom.nodes[n].parent.map(|p| styles[p].clone()).unwrap_or_else(Style::root);
         let mut st = parent_style.inherit();
         if !dom.is_element(n) {
@@ -673,35 +815,45 @@ pub fn compute(dom: &Dom, sheets: &[Sheet], vw: i32) -> Vec<Style> {
         let id = dom.attr(n, "id");
         let cls = dom.attr(n, "class").unwrap_or("");
         let mut matched: Vec<(u32, u32, bool, &Vec<(String, String, bool)>)> = Vec::new();
-        for (sel, rule) in &flat {
-            let right = &sel.parts[0].0;
-            if right.tag.as_deref().is_some_and(|t| t != tag) || right.id.as_deref().is_some_and(|i| Some(i) != id) || right.classes.iter().any(|c| !cls.split_ascii_whitespace().any(|x| x == c)) {
-                continue;
-            }
+        let by_id = id.and_then(|i| index.ids.get(i));
+        let by_class = cls.split_ascii_whitespace().filter_map(|c| index.classes.get(c));
+        let by_tag = index.tags.get(tag);
+        for &k in by_id.into_iter().chain(by_class).chain(by_tag).chain([&index.any]).flatten() {
+            let (sel, rule) = index.flat[k as usize];
             if matches(dom, n, sel) {
                 matched.push((sel.spec, rule.order, false, &rule.decls));
             }
         }
         matched.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         let inline = dom.attr(n, "style").map(parse_decls).unwrap_or_default();
+        let apply = |st: &mut Style, k: &str, v: &str| {
+            if k.starts_with("--") {
+            } else if v.contains("var(") {
+                if let Some(v) = with_variables(v, &vars, 0) {
+                    apply(st, &parent_style, k, v.trim(), vw);
+                }
+            } else {
+                apply(st, &parent_style, k, v, vw);
+            }
+        };
         // presentational attributes
         apply_attrs(dom, n, &mut st, vw);
         for (_, _, _, decls) in &matched {
             for (k, v, imp) in decls.iter() {
                 if !imp {
-                    apply(&mut st, &parent_style, k, v, vw);
+                    apply(&mut st, k, v);
                 }
             }
         }
         for (k, v, imp) in &inline {
             if !imp {
-                apply(&mut st, &parent_style, k, v, vw);
+                apply(&mut st, k, v);
             }
         }
         for (_, _, _, decls) in &matched {
             for (k, v, imp) in decls.iter() {
                 if *imp {
-                    apply(&mut st, &parent_style, k, v, vw);
+                    apply(&mut st, k, v);
                 }
             }
         }
@@ -765,8 +917,7 @@ fn px(l: Len) -> i32 {
 }
 
 fn apply(st: &mut Style, parent: &Style, k: &str, v: &str, vw: i32) {
-    let lv = v.to_ascii_lowercase();
-    let lv = lv.trim();
+    let lv = v;
     if lv == "inherit" {
         return;
     }
@@ -902,6 +1053,9 @@ fn apply(st: &mut Style, parent: &Style, k: &str, v: &str, vw: i32) {
             for part in lv.split_ascii_whitespace() {
                 if let Some(Some(c)) = parse_color(part) {
                     st.border_color = c;
+                } else if part == "transparent" {
+                    w = Some(0);
+                    break;
                 } else if let Some(Len::Px(p)) = parse_len(part, f, vw) {
                     w = Some(p.clamp(0, 20));
                 } else if part == "none" || part == "hidden" {
@@ -926,8 +1080,10 @@ fn apply(st: &mut Style, parent: &Style, k: &str, v: &str, vw: i32) {
             }
         }
         "border-color" => {
-            if let Some(Some(c)) = parse_color(lv.split_ascii_whitespace().next().unwrap_or("")) {
-                st.border_color = c;
+            match parse_color(lv.split_ascii_whitespace().next().unwrap_or("")) {
+                Some(Some(c)) => st.border_color = c,
+                Some(None) => st.border = [0; 4],
+                None => {}
             }
         }
         "border-radius" => {

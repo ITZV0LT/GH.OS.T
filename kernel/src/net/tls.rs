@@ -107,6 +107,14 @@ pub trait Transport {
     /// Read some bytes; 0 = end of stream.
     fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String>;
     fn write_all(&mut self, data: &[u8]) -> Result<(), String>;
+    /// Read what has arrived, without waiting: None = nothing yet.
+    fn try_read_some(&mut self, buf: &mut [u8]) -> Result<Option<usize>, String> {
+        self.read_some(buf).map(Some)
+    }
+    /// Still open, with nothing left to read (so another request can go over it)?
+    fn quiet(&mut self) -> bool {
+        false
+    }
 }
 
 impl Transport for TcpStream {
@@ -118,8 +126,16 @@ impl Transport for TcpStream {
         }
     }
     fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
-        embedded_io::Write::write_all(self, data).map_err(|e| alloc::format!("{e}"))?;
-        embedded_io::Write::flush(self).map_err(|e| alloc::format!("{e}"))
+        embedded_io::Write::write_all(self, data).map_err(|e| alloc::format!("{e}"))
+    }
+    fn try_read_some(&mut self, buf: &mut [u8]) -> Result<Option<usize>, String> {
+        match self.try_read(buf) {
+            Err(super::tcp::NetError::Closed) => Ok(Some(0)),
+            r => r.map_err(|e| alloc::format!("{e}")),
+        }
+    }
+    fn quiet(&mut self) -> bool {
+        TcpStream::quiet(self)
     }
 }
 
@@ -138,31 +154,29 @@ pub struct TlsStream {
 }
 
 impl TlsStream {
-    /// Handshake with `server_name` over an established TCP connection.
-    pub fn connect(tcp: TcpStream, server_name: &str, verify: Verify) -> Result<TlsStream, String> {
-        Self::connect_over(tcp, server_name, verify)
-    }
-
     /// Handshake over any transport (e.g. a Tor stream).
     pub fn connect_over<T: Transport + 'static>(io: T, server_name: &str, verify: Verify) -> Result<TlsStream, String> {
         let tcp: alloc::boxed::Box<dyn Transport> = alloc::boxed::Box::new(io);
         let name = ServerName::try_from(server_name.to_string()).map_err(|_| String::from("invalid server name"))?;
         let conn = UnbufferedClientConnection::new(config(verify)?, name).map_err(|e| describe(&e))?;
         let mut s = TlsStream { tcp, conn, inbuf: vec![0; 18 * 1024], inlen: 0, outbuf: vec![0; 18 * 1024], plain: Vec::new(), plain_pos: 0, eof: false, peer_certs: Vec::new() };
-        s.pump(None, true)?;
+        s.pump(None, true, true)?;
         if let Some(certs) = s.conn.peer_certificates() {
             s.peer_certs = certs.iter().map(|c| c.as_ref().to_vec()).collect();
         }
         Ok(s)
     }
 
-    fn fill(&mut self) -> Result<bool, String> {
+    /// Take in more bytes (`wait`: until there are some). Returns how many (0: the other side
+    /// is done), None if nothing has arrived.
+    fn fill(&mut self, wait: bool) -> Result<Option<usize>, String> {
         if self.inlen == self.inbuf.len() {
             self.inbuf.resize(self.inbuf.len() * 2, 0);
         }
-        let n = self.tcp.read_some(&mut self.inbuf[self.inlen..])?;
-        self.inlen += n;
-        Ok(n > 0)
+        let to = &mut self.inbuf[self.inlen..];
+        let n = if wait { Some(self.tcp.read_some(to)?) } else { self.tcp.try_read_some(to)? };
+        self.inlen += n.unwrap_or(0);
+        Ok(n)
     }
 
     fn send_out(&mut self, n: usize) -> Result<(), String> {
@@ -172,7 +186,8 @@ impl TlsStream {
 
     /// Drive the state machine. With `data`, encrypt and send it once possible (returns after
     /// sending). Without, run until the handshake is done (`handshake`) or plaintext arrived.
-    fn pump(&mut self, mut data: Option<&[u8]>, handshake: bool) -> Result<(), String> {
+    /// False: stopped because nothing more has arrived (only without `wait`).
+    fn pump(&mut self, mut data: Option<&[u8]>, handshake: bool, wait: bool) -> Result<bool, String> {
         loop {
             let mut got_plain = false;
             let (discard, action) = {
@@ -232,25 +247,29 @@ impl TlsStream {
             match action {
                 Action::Continue => {
                     if got_plain && data.is_none() && !handshake {
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
                 Action::Send(n) => self.send_out(n)?,
-                Action::SendThenDone(n) => return self.send_out(n),
+                Action::SendThenDone(n) => return self.send_out(n).map(|_| true),
                 Action::Read => {
-                    if !self.fill()? {
-                        self.eof = true;
-                        if handshake {
-                            return Err("the server closed the connection during the handshake".into());
+                    match self.fill(wait)? {
+                        None => return Ok(false),
+                        Some(0) => {
+                            self.eof = true;
+                            if handshake {
+                                return Err("the server closed the connection during the handshake".into());
+                            }
+                            return Ok(true);
                         }
-                        return Ok(());
+                        Some(_) => {}
                     }
                 }
                 Action::Done => {
                     if data.is_some() && self.eof {
                         return Err("connection closed".into());
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
             }
         }
@@ -262,28 +281,47 @@ impl TlsStream {
 
     pub fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
         for chunk in data.chunks(16 * 1024) {
-            self.pump(Some(chunk), false)?;
+            self.pump(Some(chunk), false, true)?;
         }
         Ok(())
     }
 
     /// Read decrypted bytes; 0 means the stream ended.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        Ok(self.read_or(buf, true)?.unwrap_or(0))
+    }
+
+    fn read_or(&mut self, buf: &mut [u8], wait: bool) -> Result<Option<usize>, String> {
         if self.plain_left_empty() {
             self.plain.clear();
             self.plain_pos = 0;
             if self.eof {
-                return Ok(0);
+                return Ok(Some(0));
             }
-            self.pump(None, false)?;
+            let more = self.pump(None, false, wait)?;
             if self.plain_left_empty() {
-                return Ok(0);
+                return Ok(if more { Some(0) } else { None });
             }
         }
         let n = buf.len().min(self.plain.len() - self.plain_pos);
         buf[..n].copy_from_slice(&self.plain[self.plain_pos..self.plain_pos + n]);
         self.plain_pos += n;
-        Ok(n)
+        Ok(Some(n))
+    }
+}
+
+impl Transport for TlsStream {
+    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        self.read(buf)
+    }
+    fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+        TlsStream::write_all(self, data)
+    }
+    fn try_read_some(&mut self, buf: &mut [u8]) -> Result<Option<usize>, String> {
+        self.read_or(buf, false)
+    }
+    fn quiet(&mut self) -> bool {
+        !self.eof && self.plain_left_empty() && self.inlen == 0 && self.tcp.quiet()
     }
 }
 

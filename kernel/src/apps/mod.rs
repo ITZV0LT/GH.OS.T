@@ -185,7 +185,7 @@ pub fn create(id: AppId, arg: Option<String>, sys: &mut Sys) -> Box<dyn App> {
             Box::new(t)
         }
         AppId::Editor => Box::new(editor::Editor::new(arg, sys)),
-        AppId::Browser => Box::new(browser::Browser::new(arg)),
+        AppId::Browser => Box::new(browser::Browser::new(arg, sys)),
         AppId::ImageViewer => Box::new(imageview::ImageViewer::new(arg, sys)),
         AppId::Installer => Box::new(installer::Installer::new(sys)),
         AppId::Run => Box::new(run::Run::new()),
@@ -312,6 +312,8 @@ pub enum AppCmd {
     NewTab(String),
     /// Music: add this file (or folder) to the playlist and play it.
     Enqueue(String),
+    /// Browser menu entries (its own numbers), with what they're about.
+    Browser(u32, String),
 }
 
 static TEXT_CLIP: spin::Mutex<String> = spin::Mutex::new(String::new());
@@ -328,6 +330,10 @@ pub fn clip_text() -> String {
 }
 
 pub enum AskThen {
+    /// New name for the bookmark with this address.
+    BookmarkName(String),
+    /// Address of a new shortcut on the browser's new-tab page.
+    Shortcut,
     /// Password for this Wi-Fi network.
     WifiPassword(String),
     Rename(String),

@@ -4,6 +4,7 @@
     python tools/vmctl/vmctl.py type "text"                     type text (PS/2 or USB keyboard)
     python tools/vmctl/vmctl.py keys ret meta_l-s ...           press keys (QEMU key names)
     python tools/vmctl/vmctl.py click X Y [right|double]        absolute pointer click (screen pixels; set VMCTL_SCREEN=1360x768 for other modes)
+    python tools/vmctl/vmctl.py drag X Y X2 Y2                  press, move there, let go
     python tools/vmctl/vmctl.py move X Y                        absolute pointer move
     python tools/vmctl/vmctl.py wheel X Y N                     scroll N notches (negative: up)
     python tools/vmctl/vmctl.py mouse DX DY                     relative mouse move
@@ -139,6 +140,12 @@ def main(a):
         for _ in range(n):
             ev += [button(b, True), "sleep", button(b, False), "sleep"]
         qmp(ev)
+    elif op == "drag":
+        x, y, x2, y2 = (int(v) for v in a[1:5])
+        ev = [abs_events(x, y), "sleep", button("left", True), "sleep"]
+        for k in range(1, 21):
+            ev += [abs_events(x + (x2 - x) * k // 20, y + (y2 - y) * k // 20), "sleep"]
+        qmp(ev + ["sleep", button("left", False)])
     elif op == "wheel":
         # wheel X Y N: N notches down (negative: up) with the pointer at X, Y
         n = int(a[3])

@@ -46,6 +46,17 @@ pub fn _print(args: fmt::Arguments) {
     let _ = SERIAL.lock().write_fmt(args);
 }
 
+/// Like klog, but only to the serial port, never to the log kept on the drive: for things that
+/// would say which sites someone visited.
+#[macro_export]
+macro_rules! private_log {
+    ($($arg:tt)*) => {{
+        $crate::serial::_print(format_args!("[ghost] "));
+        $crate::serial::_print(format_args!($($arg)*));
+        $crate::serial::_print(format_args!("\n"));
+    }};
+}
+
 #[macro_export]
 macro_rules! klog {
     ($($arg:tt)*) => {{

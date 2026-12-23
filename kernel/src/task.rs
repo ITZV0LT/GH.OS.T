@@ -141,6 +141,19 @@ pub fn maybe_yield() {
     }
 }
 
+/// A task with nothing to do but wait: keep looking for a moment (data comes in bursts), then
+/// let the desktop run. The more tasks wait, the shorter each one's look.
+pub fn idle() {
+    if !in_task() {
+        core::hint::spin_loop();
+        return;
+    }
+    let n = unsafe { (*core::ptr::addr_of!(TASKS)).len() } as u64;
+    if crate::time::ticks_to_us(crate::arch::rdtsc().saturating_sub(unsafe { RESUMED })) >= SLICE_US / n.max(1) {
+        yield_now();
+    }
+}
+
 /// Resume every task once (from the main loop). Each runs until it yields or finishes;
 /// finished tasks are removed. True if any task exists.
 pub fn run() -> bool {

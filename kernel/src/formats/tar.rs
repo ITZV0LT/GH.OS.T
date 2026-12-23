@@ -14,7 +14,8 @@ fn octal(field: &[u8]) -> u64 {
     if field.first().is_some_and(|b| b & 0x80 != 0) {
         return field[1..].iter().fold(0u64, |a, &b| (a << 8) | b as u64);
     }
-    field.iter().take_while(|&&b| b != 0 && b != b' ').fold(0u64, |a, &b| if b.is_ascii_digit() { a * 8 + (b - b'0') as u64 } else { a })
+    // (older archives pad with spaces in front)
+    field.iter().skip_while(|&&b| b == b' ').take_while(|&&b| b != 0 && b != b' ').fold(0u64, |a, &b| if b.is_ascii_digit() { a * 8 + (b - b'0') as u64 } else { a })
 }
 
 fn cstr(field: &[u8]) -> String {

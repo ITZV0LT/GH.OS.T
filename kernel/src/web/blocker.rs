@@ -426,6 +426,15 @@ fn engine() -> Option<Arc<Engine>> {
     }
 }
 
+/// Read the lists in the background, so the first page doesn't wait for them.
+pub fn warm_up() {
+    if ENGINE.lock().is_none() && !BUILDING.load(Ordering::Acquire) {
+        crate::task::spawn("filter lists", || {
+            engine();
+        });
+    }
+}
+
 fn hits(index: &[(u64, u32)], key: u64) -> impl Iterator<Item = u32> + '_ {
     let start = index.partition_point(|x| x.0 < key);
     index[start..].iter().take_while(move |x| x.0 == key).map(|x| x.1)

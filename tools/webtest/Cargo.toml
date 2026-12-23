@@ -1,0 +1,14 @@
+[package]
+name = "webtest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Host test bench for GH.OS.T's web engine: compiles the kernel's html/css/layout/paint unchanged."
+
+[dependencies]
+spin = "0.12.3"
+libm = "0.2.16"
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+
+[profile.release]
+debug = 1

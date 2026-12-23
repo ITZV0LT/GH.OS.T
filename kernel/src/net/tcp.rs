@@ -1,5 +1,5 @@
-//! Blocking TCP stream over smoltcp, implementing `embedded_io::{Read, Write}` so TLS can run
-//! on top of it.
+//! TCP stream over smoltcp, implementing `embedded_io::{Read, Write}` so TLS can run on top of
+//! it. Reads wait for data; writes only wait for room, never for the other side to confirm.
 
 use super::{NETS, primary, wait_on};
 use alloc::vec;
@@ -49,12 +49,19 @@ pub struct TcpStream {
 
 impl TcpStream {
     pub fn connect(ip: Ipv4Address, port: u16, timeout_ms: u64) -> Result<Self, NetError> {
+        Self::connect_with(ip, port, timeout_ms, 128 * 1024)
+    }
+
+    /// Connect with room for `window` bytes on their way to us (more suits a long, fast path).
+    pub fn connect_with(ip: Ipv4Address, port: u16, timeout_ms: u64, window: usize) -> Result<Self, NetError> {
         let (handle, iface) = {
             let mut nets = NETS.lock();
             let i = primary(&nets).ok_or(NetError::NoNetwork)?;
             let n = &mut nets[i];
-            let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; 64 * 1024]), tcp::SocketBuffer::new(vec![0; 16 * 1024]));
+            let mut s = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; window]), tcp::SocketBuffer::new(vec![0; 16 * 1024]));
             s.set_timeout(Some(smoltcp::time::Duration::from_millis(timeout_ms)));
+            // small requests go out at once instead of waiting for earlier ones to be confirmed
+            s.set_nagle_enabled(false);
             let local = 49152 + (super::rng::u64() % 16000) as u16;
             let cx = n.iface.context();
             if s.connect(cx, (IpAddress::Ipv4(ip), port), local).is_err() {
@@ -76,6 +83,51 @@ impl TcpStream {
             Some(Err(e)) => Err(e),
             None => Err(NetError::Timeout),
         }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut super::Net, SocketHandle) -> T) -> Option<T> {
+        let mut nets = NETS.lock();
+        nets.iter_mut().find(|n| n.driver == self.iface).map(|n| f(n, self.handle))
+    }
+
+    /// Read what has arrived: None = nothing yet, 0 = the other side is done.
+    pub fn try_read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, NetError> {
+        self.with(|n, h| {
+            let s = n.sockets.get_mut::<tcp::Socket>(h);
+            if s.can_recv() {
+                s.recv_slice(buf).map(Some).map_err(|_| NetError::Closed)
+            } else if !s.may_recv() {
+                Ok(Some(0))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap_or(Err(NetError::Closed))
+    }
+
+    /// Send what there's room for; returns how much that was.
+    pub fn try_write(&mut self, buf: &[u8]) -> Result<usize, NetError> {
+        self.with(|n, h| {
+            let s = n.sockets.get_mut::<tcp::Socket>(h);
+            if !s.may_send() {
+                return Err(NetError::Closed);
+            }
+            let k = if s.can_send() { s.send_slice(buf).map_err(|_| NetError::Closed)? } else { 0 };
+            if k > 0 {
+                n.poll();
+            }
+            Ok(k)
+        })
+        .unwrap_or(Err(NetError::Closed))
+    }
+
+    /// Still open both ways, with nothing waiting to be read?
+    pub fn quiet(&self) -> bool {
+        self.with(|n, h| {
+            let s = n.sockets.get_mut::<tcp::Socket>(h);
+            s.state() == tcp::State::Established && !s.can_recv()
+        })
+        .unwrap_or(false)
     }
 }
 
@@ -125,7 +177,9 @@ impl embedded_io::Write for TcpStream {
             if !s.may_send() {
                 Some(Err(NetError::Closed))
             } else if s.can_send() {
-                Some(s.send_slice(buf).map_err(|_| NetError::Closed))
+                let k = s.send_slice(buf).map_err(|_| NetError::Closed);
+                n.poll();
+                Some(k)
             } else {
                 None
             }
@@ -133,10 +187,10 @@ impl embedded_io::Write for TcpStream {
         .unwrap_or(Err(NetError::Timeout))
     }
 
+    /// Wait until the other side has confirmed everything (nothing needs this to make progress).
     fn flush(&mut self) -> Result<(), NetError> {
         let h = self.handle;
         wait_on(Some(self.iface), self.timeout_ms, |n| {
-            n.poll();
             let s = n.sockets.get_mut::<tcp::Socket>(h);
             (s.send_queue() == 0 || !s.may_send()).then_some(())
         })

@@ -178,3 +178,217 @@ pub fn panel(cv: &mut Canvas, th: &Theme, r: Rect) {
     cv.round_rect(r, th.radius, th.surface, alpha);
     cv.round_stroke(r, th.radius, th.border, 255);
 }
+
+/// A line of text being edited, with a caret, a selection and the clipboard.
+#[derive(Default, Clone)]
+pub struct LineEdit {
+    chars: Vec<char>,
+    /// Between characters: 0..=len.
+    caret: usize,
+    /// The other end of the selection.
+    anchor: usize,
+    /// First character shown.
+    first: usize,
+}
+
+impl LineEdit {
+    pub fn new(s: &str) -> LineEdit {
+        let mut e = LineEdit::default();
+        e.set(s);
+        e
+    }
+
+    /// Replace the text; the caret goes to the end.
+    pub fn set(&mut self, s: &str) {
+        self.chars = s.chars().collect();
+        self.caret = self.chars.len();
+        self.anchor = self.caret;
+        self.first = 0;
+    }
+
+    pub fn text(&self) -> alloc::string::String {
+        self.chars.iter().collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.caret = self.chars.len();
+    }
+
+    pub fn caret(&self) -> usize {
+        self.caret
+    }
+
+    /// The selected range of characters (empty: nothing selected).
+    pub fn selection(&self) -> (usize, usize) {
+        (self.caret.min(self.anchor), self.caret.max(self.anchor))
+    }
+
+    fn selected_text(&self) -> alloc::string::String {
+        let (a, b) = self.selection();
+        self.chars[a..b].iter().collect()
+    }
+
+    fn remove_selection(&mut self) -> bool {
+        let (a, b) = self.selection();
+        self.chars.drain(a..b);
+        (self.caret, self.anchor) = (a, a);
+        a != b
+    }
+
+    pub fn insert(&mut self, s: &str) {
+        self.remove_selection();
+        for c in s.chars().filter(|c| !c.is_control()) {
+            self.chars.insert(self.caret, c);
+            self.caret += 1;
+        }
+        self.anchor = self.caret;
+    }
+
+    /// Where the word before or after the caret ends.
+    fn word(&self, back: bool) -> usize {
+        let mut i = self.caret;
+        let sep = |c: char| !c.is_alphanumeric();
+        if back {
+            while i > 0 && sep(self.chars[i - 1]) {
+                i -= 1;
+            }
+            while i > 0 && !sep(self.chars[i - 1]) {
+                i -= 1;
+            }
+        } else {
+            while i < self.chars.len() && !sep(self.chars[i]) {
+                i += 1;
+            }
+            while i < self.chars.len() && sep(self.chars[i]) {
+                i += 1;
+            }
+        }
+        i
+    }
+
+    /// Handle a key. True if the text changed.
+    pub fn key(&mut self, k: crate::input::KeyEvent) -> bool {
+        use crate::input::Key;
+        let (ctrl, shift) = (k.mods.ctrl, k.mods.shift);
+        let go = |e: &mut Self, to: usize| {
+            e.caret = to;
+            if !shift {
+                e.anchor = to;
+            }
+            false
+        };
+        match k.key {
+            Key::Char('a' | 'A') if ctrl => {
+                self.select_all();
+                false
+            }
+            Key::Char('c' | 'C') if ctrl => {
+                if self.caret != self.anchor {
+                    crate::apps::copy_text(&self.selected_text());
+                }
+                false
+            }
+            Key::Char('x' | 'X') if ctrl => {
+                if self.caret != self.anchor {
+                    crate::apps::copy_text(&self.selected_text());
+                }
+                self.remove_selection()
+            }
+            Key::Char('v' | 'V') if ctrl => {
+                self.insert(&crate::apps::clip_text());
+                true
+            }
+            Key::Char(_) if ctrl || k.mods.alt => false,
+            Key::Char(c) if !c.is_control() => {
+                let mut b = [0u8; 4];
+                self.insert(c.encode_utf8(&mut b));
+                true
+            }
+            Key::Backspace | Key::Delete => {
+                if self.caret == self.anchor {
+                    let back = k.key == Key::Backspace;
+                    self.anchor = if ctrl { self.word(back) } else if back { self.caret.saturating_sub(1) } else { (self.caret + 1).min(self.chars.len()) };
+                }
+                self.remove_selection()
+            }
+            Key::Left if !shift && self.caret != self.anchor && !ctrl => {
+                let a = self.selection().0;
+                go(self, a)
+            }
+            Key::Right if !shift && self.caret != self.anchor && !ctrl => {
+                let b = self.selection().1;
+                go(self, b)
+            }
+            Key::Left => {
+                let to = if ctrl { self.word(true) } else { self.caret.saturating_sub(1) };
+                go(self, to)
+            }
+            Key::Right => {
+                let to = if ctrl { self.word(false) } else { (self.caret + 1).min(self.chars.len()) };
+                go(self, to)
+            }
+            Key::Home => go(self, 0),
+            Key::End => {
+                let n = self.chars.len();
+                go(self, n)
+            }
+            _ => false,
+        }
+    }
+
+    fn x_of(&self, i: usize) -> i32 {
+        font::width(&self.chars[self.first.min(i)..i].iter().collect::<alloc::string::String>(), Style::Body)
+    }
+
+    /// Put the caret at `x` pixels from where the text starts (`extend`: selecting).
+    pub fn click(&mut self, x: i32, extend: bool) {
+        let mut i = self.first;
+        while i < self.chars.len() && (self.x_of(i) + self.x_of(i + 1)) / 2 < x {
+            i += 1;
+        }
+        self.caret = i;
+        if !extend {
+            self.anchor = i;
+        }
+    }
+
+    /// Draw the text (no frame) in `r`.
+    pub fn draw_text(&mut self, cv: &mut Canvas, th: &Theme, r: Rect, placeholder: &str, focused: bool, blink: bool) {
+        let ty = text_y(r, Style::Body);
+        if self.chars.is_empty() {
+            font::draw_fit(cv, r.x + if focused { 4 } else { 0 }, ty, placeholder, th.faint, Style::Body, r.w - 4);
+        }
+        if !focused {
+            self.first = 0;
+        } else if self.caret < self.first {
+            self.first = self.caret;
+        }
+        while focused && self.first < self.caret && self.x_of(self.caret) > r.w - 4 {
+            self.first += 1;
+        }
+        let old = cv.set_clip(r.intersect(&cv.clip()));
+        if focused && self.caret != self.anchor {
+            let (a, b) = self.selection();
+            let (xa, xb) = (if a <= self.first { 0 } else { self.x_of(a) }, self.x_of(b));
+            cv.round_rect(Rect::new(r.x + xa - 1, ty - 3, xb - xa + 2, Style::Body.height() + 6), 3, th.accent, 90);
+        }
+        let shown: alloc::string::String = self.chars[self.first..].iter().take(400).collect();
+        font::draw(cv, r.x, ty, &shown, th.text, Style::Body);
+        if focused && blink {
+            cv.fill(Rect::new(r.x + self.x_of(self.caret), ty - 1, 2, Style::Body.height() + 2), th.accent);
+        }
+        cv.set_clip(old);
+    }
+
+    /// Draw it as a text field; `left` pixels are kept free for an icon.
+    pub fn draw(&mut self, cv: &mut Canvas, th: &Theme, r: Rect, left: i32, placeholder: &str, focused: bool, blink: bool) {
+        cv.round_rect(r, th.radius.min(6), th.bg, 230);
+        cv.round_stroke(r, th.radius.min(6), if focused { th.accent } else { th.border }, 255);
+        self.draw_text(cv, th, Rect::new(r.x + 10 + left, r.y, r.w - 20 - left, r.h), placeholder, focused, blink);
+    }
+}

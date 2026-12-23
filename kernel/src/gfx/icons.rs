@@ -55,6 +55,15 @@ pub enum Icon {
     Mic,
     More,
     Warning,
+    /// A bookmark, and a place for one.
+    Star,
+    StarEmpty,
+    /// Download; and an arrow or two.
+    Down,
+    Lower,
+    Close,
+    Pause,
+    Pin,
 }
 
 /// Cached alpha masks: (icon, size) -> size*size coverage.
@@ -233,11 +242,16 @@ fn render(cv: &mut Canvas, icon: Icon, r: Rect, c: Color) {
             ln(cv, p(0.5, 0.1), p(0.5, 0.48));
         }
         Icon::Restart => {
-            let (cx, cy) = p(0.5, 0.5);
-            arc(cv, cx, cy, s * 0.32, -1.2, 4.2, lw, c);
-            let (ax, ay) = (cx + libm::cosf(-1.2) * s * 0.32, cy + libm::sinf(-1.2) * s * 0.32);
-            cv.line(ax, ay, ax - s * 0.16, ay - s * 0.02, lw, c);
-            cv.line(ax, ay, ax - s * 0.02, ay + s * 0.16, lw, c);
+            // clockwise, with a gap at the top right and the arrow at its end
+            let (cx, cy) = p(0.5, 0.52);
+            let (r, end) = (s * 0.33, 5.2);
+            arc(cv, cx, cy, r, 0.1, end, lw, c);
+            let (ax, ay) = (cx + libm::cosf(end) * r, cy + libm::sinf(end) * r);
+            let way = end + core::f32::consts::FRAC_PI_2;
+            for side in [-0.75, 0.75] {
+                let a = way + core::f32::consts::PI + side;
+                cv.line(ax, ay, ax + libm::cosf(a) * s * 0.26, ay + libm::sinf(a) * s * 0.26, lw, c);
+            }
         }
         Icon::Search => {
             let (cx, cy) = p(0.42, 0.42);
@@ -262,6 +276,47 @@ fn render(cv: &mut Canvas, icon: Icon, r: Rect, c: Color) {
             ln(cv, p(0.5, 0.38), p(0.5, 0.6));
             let (dx, dy) = p(0.5, 0.72);
             cv.circle(dx, dy, s * 0.05, c, 255);
+        }
+        Icon::Star | Icon::StarEmpty => {
+            // the points of a star, outer and inner in turn
+            let pts: [(f32, f32); 10] = core::array::from_fn(|i| {
+                let a = (i as f32 * 36.0 - 90.0) * core::f32::consts::PI / 180.0;
+                let r = if i % 2 == 0 { 0.46 } else { 0.2 };
+                p(0.5 + libm::cosf(a) * r, 0.53 + libm::sinf(a) * r)
+            });
+            if icon == Icon::StarEmpty {
+                for i in 0..10 {
+                    ln(cv, pts[i], pts[(i + 1) % 10]);
+                }
+            } else {
+                fill_shape(cv, r, &pts, c);
+            }
+        }
+        Icon::Down => {
+            ln(cv, p(0.5, 0.1), p(0.5, 0.64));
+            ln(cv, p(0.5, 0.64), p(0.28, 0.42));
+            ln(cv, p(0.5, 0.64), p(0.72, 0.42));
+            ln(cv, p(0.14, 0.62), p(0.14, 0.86));
+            ln(cv, p(0.14, 0.86), p(0.86, 0.86));
+            ln(cv, p(0.86, 0.86), p(0.86, 0.62));
+        }
+        Icon::Lower => {
+            ln(cv, p(0.5, 0.2), p(0.5, 0.8));
+            ln(cv, p(0.5, 0.8), p(0.25, 0.55));
+            ln(cv, p(0.5, 0.8), p(0.75, 0.55));
+        }
+        Icon::Close => {
+            ln(cv, p(0.2, 0.2), p(0.8, 0.8));
+            ln(cv, p(0.8, 0.2), p(0.2, 0.8));
+        }
+        Icon::Pause => {
+            cv.round_rect(rect(0.24, 0.18, 0.18, 0.64), (s * 0.05) as i32, c, 255);
+            cv.round_rect(rect(0.58, 0.18, 0.18, 0.64), (s * 0.05) as i32, c, 255);
+        }
+        Icon::Pin => {
+            cv.round_rect(rect(0.34, 0.1, 0.32, 0.4), (s * 0.06) as i32, c, 255);
+            ln(cv, p(0.2, 0.56), p(0.8, 0.56));
+            ln(cv, p(0.5, 0.56), p(0.5, 0.92));
         }
         Icon::Info => {
             let (cx, cy) = p(0.5, 0.5);
@@ -471,5 +526,28 @@ pub fn arc(cv: &mut Canvas, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, w: f32, 
         cv.line(px, py, nx, ny, w, c);
         px = nx;
         py = ny;
+    }
+}
+
+/// Fill a closed shape (smooth edges: each pixel is tested in 16 places).
+fn fill_shape(cv: &mut Canvas, r: Rect, pts: &[(f32, f32)], c: Color) {
+    for y in r.y..r.bottom() {
+        for x in r.x..r.right() {
+            let mut n = 0;
+            for k in 0..16 {
+                let (px, py) = (x as f32 + (k % 4) as f32 * 0.25 + 0.125, y as f32 + (k / 4) as f32 * 0.25 + 0.125);
+                let mut inside = false;
+                for i in 0..pts.len() {
+                    let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                    if (a.1 > py) != (b.1 > py) && px < (b.0 - a.0) * (py - a.1) / (b.1 - a.1) + a.0 {
+                        inside = !inside;
+                    }
+                }
+                n += inside as u32;
+            }
+            if n > 0 {
+                cv.put_a(x, y, c, (n * 16).min(255));
+            }
+        }
     }
 }

@@ -287,34 +287,36 @@ pub fn online() -> bool {
     NETS.lock().iter().any(|n| n.online())
 }
 
-/// Wait (polling every adapter) until `f`, run on adapter `which` (None = primary), returns Some,
-/// or `timeout_ms` passes.
-pub(crate) fn wait_on<T>(which: Option<&str>, timeout_ms: u64, mut f: impl FnMut(&mut Net) -> Option<T>) -> Option<T> {
+/// Wait (polling every adapter) until `f` returns Some, or `timeout_ms` passes, or the running
+/// task is cancelled. No network lock is held while `f` runs.
+pub(crate) fn wait_until<T>(timeout_ms: u64, mut f: impl FnMut() -> Option<T>) -> Option<T> {
     let end = crate::time::uptime_ms() + timeout_ms;
     loop {
         crate::wifi::poll();
-        {
-            let mut nets = NETS.lock();
-            for n in nets.iter_mut() {
-                n.poll();
-            }
-            let i = match which {
-                Some(id) => nets.iter().position(|n| n.driver == id)?,
-                None => primary(&nets)?,
-            };
-            if let Some(v) = f(&mut nets[i]) {
-                return Some(v);
-            }
+        poll();
+        if let Some(v) = f() {
+            return Some(v);
         }
         // a cancelled background task gives up (as a timeout)
         if crate::time::uptime_ms() >= end || crate::task::cancelled() {
             return None;
         }
-        // a task keeps polling for the rest of its time slice (data comes in bursts: one yield
-        // per Tor cell made downloads crawl), then lets the desktop run
-        crate::task::maybe_yield();
-        core::hint::spin_loop();
+        crate::task::idle();
     }
+}
+
+/// [`wait_until`], with `f` run on adapter `which` (None = primary); None if it's gone.
+pub(crate) fn wait_on<T>(which: Option<&str>, timeout_ms: u64, mut f: impl FnMut(&mut Net) -> Option<T>) -> Option<T> {
+    wait_until(timeout_ms, || {
+        let mut nets = NETS.lock();
+        let i = match which {
+            Some(id) => nets.iter().position(|n| n.driver == id),
+            None => primary(&nets),
+        };
+        let Some(i) = i else { return Some(None) };
+        f(&mut nets[i]).map(Some)
+    })
+    .flatten()
 }
 
 /// Wait until some adapter is online (up to `timeout_ms`).
@@ -322,11 +324,38 @@ pub fn wait_online(timeout_ms: u64) -> bool {
     wait_on(None, timeout_ms, |n| n.online().then_some(())).is_some()
 }
 
+/// Names looked up in the last few minutes.
+static NAMES: Mutex<Vec<(String, Ipv4Address, u64)>> = Mutex::new(Vec::new());
+const NAME_MS: u64 = 5 * 60_000;
+
+/// Forget the names looked up so far.
+pub fn clear_names() {
+    NAMES.lock().clear();
+}
+
 /// Resolve a host name (or dotted IPv4 literal) to an IPv4 address.
 pub fn resolve(host: &str, timeout_ms: u64) -> Result<Ipv4Address, String> {
     if let Ok(a) = host.parse::<Ipv4Address>() {
         return Ok(a);
     }
+    let now = crate::time::uptime_ms();
+    {
+        let mut n = NAMES.lock();
+        n.retain(|x| now < x.2 + NAME_MS);
+        if let Some(x) = n.iter().find(|x| x.0 == host) {
+            return Ok(x.1);
+        }
+    }
+    let ip = lookup(host, timeout_ms)?;
+    let mut n = NAMES.lock();
+    if n.len() >= 256 {
+        n.remove(0);
+    }
+    n.push((host.into(), ip, now));
+    Ok(ip)
+}
+
+fn lookup(host: &str, timeout_ms: u64) -> Result<Ipv4Address, String> {
     if !wait_online(timeout_ms) {
         return Err("no network connection".into());
     }

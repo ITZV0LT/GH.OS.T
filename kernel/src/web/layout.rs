@@ -24,6 +24,8 @@ pub enum FieldKind {
     Password,
     Submit,
     Button,
+    /// Sent with its form, never shown.
+    Hidden,
     Checkbox,
     Radio,
     Select,
@@ -36,6 +38,10 @@ pub struct Field {
     pub kind: FieldKind,
     pub name: String,
     pub value: String,
+    /// What a button says.
+    pub label: String,
+    /// Has a place on the page (a hidden tick box may still have a label to click).
+    pub shown: bool,
     pub checked: bool,
     pub options: Vec<(String, String)>,
     pub form: Option<NodeId>,
@@ -58,11 +64,15 @@ pub struct ImageSlot {
     pub blocked: bool,
 }
 
+/// Starts the "address" of a label.
+pub const FOR: &str = "for:";
+
 pub struct Page {
     pub items: Vec<Item>,
     pub height: i32,
     pub width: i32,
-    /// (area, href) of every link run.
+    /// (area, href) of every link run. Text and pictures in a label for a form control have
+    /// [`FOR`] and the control's node here.
     pub links: Vec<(Rect, String)>,
     pub fields: Vec<Field>,
     /// Item index of each field, for redrawing focus.
@@ -95,14 +105,14 @@ struct Ctx<'a> {
     images: &'a mut Vec<ImageSlot>,
     page: Page,
     link: Option<String>,
-    form: Option<NodeId>,
-    vw: i32,
+    /// The width each element's content would like (see [`Ctx::natural`]); -1 = not known yet.
+    natural: Vec<i32>,
 }
 
 /// Inline content waiting to be broken into lines.
 enum Piece {
     Word { text: String, w: i32, st: Style, link: Option<String>, space_after: bool },
-    Box { w: i32, h: i32, items: Vec<Item>, links: Vec<(Rect, String)>, baseline_pad: i32 },
+    Box { w: i32, h: i32, items: Vec<Item>, links: Vec<(Rect, String)>, below: i32 },
     Break,
 }
 
@@ -198,8 +208,94 @@ impl Ctx<'_> {
         cy - y
     }
 
+    /// The width element `n` would take if there were no limit (nothing wraps). Worked out once
+    /// per element, so nested tables and flex boxes don't get laid out over and over.
+    fn natural(&mut self, n: NodeId) -> i32 {
+        if self.natural[n] >= 0 {
+            return self.natural[n];
+        }
+        let v = self.natural_new(n);
+        self.natural[n] = v;
+        v
+    }
+
+    fn natural_new(&mut self, n: NodeId) -> i32 {
+        let dom = self.dom;
+        let styles = self.styles;
+        let st = &styles[n];
+        match &dom.nodes[n].kind {
+            Kind::Text(t) => {
+                let f = font_for(st);
+                if st.pre {
+                    return t.split('\n').map(|l| font::width(l, f)).max().unwrap_or(0);
+                }
+                let up;
+                let t = if st.uppercase {
+                    up = t.to_uppercase();
+                    &up
+                } else {
+                    t
+                };
+                let space = font::width(" ", f);
+                let mut w = 0;
+                for word in t.split_whitespace() {
+                    w += font::width(word, f) + space;
+                }
+                return if t.ends_with(|c: char| c.is_whitespace()) || w == 0 { w } else { w - space };
+            }
+            Kind::Document => {}
+            Kind::Element { .. } => {}
+        }
+        if st.display == Display::None || st.out_of_flow {
+            return 0;
+        }
+        let edges = st.padding[1] + st.padding[3] + st.border[1] + st.border[3] + len_px(st.margin[1], 0).unwrap_or(0).max(0) + len_px(st.margin[3], 0).unwrap_or(0).max(0);
+        let tag = dom.tag(n);
+        if let Len::Px(w) = st.width {
+            if w > 0 && !matches!(tag, "input" | "select" | "textarea" | "button") {
+                return w + edges;
+            }
+        }
+        let content = match tag {
+            "img" => {
+                let src = dom.attr(n, "src").or_else(|| dom.attr(n, "data-src")).unwrap_or("");
+                match (self.images.iter().find(|s| s.src == src && s.w > 0), len_px(st.height, 0)) {
+                    (Some(s), Some(h)) if h > 0 => s.w * h / s.h.max(1),
+                    (Some(s), _) => s.w,
+                    _ => dom.attr(n, "alt").filter(|a| !a.is_empty()).map_or(0, |a| font::width(a, font_for(st)) + 16),
+                }
+            }
+            "input" | "select" | "textarea" | "button" => {
+                let mut out = Vec::new();
+                let fields = self.page.fields.len();
+                self.field_piece(n, &mut out);
+                self.page.fields.truncate(fields);
+                out.iter().map(|p| if let Piece::Box { w, .. } = p { *w } else { 0 }).sum()
+            }
+            "tr" => dom.nodes[n].children.iter().filter(|&&c| matches!(dom.tag(c), "td" | "th")).map(|&c| self.natural(c) + 8).sum(),
+            _ if st.display == Display::Flex && st.flex_row => dom.nodes[n].children.iter().map(|&c| self.natural(c)).sum(),
+            _ => {
+                // inline runs add up; blocks and line breaks start a new line
+                let (mut most, mut run) = (0, 0);
+                for &c in &dom.nodes[n].children {
+                    let w = self.natural(c);
+                    if dom.tag(c) == "br" || self.is_block(c) {
+                        most = most.max(run).max(w);
+                        run = 0;
+                    } else {
+                        run += w;
+                    }
+                }
+                most.max(run)
+            }
+        };
+        let w = content.max(0) + edges;
+        st.max_width.map_or(w, |m| w.min(m + edges))
+    }
+
     /// Lay out a block-level element (margins handled by the caller). Returns its border-box height.
     fn block(&mut self, n: NodeId, x: i32, y: i32, avail: i32, li_index: usize) -> i32 {
+        crate::task::maybe_yield();
         let st = self.st(n).clone();
         let tag = self.dom.tag(n).to_string();
         let ml = len_px(st.margin[3], avail);
@@ -223,10 +319,7 @@ impl Ctx<'_> {
         let cw = (w - bw[1] - bw[3] - pad[1] - pad[3]).max(10);
         let cy = y + bw[0] + pad[0];
         let first_item = self.page.items.len();
-        let saved_form = self.form;
-        if tag == "form" {
-            self.form = Some(n);
-        }
+        let saved_link = self.enter(n);
         if let Some(id) = self.dom.attr(n, "id").or_else(|| self.dom.attr(n, "name")) {
             self.page.anchors.push((id.to_string(), y));
         }
@@ -241,7 +334,7 @@ impl Ctx<'_> {
                 }
             }
         };
-        self.form = saved_form;
+        self.link = saved_link;
         let mut h = content_h + pad[0] + pad[2] + bw[0] + bw[2];
         if let Some(fh) = len_px(st.height, 0) {
             if fh > 0 && fh < 4000 {
@@ -288,8 +381,7 @@ impl Ctx<'_> {
         // measure natural widths
         let mut natural = Vec::new();
         for &c in &kids {
-            let (_, used, _, _) = self.measure(c, w);
-            natural.push(used.max(20));
+            natural.push(self.natural(c).clamp(20, w.max(20)));
         }
         let total: i32 = natural.iter().sum();
         let (mut cx, mut cy, mut row_h) = (x, y, 0);
@@ -311,29 +403,14 @@ impl Ctx<'_> {
         cy + row_h - y
     }
 
-    /// Lay out `n` off-page to find its height and the width its content actually uses.
-    fn measure(&mut self, n: NodeId, w: i32) -> (i32, i32, Vec<Item>, Vec<(Rect, String)>) {
+    /// Lay out `n` away from the page, at (0, 0) and `w` wide: its height, items and links.
+    fn apart(&mut self, n: NodeId, w: i32) -> (i32, Vec<Item>, Vec<(Rect, String)>) {
         let saved_items = core::mem::take(&mut self.page.items);
         let saved_links = core::mem::take(&mut self.page.links);
         let h = if self.dom.is_element(n) { self.block(n, 0, 0, w, 0) } else { self.inline_flow(n, &[n], 0, 0, w) };
         let items = core::mem::replace(&mut self.page.items, saved_items);
         let links = core::mem::replace(&mut self.page.links, saved_links);
-        let mut used = 0;
-        for it in &items {
-            let right = match it {
-                Item::Fill { r, .. } | Item::Border { r, .. } | Item::Image { r, .. } | Item::Field { r, .. } => r.right(),
-                Item::Text { x, text, font, .. } => x + font::width(text, *font),
-            };
-            used = used.max(right);
-        }
-        let st = if self.dom.is_element(n) { Some(self.st(n).clone()) } else { None };
-        if let Some(st) = st {
-            if let Some(fw) = len_px(st.width, w) {
-                used = used.max(fw);
-            }
-            used += st.padding[1] + st.border[1];
-        }
-        (h, used.min(w), items, links)
+        (h, items, links)
     }
 
     fn table(&mut self, n: NodeId, x: i32, y: i32, w: i32) -> i32 {
@@ -370,8 +447,7 @@ impl Ctx<'_> {
             for c in cells_of(self, r) {
                 let span = self.dom.attr(c, "colspan").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 20);
                 if span == 1 && col < ncols {
-                    let (_, used, _, _) = self.measure(c, w);
-                    natural[col] = natural[col].max(used + 8);
+                    natural[col] = natural[col].max(self.natural(c).min(w) + 8);
                 }
                 col += span;
             }
@@ -453,30 +529,25 @@ impl Ctx<'_> {
                 }
                 if st.out_of_flow {
                     if !st.hidden {
-                        let (_, _, items, links) = self.measure(n, w);
-                        out.push(Piece::Box { w: 0, h: 0, items, links, baseline_pad: 0 });
+                        let (_, items, links) = self.apart(n, w);
+                        out.push(Piece::Box { w: 0, h: 0, items, links, below: 0 });
                     }
                     return;
                 }
                 if self.is_block(n) || st.display == Display::InlineBlock {
                     // a block inside inline content (or an inline-block): lay it out as a box
-                    let (h, used, items, links) = self.measure(n, w);
-                    let bw = if st.display == Display::InlineBlock { used.max(1) } else { w };
+                    let bw = if st.display == Display::InlineBlock { self.natural(n).clamp(1, w.max(1)) } else { w };
+                    let (h, items, links) = self.apart(n, bw);
                     if st.display != Display::InlineBlock {
                         out.push(Piece::Break);
                     }
-                    out.push(Piece::Box { w: bw, h, items, links, baseline_pad: 0 });
+                    out.push(Piece::Box { w: bw, h, items, links, below: 0 });
                     if st.display != Display::InlineBlock {
                         out.push(Piece::Break);
                     }
                     return;
                 }
-                let saved = self.link.clone();
-                if tag == "a" {
-                    if let Some(h) = self.dom.attr(n, "href") {
-                        self.link = Some(h.to_string());
-                    }
-                }
+                let saved = self.enter(n);
                 for c in self.dom.nodes[n].children.clone() {
                     self.collect_inline(c, out, w);
                 }
@@ -484,6 +555,33 @@ impl Ctx<'_> {
             }
             Kind::Document => {}
         }
+    }
+
+    /// Going into a link or a label: what's inside leads somewhere. Returns what to put back.
+    fn enter(&mut self, n: NodeId) -> Option<String> {
+        let saved = self.link.clone();
+        match self.dom.tag(n) {
+            "a" => {
+                if let Some(h) = self.dom.attr(n, "href") {
+                    self.link = Some(h.to_string());
+                }
+            }
+            "label" => {
+                let control = match self.dom.attr(n, "for") {
+                    Some(id) => (0..self.dom.nodes.len()).find(|&k| self.dom.attr(k, "id") == Some(id)),
+                    None => (n + 1..self.dom.nodes.len()).take_while(|&k| self.inside(k, n)).find(|&k| is_control(self.dom.tag(k))),
+                };
+                if let Some(c) = control {
+                    self.link = Some(alloc::format!("{FOR}{c}"));
+                }
+            }
+            _ => {}
+        }
+        saved
+    }
+
+    fn inside(&self, n: NodeId, outer: NodeId) -> bool {
+        core::iter::successors(self.dom.nodes[n].parent, |&p| self.dom.nodes[p].parent).any(|p| p == outer)
     }
 
     fn image_piece(&mut self, n: NodeId, out: &mut Vec<Piece>, w: i32) {
@@ -528,14 +626,15 @@ impl Ctx<'_> {
             links.push((Rect::new(0, 0, dw, dh), l.clone()));
             items.push(Item::Border { r: Rect::new(0, 0, dw, dh), w: [0; 4], color: 0 });
         }
-        out.push(Piece::Box { w: dw, h: dh, items, links, baseline_pad: 0 });
+        out.push(Piece::Box { w: dw, h: dh, items, links, below: 0 });
     }
 
-    fn field_piece(&mut self, n: NodeId, out: &mut Vec<Piece>) {
+    /// A form control as the page describes it.
+    fn field(&self, n: NodeId) -> Field {
         let tag = self.dom.tag(n);
         let ty = self.dom.attr(n, "type").unwrap_or("").to_ascii_lowercase();
         let kind = match (tag, ty.as_str()) {
-            ("input", "hidden") => FieldKind::Button, // placeholder, filtered below
+            ("input", "hidden") => FieldKind::Hidden,
             ("input", "password") => FieldKind::Password,
             ("input", "submit") | ("input", "image") => FieldKind::Submit,
             ("input", "button") | ("input", "reset") => FieldKind::Button,
@@ -548,8 +647,14 @@ impl Ctx<'_> {
             _ => FieldKind::Text,
         };
         let mut value = self.dom.attr(n, "value").unwrap_or("").to_string();
-        if tag == "textarea" || tag == "button" {
+        let mut label = value.clone();
+        if tag == "textarea" {
             value = self.dom.text(n).trim().to_string();
+        } else if tag == "button" {
+            label = self.dom.text(n).split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        if label.is_empty() {
+            label = self.dom.attr(n, "aria-label").or(self.dom.attr(n, "title")).or(self.dom.attr(n, "alt")).unwrap_or(if ty == "reset" { "Reset" } else { "Submit" }).to_string();
         }
         let mut options = Vec::new();
         if kind == FieldKind::Select {
@@ -571,23 +676,33 @@ impl Ctx<'_> {
                 }
             }
         }
-        let field = Field {
+        let form = match self.dom.attr(n, "form") {
+            Some(id) => (0..self.dom.nodes.len()).find(|&k| self.dom.attr(k, "id") == Some(id)),
+            None => core::iter::successors(self.dom.nodes[n].parent, |&p| self.dom.nodes[p].parent).find(|&p| self.dom.tag(p) == "form"),
+        };
+        Field {
             node: n,
             name: self.dom.attr(n, "name").unwrap_or("").to_string(),
             checked: self.dom.attr(n, "checked").is_some(),
             placeholder: self.dom.attr(n, "placeholder").unwrap_or("").to_string(),
-            form: self.form,
+            form,
             options,
             value,
+            label,
+            shown: kind != FieldKind::Hidden,
             kind,
-        };
-        let hidden = tag == "input" && ty == "hidden";
+        }
+    }
+
+    fn field_piece(&mut self, n: NodeId, out: &mut Vec<Piece>) {
+        let field = self.field(n);
+        let hidden = field.kind == FieldKind::Hidden;
         let idx = self.page.fields.len();
         let st = self.st(n).clone();
         let label_w = |s: &str| font::width(s, Font::Body) + 24;
         let (fw, fh) = match field.kind {
             FieldKind::Checkbox | FieldKind::Radio => (18, 18),
-            FieldKind::Submit | FieldKind::Button => (label_w(if field.value.is_empty() { "Submit" } else { &field.value }), 30),
+            FieldKind::Submit | FieldKind::Button => (label_w(&field.label), 30),
             FieldKind::TextArea => (320, 90),
             FieldKind::Select => (field.options.iter().map(|o| label_w(&o.1)).max().unwrap_or(80) + 20, 30),
             _ => (len_px(st.width, 600).filter(|&v| v > 20).unwrap_or(220), 30),
@@ -596,7 +711,7 @@ impl Ctx<'_> {
         if hidden {
             return;
         }
-        out.push(Piece::Box { w: fw, h: fh, items: alloc::vec![Item::Field { r: Rect::new(0, 0, fw, fh), field: idx }], links: Vec::new(), baseline_pad: 0 });
+        out.push(Piece::Box { w: fw, h: fh, items: alloc::vec![Item::Field { r: Rect::new(0, 0, fw, fh), field: idx }], links: Vec::new(), below: (fh.min(30) - font_for(&st).height()) / 2 });
     }
 
     /// Break inline pieces into lines. Returns the height used.
@@ -623,23 +738,22 @@ impl Ctx<'_> {
                 return;
             }
             // line height and baseline
-            let mut asc = 0;
-            let mut h = 0;
+            let (mut asc, mut desc) = (0, 0);
             for (_, p) in line.iter() {
                 match p {
                     Piece::Word { st, .. } => {
-                        let lh = line_h(st);
-                        h = h.max(lh);
-                        asc = asc.max((lh + font_for(st).height()) / 2);
+                        let (lh, up) = (line_h(st), (line_h(st) + font_for(st).height()) / 2);
+                        asc = asc.max(up);
+                        desc = desc.max(lh - up);
                     }
-                    Piece::Box { h: bh, .. } => {
-                        h = h.max(*bh);
-                        asc = asc.max(*bh);
+                    Piece::Box { h: bh, below, .. } => {
+                        asc = asc.max(*bh - *below);
+                        desc = desc.max(*below);
                     }
                     Piece::Break => {}
                 }
             }
-            h = h.max(asc);
+            let h = asc + desc;
             let used = *lx;
             let off = match align {
                 Align::Center => (w - used).max(0) / 2,
@@ -673,9 +787,9 @@ impl Ctx<'_> {
                         }
                         me.page.items.push(Item::Text { x: tx, y: ty, text, color: st.color, font: f, underline: st.underline, strike: st.strike });
                     }
-                    Piece::Box { w: bw, h: bh, mut items, links, .. } => {
+                    Piece::Box { w: bw, h: bh, mut items, links, below } => {
                         let bx = x + off + px;
-                        let by = *cy + asc - bh;
+                        let by = *cy + asc - bh + below;
                         shift(&mut items, bx, by);
                         me.page.items.extend(items);
                         for (mut r, l) in links {
@@ -731,15 +845,25 @@ impl Ctx<'_> {
     }
 }
 
+fn is_control(tag: &str) -> bool {
+    matches!(tag, "input" | "select" | "textarea" | "button")
+}
+
 /// Lay out a document for a viewport `width` pixels wide.
 pub fn layout(dom: &Dom, styles: &[Style], images: &mut Vec<ImageSlot>, width: i32) -> Page {
-    let mut cx = Ctx { dom, styles, images, page: Page { items: Vec::new(), height: 0, width, links: Vec::new(), fields: Vec::new(), anchors: Vec::new() }, link: None, form: None, vw: width };
+    let mut cx = Ctx { dom, styles, images, page: Page { items: Vec::new(), height: 0, width, links: Vec::new(), fields: Vec::new(), anchors: Vec::new() }, link: None, natural: alloc::vec![-1; dom.nodes.len()] };
     let root = dom.find("body").or_else(|| dom.find("html")).unwrap_or(0);
     let st = styles[root].clone();
     let m = |i: usize| len_px(st.margin[i], width).unwrap_or(0);
     let h = if root == 0 { cx.block_children(0, 8, 8, width - 16) } else { m(0) + cx.block(root, m(3).max(0), m(0), width - m(1).max(0) - m(3).max(0), 0) + m(2) };
-    let _ = cx.vw;
     cx.page.height = h + 16;
+    // controls that don't show (their form still sends them)
+    let mut there = alloc::vec![false; dom.nodes.len()];
+    cx.page.fields.iter().for_each(|f| there[f.node] = true);
+    for n in (0..dom.nodes.len()).filter(|&n| !there[n] && is_control(dom.tag(n))) {
+        let f = cx.field(n);
+        cx.page.fields.push(Field { shown: false, ..f });
+    }
     cx.page
 }
 

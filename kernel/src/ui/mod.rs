@@ -29,6 +29,9 @@ use widgets::Hits;
 const TITLE_H: i32 = 38;
 const PINNED: &[AppId] = &[AppId::Explorer, AppId::Settings, AppId::Terminal, AppId::TaskManager, AppId::Watchdog];
 const DEFAULT_DESKTOP: &[&str] = &["pc", "home", "app:watchdog", "app:terminal", "app:disks"];
+/// A half-size copy of the desktop's wallpaper: (width, height, pixels). Empty unless wanted.
+pub static WALL: spin::Mutex<(i32, i32, Vec<u32>)> = spin::Mutex::new((0, 0, Vec::new()));
+
 const TASKBAR_CONF: &str = "/system/config/taskbar.conf";
 const DESKTOP_CONF: &str = "/system/config/desktop.conf";
 
@@ -424,6 +427,19 @@ impl Desktop {
                 _ => wallpaper::render(&mut self.wall, key.0 as usize, accent),
             }
             self.wall_key = key;
+            WALL.lock().2 = Vec::new();
+        }
+    }
+
+    /// Keep a half-size copy of the wallpaper while the browser's new-tab page shows it.
+    fn share_wallpaper(&mut self) {
+        let mut w = WALL.lock();
+        if settings::get("browser_home_back") != 2 {
+            w.2 = Vec::new();
+        } else if w.2.is_empty() {
+            let (hw, hh) = (self.w / 2, self.h / 2);
+            let px: Vec<u32> = (0..hh * hw).map(|i| self.wall.buf[((i / hw) * 2 * self.w + (i % hw) * 2) as usize]).collect();
+            *w = (hw, hh, px);
         }
     }
 
@@ -1087,6 +1103,11 @@ impl Desktop {
 
     fn finish_ask(&mut self, then: AskThen, text: &str) {
         match then {
+            AskThen::BookmarkName(url) => crate::web::store::STORE.lock().rename_mark(&url, text),
+            AskThen::Shortcut => {
+                let url = crate::web::address_to_url(text);
+                crate::web::store::STORE.lock().toggle_shortcut(&url, crate::web::host_of(&url).trim_start_matches("www."));
+            }
             AskThen::Rename(p) => fileops::rename(&mut self.sys, &p, text),
             AskThen::NewFolder(d) => fileops::new_folder(&mut self.sys, &d, text),
             AskThen::NewFile(d) => fileops::new_file(&mut self.sys, &d, text),
@@ -2584,6 +2605,12 @@ impl Desktop {
             crate::hwreport::save(&mut self.sys);
         }
         crate::tor::save_state(&mut self.sys.vfs);
+        crate::web::store::save(&mut self.sys.vfs);
+        let mut news = Vec::new();
+        crate::web::downloads::step(&mut self.sys.vfs, &mut |t, b, good| news.push((String::from(t), String::from(b), if good { Level::Success } else { Level::Warning })));
+        for (t, b, level) in news {
+            self.sys.notify(&t, &b, level);
+        }
         if let Some(text) = crate::wifi::take_known_text() {
             let _ = self.sys.vfs.write("/system/config/wifi.conf", text.as_bytes());
         }
@@ -2604,6 +2631,7 @@ impl Desktop {
         if settings::generation() != self.settings_gen {
             self.settings_gen = settings::generation();
             self.update_wallpaper();
+            self.share_wallpaper();
             self.dirty = true;
         }
         if now - self.last_tick >= 100 {

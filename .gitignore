@@ -12,3 +12,4 @@ kernel/firmware/
 
 # browser filter lists are fetched at build time (tools/filters)
 kernel/data/
+__pycache__/
