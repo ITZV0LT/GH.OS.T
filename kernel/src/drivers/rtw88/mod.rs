@@ -2227,7 +2227,7 @@ impl Card {
     }
 }
 
-fn chan_to_freq(ch: u8) -> u16 {
+pub(super) fn chan_to_freq(ch: u8) -> u16 {
     match ch {
         14 => 2484,
         1..=13 => 2407 + ch as u16 * 5,
@@ -2235,7 +2235,7 @@ fn chan_to_freq(ch: u8) -> u16 {
     }
 }
 
-fn freq_to_chan(f: u16) -> u8 {
+pub(super) fn freq_to_chan(f: u16) -> u8 {
     match f {
         2484 => 14,
         2412..=2472 => ((f - 2407) / 5) as u8,

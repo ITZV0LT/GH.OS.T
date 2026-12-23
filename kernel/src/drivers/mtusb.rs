@@ -21,11 +21,11 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 // vendor requests
-pub const REQ_MODE: u8 = 0x01;
+const REQ_MODE: u8 = 0x01;
 const REQ_WRITE_2: u8 = 0x02;
 const REQ_WRITE: u8 = 0x06;
 const REQ_READ: u8 = 0x07;
-pub const REQ_EEPROM: u8 = 0x09;
+const REQ_EEPROM: u8 = 0x09;
 const REQ_WRITE_CFG: u8 = 0x46;
 const REQ_READ_CFG: u8 = 0x47;
 
@@ -193,9 +193,9 @@ impl MediatekUsb {
     }
 
     // ------------------------------------------------------------ efuse
-    /// The 16 bytes at `addr` of the efuse, through its control register `ctrl` and the four data
-    /// registers behind it. What nobody programmed reads 0xFF.
-    pub fn efuse_block(&self, ctrl: u32, addr: u16) -> Result<[u8; 16], String> {
+    /// The 16 bytes at `addr` of the efuse, through its control register `ctrl` and its four data
+    /// registers (the one with the lowest addresses first). What nobody programmed reads 0xFF.
+    pub fn efuse_block(&self, ctrl: u32, data: [u32; 4], addr: u16) -> Result<[u8; 16], String> {
         let v = self.r32(ctrl) & !(0x3FF << 16 | 0xC0);
         self.w32(ctrl, v | (addr as u32 & 0x3F0) << 16 | EFUSE_KICK);
         let value = Cell::new(0);
@@ -208,11 +208,15 @@ impl MediatekUsb {
         }
         let mut b = [0xFF; 16];
         if value.get() & 0x3F != 0x3F {
-            for i in 0..4 {
-                b[i * 4..i * 4 + 4].copy_from_slice(&self.r32(ctrl + 4 + 4 * i as u32).to_le_bytes());
+            for (part, a) in b.chunks_exact_mut(4).zip(data) {
+                part.copy_from_slice(&self.r32(a).to_le_bytes());
             }
         }
         Ok(b)
+    }
+    /// Two bytes of the EEPROM chip that earlier dongles have instead.
+    pub fn eeprom_word(&self, addr: u16) -> [u8; 2] {
+        self.request(|| self.link.vendor_read(REQ_EEPROM, 0, addr, 2)).map_or([0xFF; 2], |b| [b[0], b[1]])
     }
 
     // ------------------------------------------------------------ microcontroller

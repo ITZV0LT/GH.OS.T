@@ -55,6 +55,7 @@ pub const USB_ID: &str = "mt7601u";
 const ASIC_VERSION: u32 = 0x0000;
 const CMB_CTRL: u32 = 0x0020;
 const EFUSE_CTRL: u32 = 0x0024;
+const EFUSE_DATA: [u32; 4] = [0x0028, 0x002C, 0x0030, 0x0034];
 const OSC_CTRL: u32 = 0x0038;
 const LDO_CFG0: u32 = 0x006C;
 const WLAN_CTRL: u32 = 0x0080;
@@ -241,7 +242,7 @@ impl Card {
     /// mtw_read_eeprom
     fn read_rom(&mut self) -> Result<(), String> {
         for at in (0..self.rom.len()).step_by(16) {
-            let block = self.efuse_block(EFUSE_CTRL, at as u16)?;
+            let block = self.efuse_block(EFUSE_CTRL, EFUSE_DATA, at as u16)?;
             self.rom[at..at + 16].copy_from_slice(&block);
         }
         self.mac.copy_from_slice(&self.rom[ROM_MAC..ROM_MAC + 6]);

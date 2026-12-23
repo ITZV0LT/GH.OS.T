@@ -22,6 +22,7 @@ pub mod pci;
 pub mod ps2;
 pub mod rtc;
 pub mod rtl8168;
+pub mod rt2800;
 pub mod rtl8188e;
 pub mod rtl8192;
 pub mod rtlusb;
