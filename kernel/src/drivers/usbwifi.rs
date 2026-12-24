@@ -53,7 +53,7 @@ impl Chip {
     pub fn supported(self) -> bool {
         matches!(
             self,
-            Chip::Rtl8188eu | Chip::Rtl8821cu | Chip::Rtl8822bu | Chip::Rtl8821au | Chip::Rtl8812au | Chip::Rtl8814au | Chip::Rtl8192eu | Chip::Rtl8192cu | Chip::Mt7601u | Chip::Mt7612u | Chip::Rt2800 | Chip::Ar9271
+            Chip::Rtl8188eu | Chip::Rtl8821cu | Chip::Rtl8822bu | Chip::Rtl8821au | Chip::Rtl8812au | Chip::Rtl8814au | Chip::Rtl8192eu | Chip::Rtl8192cu | Chip::Mt7601u | Chip::Mt7612u | Chip::Mt7921au | Chip::Rt2800 | Chip::Ar9271
         )
     }
 }
@@ -554,11 +554,16 @@ const KNOWN: &[(u16, u16, &str, Chip)] = &[
     (0x045E, 0x02E6, "Xbox wireless adapter", Chip::Mt7612u),
     (0x045E, 0x02FE, "Xbox wireless adapter", Chip::Mt7612u),
     (0x2357, 0x0137, "TP-Link TL-WDN6200", Chip::Mt7612u),
+    // MediaTek MT7921AU (Linux mt76)
+    (0x0E8D, 0x7961, "MediaTek MT7921AU", Chip::Mt7921au),
+    (0x3574, 0x6211, "Comfast CF-952AX", Chip::Mt7921au),
+    (0x0846, 0x9060, "Netgear A8000", Chip::Mt7921au),
+    (0x0846, 0x9065, "Netgear A7500", Chip::Mt7921au),
+    (0x35BC, 0x0107, "TP-Link Archer TXE50UH", Chip::Mt7921au),
     // MediaTek (not supported yet; for the MT7610U there is only GPL code to learn from)
     (0x2357, 0x0105, "TP-Link Archer T1U", Chip::Mt7610u),
     (0x0E8D, 0x7610, "MediaTek MT7610U", Chip::Mt7610u),
     (0x148F, 0x7610, "MediaTek MT7610U", Chip::Mt7610u),
-    (0x0E8D, 0x7961, "MediaTek MT7921AU", Chip::Mt7921au),
 ];
 
 /// The name and chip of a known dongle.
@@ -594,6 +599,7 @@ impl Dongle {
             Chip::Rtl8192eu | Chip::Rtl8192cu => super::rtl8192::USB_ID,
             Chip::Mt7601u => super::mt7601u::USB_ID,
             Chip::Mt7612u => super::mt7612u::USB_ID,
+            Chip::Mt7921au => super::mt7921u::USB_ID,
             Chip::Rt2800 => super::rt2800::USB_ID,
             Chip::Ar9271 => super::ar9271::USB_ID,
             _ => super::rtw88::USB_ID,
@@ -625,6 +631,7 @@ pub fn start(link: UsbLink) {
         Chip::Rtl8192eu | Chip::Rtl8192cu => super::rtl8192::start_usb(link, name, chip == Chip::Rtl8192eu),
         Chip::Mt7601u => super::mt7601u::start_usb(link, name),
         Chip::Mt7612u => super::mt7612u::start_usb(link, name),
+        Chip::Mt7921au => super::mt7921u::start_usb(link, name),
         Chip::Rt2800 => super::rt2800::start_usb(link, name),
         Chip::Ar9271 => super::ar9271::start_usb(link, name),
         _ => Err(format!("{} isn't supported yet", chip.label())),

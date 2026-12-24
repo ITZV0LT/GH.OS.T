@@ -1,5 +1,6 @@
 //! What MediaTek's USB Wi-Fi chips have in common with each other and with the Ralink chips they
-//! descend from, for the drivers of the MT7601U, MT7612U and the RT2800 family:
+//! descend from, for the drivers of the MT7601U, MT7612U and the RT2800 family (the MT7921AU's uses only a little of
+//! it):
 //! * registers are read and written with vendor control requests, the address in wIndex;
 //! * the factory calibration sits in an efuse that is read 16 bytes at a time;
 //! * a frame goes out as one bulk transfer: a word with its length and flags, the "TXWI" that says
@@ -84,9 +85,14 @@ impl MediatekUsb {
         self.errors.get()
     }
 
+    /// The dongle stopped answering.
+    pub fn dead(&self) -> bool {
+        self.failing.get() >= DEAD
+    }
+
     /// Make a request, up to three times if it fails.
-    fn request<T>(&self, f: impl Fn() -> Result<T, String>) -> Option<T> {
-        if self.failing.get() >= DEAD {
+    pub fn request<T>(&self, f: impl Fn() -> Result<T, String>) -> Option<T> {
+        if self.dead() {
             return None;
         }
         let mut last = String::new();
@@ -180,7 +186,7 @@ impl MediatekUsb {
             if i > 0 {
                 busy_wait_us(wait_us);
             }
-            self.failing.get() < DEAD && ok(self.r32(a))
+            !self.dead() && ok(self.r32(a))
         })
     }
 
@@ -344,7 +350,7 @@ impl MediatekUsb {
 }
 
 /// Length of a frame's MAC header.
-fn header_len(f: &[u8]) -> usize {
+pub fn header_len(f: &[u8]) -> usize {
     if f.len() < 24 {
         return f.len();
     }

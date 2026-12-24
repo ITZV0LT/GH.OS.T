@@ -1852,17 +1852,27 @@ impl UsbLink {
 
     /// A vendor control request that reads `len` bytes.
     pub fn vendor_read(&self, req: u8, value: u16, index: u16, len: u16) -> Result<Vec<u8>, String> {
-        self.with(|hc| hc.control(self.slot, 0xC0, req, value, index, len, None))
+        self.control_read(0xC0, req, value, index, len)
     }
 
     /// A vendor control request that writes `data`.
     pub fn vendor_write(&self, req: u8, value: u16, index: u16, data: &[u8]) -> Result<(), String> {
-        self.with(|hc| hc.control(self.slot, 0x40, req, value, index, data.len() as u16, Some(data)).map(|_| ()))
+        self.control_write(0x40, req, value, index, data)
     }
 
     /// The same as a class request.
     pub fn class_write(&self, req: u8, value: u16, index: u16, data: &[u8]) -> Result<(), String> {
-        self.with(|hc| hc.control(self.slot, 0x20, req, value, index, data.len() as u16, Some(data)).map(|_| ()))
+        self.control_write(0x20, req, value, index, data)
+    }
+
+    /// A control request of any type (`kind`: USB's bmRequestType) that reads `len` bytes.
+    pub fn control_read(&self, kind: u8, req: u8, value: u16, index: u16, len: u16) -> Result<Vec<u8>, String> {
+        self.with(|hc| hc.control(self.slot, kind, req, value, index, len, None))
+    }
+
+    /// The same, writing `data`.
+    pub fn control_write(&self, kind: u8, req: u8, value: u16, index: u16, data: &[u8]) -> Result<(), String> {
+        self.with(|hc| hc.control(self.slot, kind, req, value, index, data.len() as u16, Some(data)).map(|_| ()))
     }
 
     /// Send `data` on the `n`th OUT endpoint (bulk ones first), waiting until the device took it.

@@ -21,6 +21,8 @@ rtw8814a_fw.bin                     aa6bf9d62b2d2d8a37254fd6d917ba2839888cdedc21
 mt7601u.bin                         4511b1d840e22aea2bf5fdca419c91c0d94cbfb291b9ac4f8be6d9100d1a7046  mediatek/mt7601u.bin
 mt7662u.bin                         527dc38380b698330a6f5300bfd70278c45c0b6c60596e6ef6ac9828a84628fb  mediatek/mt7662u.bin
 mt7662u_rom_patch.bin               3c358bb8feebfa124e809891a9d8efc27c69efa8a3169f3061f625f6b25d2870  mediatek/mt7662u_rom_patch.bin
+WIFI_MT7961_patch_mcu_1_2_hdr.bin   66adf9aef58a44ae8d3b572f81eb8d9c7ca7a67e72d2367ae9c2972a080d7935  mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin
+WIFI_RAM_CODE_MT7961_1.bin          2a4718927c29a557463a42b7cb79172dac985bf4a2d9889c61c8c1defece48b8  mediatek/WIFI_RAM_CODE_MT7961_1.bin
 LICENCE.mediatek                    -                                                                 LICENSES/LICENCE.mediatek
 LICENCE.ralink-a-mediatek-company-firmware -                                                          LICENSES/LICENCE.ralink-a-mediatek-company-firmware
 rt2870.bin                          251b8918391eac6415d60dca239e415aad0177e885376f2a17782e64fcbbe317  rt2870.bin
