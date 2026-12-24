@@ -1,8 +1,8 @@
 {
-  "version": "0.3.4",
-  "file": "ghost-0.3.4.efi",
-  "size": 9907712,
-  "sha256": "25b9725f9753fef30c6f6704455aa42872acf6f6ddfb572b8353a650157e99e4",
-  "signature": "5d1e702b4779b4f955b20243f5bf82e9f3fdc5cc96e7ebdb8993ddd7ff3055c3b15129b05798fac0438814ca89dc46ff4c0f6e22559fb412ad4c907d0fbc590d",
-  "notes": "More drives, and new ways to manage them. Read: XFS, btrfs (with its compressed files and subvolumes), ReFS, CDs, DVDs and disc images (ISO 9660, UDF), and Mac files macOS compressed. Encrypted drives: BitLocker (read and write), LUKS with LVM, and FileVault on Mac drives. Disk Manager formats (FAT32, exFAT, NTFS, ext4, HFS+), makes and deletes partitions, erases disks, and checks and repairs exFAT and ext4 drives. Plus big files, background copies, disk images (ISO, VHD, VHDX, DMG) opened as drives, and a Recycle Bin you can turn on."
+  "version": "0.4.0",
+  "file": "ghost-0.4.0.efi",
+  "size": 13918720,
+  "sha256": "a70cab6a42cd1458f3f9bb52b069d93facfc16db380363e87321c4970f6db159",
+  "signature": "c37bbb9a15a4a1e13a2a91da86b5735ffa0417ae4fec3ce2e4aea461a9f3ea242125fd00e435b9b1e45ef61b3769ac16a2ce41304cac56846dd176d2bdfc1a0c",
+  "notes": "A real browser: tabs, bookmarks, history, downloads and private tabs, ad and tracker blocking, much faster Tor, and pages that load in the background. A smarter installer: make room next to Windows, replace Windows and keep the files you pick, install into a folder without erasing anything, or edit partitions yourself. Drivers for about 490 USB Wi-Fi dongles from Realtek, MediaTek, Ralink and Atheros (checked on simulated chips, not yet with real dongles). Also: lower mouse latency, better touchpad and USB detection, and formatting as APFS."
 }

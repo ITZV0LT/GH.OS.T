@@ -203,13 +203,24 @@ impl Layout {
         }
     }
 
-    pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+    /// Is that saved state the plan as it is now? (A size dragged back to where it was, or
+    /// already at its limit, is not a step worth undoing.)
+    fn is_now(&self, s: &(bool, Vec<Part>, Vec<Part>)) -> bool {
+        let same = |a: &[Part], b: &[Part]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.kind == b.kind && a.first == b.first && a.last == b.last);
+        s.0 == self.fresh && same(&s.1, &self.parts) && same(&s.2, &self.gone)
     }
 
+    pub fn can_undo(&self) -> bool {
+        self.undo.iter().any(|s| !self.is_now(s))
+    }
+
+    /// Back to the last state that differs from the plan now.
     pub fn undo(&mut self) {
-        if let Some((f, p, g)) = self.undo.pop() {
-            (self.fresh, self.parts, self.gone) = (f, p, g);
+        while let Some(s) = self.undo.pop() {
+            if !self.is_now(&s) {
+                (self.fresh, self.parts, self.gone) = s;
+                break;
+            }
         }
     }
 

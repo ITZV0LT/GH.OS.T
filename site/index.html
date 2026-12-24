@@ -144,7 +144,7 @@
   </nav>
 
   <header class="hero">
-    <span class="pill">Version <b id="ver">0.3.4</b> · now unlocks encrypted drives and formats and repairs them</span>
+    <span class="pill">Version <b id="ver">0.4.0</b> · a real browser, a smarter installer and USB Wi-Fi dongles</span>
     <h1>The OS that <span>haunts</span> your USB stick.</h1>
     <p class="lead">GH.OS.T is a lightweight, storage-focused operating system written from scratch in Rust. It boots on any UEFI PC, reads nearly every drive you plug in, and never phones home.</p>
     <div class="cta">
@@ -165,9 +165,10 @@
       <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18"/></svg></div><h3>Familiar desktop</h3><p>Taskbar, Home menu, snapping windows, a File Explorer with tabs, thumbnails and drag and drop, a tabbed terminal, a music player, a Device Manager with every hardware ID, and touchpad gestures like two-finger scrolling.</p></div>
       <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/></svg></div><h3>Opens every drive</h3><p>Windows (NTFS, exFAT, FAT), Mac (HFS+) and Linux (ext4) drives read and written; Mac APFS, Linux XFS and btrfs, Windows ReFS, CDs, DVDs and disc images read. BitLocker, LUKS and FileVault drives unlock with their password. Disk Manager formats, partitions, checks and repairs. A drive that isn't safe to change, like a Windows PC that's hibernated, opens read-only and says why.</p></div>
       <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg></div><h3>Watchdog</h3><p>Built-in malware scanning when files open: signatures, heuristics, disguised and double-extension files, and quarantine.</p></div>
-      <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor"/></svg></div><h3>Networking</h3><p>Ethernet, phone tethering and Wi-Fi (Intel AX200, Realtek RTL8821CE, RTL8188EE and RTL8188EU USB dongles) with WPA2 and WPA3, DHCP, DNS and verified HTTPS. The built-in Browser goes through Tor by default.</p></div>
+      <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor"/></svg></div><h3>Networking</h3><p>Ethernet, phone tethering and Wi-Fi with WPA2 and WPA3: Intel AX200, Realtek RTL8821CE and RTL8188EE cards, and drivers for about 490 USB dongles from Realtek, MediaTek, Ralink and Atheros. The dongle drivers are new and still need testing with real dongles.</p></div>
+      <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg></div><h3>Private browser</h3><p>Tabs, bookmarks, history, downloads and private tabs, with ads and trackers blocked. Goes through Tor by default, with a separate path for every site. No JavaScript yet, so some sites look simpler.</p></div>
       <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16v16H4z"/><path d="M9 9h6v6H9z"/></svg></div><h3>Modular drivers</h3><p>Each driver is a self-contained module you can start, stop or disable from Settings, Task Manager, or the terminal.</p></div>
-      <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 3h10l4 4v14H3V3h4"/><path d="M7 3v6h8V3"/></svg></div><h3>Persistent USB</h3><p>Run it from a stick and your files and settings come with you, or install it to a disk alongside your other systems.</p></div>
+      <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 3h10l4 4v14H3V3h4"/><path d="M7 3v6h8V3"/></svg></div><h3>Persistent USB</h3><p>Run it from a stick and your files and settings come with you, or install it: next to Windows, instead of Windows with your files kept, or into a folder without erasing anything.</p></div>
     </div>
   </section>
 
@@ -177,14 +178,14 @@
     <div class="steps">
       <div class="step"><div><h3>Download the image</h3><p>Get <code>ghost.iso</code> (DVD or USB, hybrid) or <code>ghost-usb.img</code> from the <a href="https://github.com/ITZV0LT/GH.OS.T/releases/latest">latest release</a>.</p></div></div>
       <div class="step"><div><h3>Write it to a USB stick</h3><p>Use Rufus (DD mode), balenaEtcher, or on Linux/macOS:</p><pre>sudo dd if=ghost.iso of=/dev/sdX bs=4M status=progress &amp;&amp; sync</pre></div></div>
-      <div class="step"><div><h3>Boot it</h3><p>Pick the stick from your PC's boot menu (often F12, F11 or Esc). Choose <b>Live</b> to try it, or <b>Install GH.OS.T</b> to put it on a disk: the whole disk or just its free space.</p></div></div>
+      <div class="step"><div><h3>Boot it</h3><p>Pick the stick from your PC's boot menu (often F12, F11 or Esc). Choose <b>Live</b> to try it, or <b>Install GH.OS.T</b> to put it on a disk: free space, room made by shrinking a partition, a folder on a drive you already use, or the whole disk. Back up important files before changing partitions.</p></div></div>
       <div class="step"><div><h3>Try it in a VM</h3><p>Any UEFI virtual machine works. With QEMU:</p><pre>qemu-system-x86_64 -machine q35 -m 1G -bios OVMF.fd -cdrom ghost.iso -nic user,model=e1000</pre></div></div>
     </div>
   </section>
 
   <section id="updates">
     <h2>Signed updates</h2>
-    <p class="sub">GH.OS.T checks this site when it starts (you can turn that off in Settings &gt; Update) and asks before installing anything. Every update is signed with an Ed25519 key that never leaves the developer's PC, and GH.OS.T refuses anything unsigned or older than what you have.</p>
+    <p class="sub">Settings &gt; Update checks this site when you ask it to, or at every start if you turn that on, and asks before installing anything. Every update is signed with an Ed25519 key that never leaves the developer's PC, and GH.OS.T refuses anything unsigned or older than what you have.</p>
     <div class="update">
       <div class="card">
         <h3 style="margin-top:0">Latest release</h3>
@@ -200,7 +201,7 @@
   </section>
 
   <footer>
-    <span>GH.OS.T · MIT license · written in Rust</span>
+    <span>GH.OS.T · MIT license · written in Rust · <a href="https://github.com/ITZV0LT/GH.OS.T/blob/main/THIRD-PARTY.md">third-party notices</a></span>
     <span><a href="https://github.com/ITZV0LT/GH.OS.T">github.com/ITZV0LT/GH.OS.T</a></span>
   </footer>
 </div>

@@ -10,6 +10,13 @@ use super::xhci::UsbLink;
 use alloc::format;
 use alloc::string::String;
 
+/// Many dongles first show up as a CD with their Windows drivers. When that disc is ejected, the
+/// dongle comes back as what it is, with another ID.
+pub fn is_driver_disc(vid: u16, pid: u16) -> bool {
+    // Realtek, MediaTek (two) and Atheros
+    matches!((vid, pid), (0x0BDA, 0x1A2B) | (0x148F, 0x2878) | (0x0E8D, 0x2870) | (0x0CF3, 0x20FF))
+}
+
 /// Wi-Fi chips found in USB dongles.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Chip {

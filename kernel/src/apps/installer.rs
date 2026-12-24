@@ -1085,7 +1085,7 @@ impl App for Installer {
                     "and you can go back at any time before then.",
                     "",
                     "You'll set the date and time, an account, the look, drivers and Watchdog protection,",
-                    "and then where to install: a whole disk, or free space next to another system.",
+                    "and then where to install: next to another system, in a folder on a drive you use, or on a whole disk.",
                     "",
                     "Keyboard: Tab moves between options, arrows change them, Space toggles, Enter continues.",
                 ] {

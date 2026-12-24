@@ -820,11 +820,18 @@ impl Hc {
                 let i = chosen.eps.iter().find(|e| e.attr & 3 == 2 && e.addr & 0x80 != 0).ok_or("no bulk IN endpoint")?;
                 let o = chosen.eps.iter().find(|e| e.attr & 3 == 2 && e.addr & 0x80 == 0).ok_or("no bulk OUT endpoint")?;
                 let m = Msd { slot, bulk_in: i.dci(), bulk_out: o.dci(), ep_in: i.addr, ep_out: o.addr, lun: 0 };
-                let disk = self.open_disk(hc_index, generation, &m, vid, pid);
-                if let Err(e) = &disk {
-                    crate::klog!("usb: drive {vid:04x}:{pid:04x} on {at}: {e}");
+                if super::usbwifi::is_driver_disc(vid, pid) {
+                    crate::klog!("usb: {vid:04x}:{pid:04x} on {at} is a Wi-Fi dongle posing as a disc with drivers, ejecting that");
+                    let _ = self.bot(&m, &[0x1E, 0, 0, 0, 0, 0], 0, false); // the disc may be removed
+                    let _ = self.bot(&m, &[0x1B, 0, 0, 0, 2, 0], 0, false); // eject it
+                    DevKind::Storage { disk: None }
+                } else {
+                    let disk = self.open_disk(hc_index, generation, &m, vid, pid);
+                    if let Err(e) = &disk {
+                        crate::klog!("usb: drive {vid:04x}:{pid:04x} on {at}: {e}");
+                    }
+                    DevKind::Storage { disk: disk.ok() }
                 }
-                DevKind::Storage { disk: disk.ok() }
             }
             Class::Keyboard => {
                 let _ = self.control(slot, 0x21, 0x0B, 0, iface, 0, None); // boot protocol
